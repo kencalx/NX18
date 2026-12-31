@@ -521,62 +521,8 @@ static void sp_fold_chunk_s16(int16_t *out, const int16_t *src, int src_stride, 
         return;
     }
 
-    // Standard Switch audren Q15 6->2 downmix (matches hle_audio.c dm_audio_downmix_6to2_s16).
-    enum { CF = 32768, CC = 23167, CL = 8224, CB = 23167 };
-#if defined(__aarch64__)
-    if ((((uintptr_t)src & 3u) == 0u)) {
-        for (; i + 16u <= n; i += 16u) {
-            for (unsigned h = 0; h < 16u; h += 8u) {
-                int32x4x3_t qa = vld3q_s32((const int32_t *)(const void *)(src + (size_t)(i + h) * 6u));
-                int32x4x3_t qb = vld3q_s32((const int32_t *)(const void *)(src + (size_t)(i + h + 4u) * 6u));
-                int16x8_t a0 = vreinterpretq_s16_s32(qa.val[0]), b0 = vreinterpretq_s16_s32(qb.val[0]);
-                int16x8_t a1 = vreinterpretq_s16_s32(qa.val[1]), b1 = vreinterpretq_s16_s32(qb.val[1]);
-                int16x8_t a2 = vreinterpretq_s16_s32(qa.val[2]), b2 = vreinterpretq_s16_s32(qb.val[2]);
-                int16x8_t fl = vuzp1q_s16(a0, b0), fr = vuzp2q_s16(a0, b0);
-                int16x8_t c  = vuzp1q_s16(a1, b1), lfe = vuzp2q_s16(a1, b1);
-                int16x8_t bl = vuzp1q_s16(a2, b2), br = vuzp2q_s16(a2, b2);
-                int32x4_t c_lo = vmlal_n_s16(vmull_n_s16(vget_low_s16(c), (int16_t)CC), vget_low_s16(lfe), (int16_t)CL);
-                int32x4_t c_hi = vmlal_high_n_s16(vmull_high_n_s16(c, (int16_t)CC), lfe, (int16_t)CL);
-                int32x4_t l_lo = vaddw_s16(vshrq_n_s32(vmlal_n_s16(c_lo, vget_low_s16(bl), (int16_t)CB), 15), vget_low_s16(fl));
-                int32x4_t l_hi = vaddw_high_s16(vshrq_n_s32(vmlal_high_n_s16(c_hi, bl, (int16_t)CB), 15), fl);
-                int32x4_t r_lo = vaddw_s16(vshrq_n_s32(vmlal_n_s16(c_lo, vget_low_s16(br), (int16_t)CB), 15), vget_low_s16(fr));
-                int32x4_t r_hi = vaddw_high_s16(vshrq_n_s32(vmlal_high_n_s16(c_hi, br, (int16_t)CB), 15), fr);
-                int16x8_t lo_l = vqmovn_high_s32(vqmovn_s32(l_lo), l_hi);
-                int16x8_t lo_r = vqmovn_high_s32(vqmovn_s32(r_lo), r_hi);
-                int16x8x2_t st = {{ lo_l, lo_r }};
-                vst2q_s16(out + 2u * (i + h), st);
-            }
-        }
-        for (; i + 8u <= n; i += 8u) {
-            int32x4x3_t qa = vld3q_s32((const int32_t *)(const void *)(src + (size_t)i * 6u));
-            int32x4x3_t qb = vld3q_s32((const int32_t *)(const void *)(src + (size_t)(i + 4u) * 6u));
-            int16x8_t a0 = vreinterpretq_s16_s32(qa.val[0]), b0 = vreinterpretq_s16_s32(qb.val[0]);
-            int16x8_t a1 = vreinterpretq_s16_s32(qa.val[1]), b1 = vreinterpretq_s16_s32(qb.val[1]);
-            int16x8_t a2 = vreinterpretq_s16_s32(qa.val[2]), b2 = vreinterpretq_s16_s32(qb.val[2]);
-            int16x8_t fl = vuzp1q_s16(a0, b0), fr = vuzp2q_s16(a0, b0);
-            int16x8_t c  = vuzp1q_s16(a1, b1), lfe = vuzp2q_s16(a1, b1);
-            int16x8_t bl = vuzp1q_s16(a2, b2), br = vuzp2q_s16(a2, b2);
-            int32x4_t c_lo = vmlal_n_s16(vmull_n_s16(vget_low_s16(c), (int16_t)CC), vget_low_s16(lfe), (int16_t)CL);
-            int32x4_t c_hi = vmlal_high_n_s16(vmull_high_n_s16(c, (int16_t)CC), lfe, (int16_t)CL);
-            int32x4_t l_lo = vaddw_s16(vshrq_n_s32(vmlal_n_s16(c_lo, vget_low_s16(bl), (int16_t)CB), 15), vget_low_s16(fl));
-            int32x4_t l_hi = vaddw_high_s16(vshrq_n_s32(vmlal_high_n_s16(c_hi, bl, (int16_t)CB), 15), fl);
-            int32x4_t r_lo = vaddw_s16(vshrq_n_s32(vmlal_n_s16(c_lo, vget_low_s16(br), (int16_t)CB), 15), vget_low_s16(fr));
-            int32x4_t r_hi = vaddw_high_s16(vshrq_n_s32(vmlal_high_n_s16(c_hi, br, (int16_t)CB), 15), fr);
-            int16x8_t lo_l = vqmovn_high_s32(vqmovn_s32(l_lo), l_hi);
-            int16x8_t lo_r = vqmovn_high_s32(vqmovn_s32(r_lo), r_hi);
-            int16x8x2_t st = {{ lo_l, lo_r }};
-            vst2q_s16(out + 2u * i, st);
-        }
-    }
-#endif
-    for (; i < n; i++) {
-        const int16_t *p = src + (size_t)i * 6u;
-        int64_t c = (int64_t)p[2] * CC + (int64_t)p[3] * CL;
-        int64_t l = ((int64_t)p[0] * CF + c + (int64_t)p[4] * CB) >> 15;
-        int64_t r = ((int64_t)p[1] * CF + c + (int64_t)p[5] * CB) >> 15;
-        out[2u * i]     = (int16_t)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
-        out[2u * i + 1u] = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
-    }
+    // Standard Switch audren Q15 6->2 downmix (shared inline in spatial_audio.h).
+    dm_audio_downmix_6to2_s16(out, src, (uint64_t)n);
 }
 
 // Direct [FL, FR] copy when C, LFE, BL, BR have been silent past the impulse tail.

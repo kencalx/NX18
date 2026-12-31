@@ -46,20 +46,48 @@ struct SetupEvent: Decodable, Sendable, Equatable {
     func fix(_ ids: [String], folder: URL) async {
         guard !ids.isEmpty else { return }
         running = ids.joined(separator: ", ")
+        stopped = nil
         log.append("Fixing: \(ids.joined(separator: ", "))")
         await run(["--json", "--only", ids.joined(separator: ","), "--dir", folder.path, "--ref", BeamSystem.ref], keepItems: false)
+        let fixError = stopped
         await check(folder: folder)
+        if let fixError, stopped == nil {
+            stopped = fixError
+        }
     }
 
     private func run(_ args: [String], keepItems: Bool = true) async {
         guard let script = Self.script else { stopped = "Beam's copy of the setup script is missing. Reinstall Beam."; return }
         section = ""
+        enum OutputLine: Sendable { case log(String), json(String) }
+        let stream = AsyncStream<OutputLine>.makeStream()
+        let pump = Task { @MainActor [weak self] in
+            for await item in stream.stream {
+                guard let self else { continue }
+                switch item {
+                case .log(let l): self.appendLog(l)
+                case .json(let line): self.take(line, keepItems: keepItems)
+                }
+            }
+        }
         do {
-            _ = try await ScriptRunner.runLines(URL(fileURLWithPath: "/bin/bash"), [script.path] + args,
-                                                onLog: { [weak self] l in Task { @MainActor in self?.appendLog(l) } },   // the commands' own output, live
-                                                onLine: { [weak self] line in Task { @MainActor in self?.take(line, keepItems: keepItems) } })
-        } catch { stopped = "The setup script could not be started: \(error.localizedDescription)" }
-        try? await Task.sleep(for: .milliseconds(50))   // the last lines' main-actor updates
+            let res = try await ScriptRunner.runLines(
+                URL(fileURLWithPath: "/bin/bash"),
+                [script.path] + args,
+                onLog: { stream.continuation.yield(.log($0)) },
+                onLine: { stream.continuation.yield(.json($0)) }
+            )
+            stream.continuation.finish()
+            await pump.value
+            if res.code != 0 && stopped == nil && (!args.contains("--check") || items.isEmpty) {
+                let errText = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                stopped = errText.isEmpty ? "The setup script stopped (exit code \(res.code))." : errText
+            }
+        } catch {
+            stream.continuation.finish()
+            await pump.value
+            stopped = "The setup script could not be started: \(error.localizedDescription)"
+        }
     }
     private func appendLog(_ l: String) { log.append(l); if log.count > 400 { log.removeFirst(log.count - 400) } }
     private func take(_ line: String, keepItems: Bool) {

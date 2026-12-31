@@ -117,7 +117,23 @@ struct Profile: Sendable, Equatable, Identifiable {
         }
     }
     var wildcard: Bool { appID.hasSuffix(".*") }
-    var bundlePattern: String { String(appID.dropFirst(teamID.count + 1)) }
+    var appIDPrefix: String {
+        guard let dot = appID.firstIndex(of: ".") else { return teamID }
+        return String(appID[..<dot])
+    }
+    var bundlePattern: String {
+        guard let dot = appID.firstIndex(of: ".") else { return appID }
+        return String(appID[appID.index(after: dot)...])
+    }
+
+    func matches(bundleID: String) -> Bool {
+        if bundlePattern == "*" { return true }
+        if wildcard {
+            let prefix = String(bundlePattern.dropLast()) // includes trailing "."
+            return bundleID.hasPrefix(prefix) && bundleID.count > prefix.count
+        }
+        return bundlePattern == bundleID
+    }
 
     static func parse(_ plist: Data, file: URL) -> Profile? {
         guard let p = try? PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any],
@@ -135,24 +151,57 @@ struct Profile: Sendable, Equatable, Identifiable {
     }
 
     /// Why this profile cannot sign this game for this device with this certificate, in a sentence; nil when it can
-    func problem(identity: SigningIdentity, deviceUDID: String?, bundleID: String, now: Date = .now) -> String? {
+    func problem(identity: SigningIdentity, deviceUDID: String?, bundleID: String, requireMemory: Bool = true, now: Date = .now) -> String? {
         if let e = expires, e <= now { return "The profile \"\(name)\" expired on \(e.formatted(date: .abbreviated, time: .omitted)). Make a new one in your developer account." }
         if !certificates.contains(identity.id) { return "The profile \"\(name)\" was not made for the certificate \"\(identity.shownName)\". Pick the profile made with it." }
         if !allDevices, let u = deviceUDID, !devices.contains(where: { $0.caseInsensitiveCompare(u) == .orderedSame }) {
             return "The profile \"\(name)\" does not list this device. Add the device in your developer account and download the profile again."
         }
-        if !memory { return "The profile \"\(name)\" does not grant the Increased Memory Limit and Extended Virtual Addressing that NX 18's games need. Turn both on for its App ID in your developer account, then download the profile again." }
-        if !wildcard && bundlePattern != bundleID { return "The profile \"\(name)\" is for another app (\(bundlePattern))." }
+        if requireMemory && !memory { return "The profile \"\(name)\" does not grant the Increased Memory Limit and Extended Virtual Addressing that NX 18's games need. Turn both on for its App ID in your developer account, then download the profile again." }
+        if !matches(bundleID: bundleID) { return "The profile \"\(name)\" is for another app (\(bundlePattern))." }
         return nil
     }
 
-    /// The bundle ID a game gets under this profile: the profile's own for an explicit App ID, else the game's (XcodeSigning.bundleID)
-    func bundleID(forGame gameBundleID: String) -> String { wildcard ? gameBundleID : bundlePattern }
+    /// The bundle ID a game gets under this profile: the profile's own for an explicit App ID, a matching prefix for a prefix wildcard, else the game's (XcodeSigning.bundleID)
+    func bundleID(forGame gameBundleID: String) -> String {
+        if !wildcard { return bundlePattern }
+        if bundlePattern == "*" || matches(bundleID: gameBundleID) { return gameBundleID }
+        let prefix = String(bundlePattern.dropLast()) // includes trailing "."
+        let suffix = gameBundleID.split(separator: ".").last.map(String.init) ?? "game"
+        return prefix + suffix
+    }
 
-    /// The entitlements the app is signed with: the profile's, its wildcard application identifier made the app's own
+    /// The entitlements the app is signed with: the profile's, its wildcard application identifier made the app's own, with CloudKit wildcards/environments normalized for codesign
     func signingEntitlements(bundleID: String) -> [String: Any] {
         var e = entitlements.mapValues(\.value)
-        e["application-identifier"] = "\(teamID).\(bundleID)"
+        let prefix = appIDPrefix.isEmpty ? teamID : appIDPrefix
+        e["application-identifier"] = "\(prefix).\(bundleID)"
+        if let svcStr = e["com.apple.developer.icloud-services"] as? String,
+           svcStr == "*" || svcStr == "CloudKit" {
+            e["com.apple.developer.icloud-services"] = ["CloudKit"]
+        } else if let svcArr = e["com.apple.developer.icloud-services"] as? [String],
+                  svcArr.contains("*"), !svcArr.contains("CloudKit") {
+            var normalized: [String] = []
+            var seen = Set<String>()
+            for item in svcArr {
+                let mapped = item == "*" ? "CloudKit" : item
+                if seen.insert(mapped).inserted {
+                    normalized.append(mapped)
+                }
+            }
+            e["com.apple.developer.icloud-services"] = normalized
+        }
+        if let envArr = e["com.apple.developer.icloud-container-environment"] as? [String], !envArr.isEmpty {
+            let isDebug = (e["get-task-allow"] as? Bool) == true
+            if isDebug && envArr.contains("Development") {
+                e["com.apple.developer.icloud-container-environment"] = "Development"
+            } else if envArr.contains("Production") {
+                e["com.apple.developer.icloud-container-environment"] = "Production"
+            } else {
+                e["com.apple.developer.icloud-container-environment"] = envArr[0]
+            }
+        }
+        e.removeValue(forKey: "com.apple.developer.icloud-container-development-container-identifiers")
         return e
     }
 }

@@ -1506,8 +1506,9 @@ static void tex_ane_maybe_enqueue(const tex_t *t, NvPkg *pk) {
         return;
     }
 #ifdef NX_NVN_IO_INC
-    const uint64_t chash = tex_ane_fnv1a64(bc_copy, bc_bytes);
-    if (g_tex_ane_slab_n > 0) {
+    const uint64_t chash = atomic_load_explicit(&g_tex_ane_slab_active, memory_order_acquire)
+        ? tex_ane_fnv1a64(bc_copy, bc_bytes) : 0;
+    if (chash && atomic_load_explicit(&g_tex_ane_slab_cnt, memory_order_acquire) > 0) {
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB width:w height:h mipmapped:NO];
         td.storageMode = MTLStorageModePrivate;
         td.allowGPUOptimizedContents = YES;

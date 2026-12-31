@@ -30,14 +30,25 @@ struct GameDocumentPlaces: Sendable {
     // Reads the app's folders (the guide's language folders): off the main thread. lang: the game language (DM_LANG), for the guide's language
     static func find(lang: String?) -> GameDocumentPlaces {
         var p = GameDocumentPlaces()
-        p.titleID = Bundle.main.object(forInfoDictionaryKey: "DMTitleID") as? String
         #if os(iOS)
-        let dir = ProcessInfo.processInfo.environment["DM_APP_DM"].map { URL(fileURLWithPath: $0) } ?? Bundle.main.resourceURL?.appendingPathComponent("dm")
+        let ctx = NX18GameContext.activeFromRuntime()
+        let bundleTID = (Bundle.main.object(forInfoDictionaryKey: "DMTitleID") as? String).flatMap { $0.isEmpty ? nil : $0 }
+        p.titleID = ctx.titleID ?? bundleTID
+        let dir = ctx.dmDir ?? Bundle.main.resourceURL?.appendingPathComponent("dm")
         let c = LauncherContent.find(dir: dir, lang: lang)
         p.manual = c.manual; p.guide = c.guide; p.guideRoot = c.guideRoot
-        p.companion = GameDocuments.companionFolder()
+        if ctx.isBeamMultiGame, let gameDir = ctx.gameDir {
+            let gameComp = gameDir.appendingPathComponent("Companion", isDirectory: true)
+            var isDir: ObjCBool = false
+            p.companion = (FileManager.default.fileExists(atPath: gameComp.path, isDirectory: &isDir) && isDir.boolValue)
+                ? gameComp
+                : GameDocuments.companionFolder()
+        } else {
+            p.companion = GameDocuments.companionFolder()
+        }
         p.nx18 = NX18Profile.folderURL()
         #else
+        p.titleID = Bundle.main.object(forInfoDictionaryKey: "DMTitleID") as? String
         if let res = Bundle.main.resourceURL {
             let pdf = res.appendingPathComponent("dm/manual.pdf")
             if FileManager.default.isReadableFile(atPath: pdf.path) { p.manual = pdf }

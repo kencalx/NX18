@@ -193,11 +193,11 @@ struct HomeView: View {
             settingsController.stepTab(by: k.characters == "]" ? 1 : -1)
             return .handled
         }
-        .onKeyPress(characters: .alphanumerics, phases: .down) { handleTypeToSearch($0) }
         .onKeyPress(characters: Self.letterKeys, phases: .down) { k in   // with no controller, the hints' letters on the keyboard: A, B, X, Y and −
             guard let p = Self.letterPress(k.characters) else { return .ignored }
             press(p); return .handled
         }
+        .onKeyPress(characters: .alphanumerics, phases: .down) { handleTypeToSearch($0) }
         .onChange(of: library.quickJumpOpen) { _, open in
             if !open { keyFocus = true }
         }

@@ -10,9 +10,9 @@
 //   No DM_AOC_DIR: none (on a Switch 2 Mario 1.2.1 uses it to tell whether the upgrade pack is owned, and the user has no Mario add-on content files).
 //   DM_AOC_OWNED=0: always none (test switch, for runs without the DLC).
 // Room for every index the scan accepts (1..2000): Super Smash Bros. Ultimate has 99 DLC, and a cap below the folder count dropped whichever readdir returned last (fighters among them).
-static int g_aoc[2000], g_naoc = -1;
-static void aoc_load(void) {
-    if (g_naoc >= 0) return;
+static int g_aoc[2000], g_naoc;
+static pthread_once_t g_aoc_once = PTHREAD_ONCE_INIT;
+static void aoc_load_once(void) {
     g_naoc = 0;
     const char *e = getenv("DM_AOC_OWNED"), *dir = getenv("DM_AOC_DIR"); const char *why = "no DM_AOC_DIR";
     if (e && !strcmp(e, "0")) why = "DM_AOC_OWNED=0";
@@ -30,6 +30,7 @@ static void aoc_load(void) {
     static char list[2000 * 5 + 1]; list[0] = 0; for (int i = 0; i < g_naoc; i++) snprintf(list + strlen(list), sizeof list - strlen(list), "%s%d", i ? "," : "", g_aoc[i]);
     LOG("aoc: reporting %d add-on contents {%s} (%s)", g_naoc, list, why);
 }
+static void aoc_load(void) { pthread_once(&g_aoc_once, aoc_load_once); }
 // On the big host stack: the first query lists DM_AOC_DIR and logs, a few KB, and Digimon Story Cyber Sleuth asks from a thread with little stack left (SIGBUS in __vfprintf
 // under aoc_load, a store right below a page of the guest thread's stack)
 HLE_FORCE_BIG("_ZN2nn3aoc17CountAddOnContentEv", "add-on content count: length of the owned index list (DM_AOC_DIR)", int, h_aoc_Count, void) { aoc_load(); return g_naoc; }
@@ -185,11 +186,13 @@ static Result ngc_v_mask(void *self, int *masked, void *text, uint32_t region) {
 // The word list's version: 0 means no filter, and STORY OF SEASONS: Grand Bazaar then refuses every player and farm name although Initialize succeeded. The host answers 1,
 // by name and through the vtable (ported from NXNative ecc1ecbcc); the checks still find nothing, as there is no word list
 HLE_FORCE("_ZN2nn3ngc15ProfanityFilter17GetContentVersionEv", "word list version; nonzero, the offline filter is available", uint32_t, h_ngc_Ver, void *self) { (void)self; return 1; }
-static void *ngc_vtable(void) {
-    enum { NV = 40 }; static void *vt[NV + 2]; static int built;
-    if (built) return built > 0 ? &vt[2] : NULL;
+enum { NGC_NV = 40 };
+static void *g_ngc_vt[NGC_NV + 2];
+static int g_ngc_built;
+static pthread_once_t g_ngc_once = PTHREAD_ONCE_INIT;
+static void ngc_vtable_init(void) {
     void **sdk = guest_sym("_ZTVN2nn3ngc15ProfanityFilterE");
-    if (!sdk) { built = -1; LOG("[RED] ProfanityFilter: the SDK has no vtable symbol; objects keep none"); return NULL; }
+    if (!sdk) { g_ngc_built = -1; LOG("[RED] ProfanityFilter: the SDK has no vtable symbol; objects keep none"); return; }
     static const struct { const char *name; void *fn; } M[] = {
         {"_ZN2nn3ngc15ProfanityFilterD1Ev", (void *)ngc_v_none}, {"_ZN2nn3ngc15ProfanityFilterD0Ev", (void *)ngc_v_none}, {"_ZN2nn3ngc15ProfanityFilter8FinalizeEv", (void *)ngc_v_none},
         {"_ZN2nn3ngc15ProfanityFilter17GetContentVersionEv", (void *)h_ngc_Ver},
@@ -200,23 +203,26 @@ static void *ngc_vtable(void) {
     };
     void *addr[sizeof M / sizeof *M]; for (unsigned k = 0; k < sizeof M / sizeof *M; k++) addr[k] = guest_sym(M[k].name);
     module_t *mod = module_of(sdk); int n = 0, named = 0;
-    int max_slots = NV;
+    int max_slots = NGC_NV;
     if (mod && mod->base && (uintptr_t)sdk >= (uintptr_t)mod->base) {
         size_t off = (size_t)((uintptr_t)sdk - (uintptr_t)mod->base);
         size_t avail = off <= mod->size ? (mod->size - off) / sizeof(void *) : 0;
-        if (avail < 2) { built = -1; return NULL; }
+        if (avail < 2) { g_ngc_built = -1; return; }
         if (avail - 2 < (size_t)max_slots) max_slots = (int)(avail - 2);
     }
-    vt[0] = sdk[0]; vt[1] = sdk[1];   // offset to top, type info
+    g_ngc_vt[0] = sdk[0]; g_ngc_vt[1] = sdk[1];   // offset to top, type info
     // A slot holds SDK code, or the host's version where the loader bound the slot by name to a forced take-over (Initialize, GetContentVersion, CheckProfanityWords): those stay.
     // The table ends at the first value that is neither (Monster Hunter Rise's SDK: 9 slots, then a 1)
     for (; n < max_slots && (uintptr_t)sdk[2 + n] >= 0x10000; n++) {
-        if (module_of(sdk[2 + n]) != mod) { if (module_of(sdk[2 + n])) break; vt[2 + n] = sdk[2 + n]; continue; }   // another guest module: not this class's table
-        vt[2 + n] = (void *)ngc_v_zero;
-        for (unsigned k = 0; k < sizeof M / sizeof *M; k++) if (addr[k] && sdk[2 + n] == addr[k]) { vt[2 + n] = M[k].fn; named++; break; }
+        if (module_of(sdk[2 + n]) != mod) { if (module_of(sdk[2 + n])) break; g_ngc_vt[2 + n] = sdk[2 + n]; continue; }   // another guest module: not this class's table
+        g_ngc_vt[2 + n] = (void *)ngc_v_zero;
+        for (unsigned k = 0; k < sizeof M / sizeof *M; k++) if (addr[k] && sdk[2 + n] == addr[k]) { g_ngc_vt[2 + n] = M[k].fn; named++; break; }
     }
-    built = 1; LOG("ngc: ProfanityFilter host vtable of %d slots (%d matched to the class's methods)", n, named);
-    return &vt[2];
+    g_ngc_built = 1; LOG("ngc: ProfanityFilter host vtable of %d slots (%d matched to the class's methods)", n, named);
+}
+static void *ngc_vtable(void) {
+    pthread_once(&g_ngc_once, ngc_vtable_init);
+    return g_ngc_built > 0 ? &g_ngc_vt[2] : NULL;
 }
 HLE_FORCE("_ZN2nn3ngc15ProfanityFilterC1Ev", "profanity filter, the word list is in a system save; the host builds none and gives the object a host vtable", void, h_ngc_Ctor, void *self) {
     void *vt = ngc_vtable(); if (vt && self) memcpy(self, &vt, sizeof vt);

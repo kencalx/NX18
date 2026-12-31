@@ -404,7 +404,7 @@ struct LauncherView: View {
     @State private var appearance: NX18Appearance = NX18Appearance.current
     @ObservedObject private var linkMonitor = LauncherLinkMonitor.shared
     @State private var batteryLevel: Float = -1   // UIDevice batteryLevel (0...1, or -1 if unavailable)
-    @State private var batteryWasMonitoring = false
+    @State private var batteryAcquired = false
     @Environment(\.colorScheme) private var scheme
     @State private var arrived: Bool   // the arrival fade has run (once per launch)
     @MainActor static var arrivedOnce = false
@@ -450,7 +450,6 @@ struct LauncherView: View {
 
     private var name: String { gameContext.displayName }
     private var version: String? { gameContext.displayVersion }
-    private var background: Color { NX18Palette.background(tint: artwork.tint) }   // the art side's: dark in every look
     // About this game's lists (GuideViewer.swift LauncherAboutSheet): the game's languages by name, and what this app offers, from its rows (§18.1, derived)
     private var aboutLanguages: [String] { m.gateRow("DM_LANG")?.options?.map { $0.count > 1 ? $0[1] : $0[0] } ?? [] }
     private var aboutBadges: [String] {
@@ -489,7 +488,6 @@ struct LauncherView: View {
     }
     private var here: String { UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }   // this device in the save questions ("This iPad's save"); the Mac says "Mac"
     private var launcherFromEnv: Bool { LauncherModel.launcherSetByEnv() }   // an env file's or the launch's DM_LAUNCHER, not main.m's for a program record
-    private func ring(_ f: LauncherFocus) -> Bool { pad.connected && focus == f && sheet == nil && !cardOpen }   // the card's own focus only while it is open
 
     @ViewBuilder var body: some View {
         if tv { tvBody } else { phoneBody }
@@ -1458,8 +1456,10 @@ struct LauncherView: View {
     private var phoneBase: some View {
         drawn
             .onAppear {
-                batteryWasMonitoring = UIDevice.current.isBatteryMonitoringEnabled
-                UIDevice.current.isBatteryMonitoringEnabled = true
+                if !batteryAcquired {
+                    batteryAcquired = true
+                    LauncherBatteryMonitor.acquire()
+                }
                 batteryLevel = UIDevice.current.batteryLevel
                 guard !arrived else { return }
                 if Self.arrivedOnce { arrived = true; return }
@@ -1467,7 +1467,10 @@ struct LauncherView: View {
                 withAnimation(reduceMotion ? .easeOut(duration: 0.3) : .easeOut(duration: 0.55)) { arrived = true }
             }
             .onDisappear {
-                UIDevice.current.isBatteryMonitoringEnabled = batteryWasMonitoring
+                if batteryAcquired {
+                    batteryAcquired = false
+                    LauncherBatteryMonitor.release()
+                }
                 LauncherTV.phoneGone(screen)   // taken away without Play (Play ends the TV's copy itself): the TV goes black again
             }
             .onReceive(NotificationCenter.default.publisher(for: UIDevice.batteryLevelDidChangeNotification)) { _ in
@@ -1639,7 +1642,10 @@ struct LauncherView: View {
                 let canFrameMedia = artwork.art != nil || heroVideoActive
                 NX18Card(gameVersion: version, focused: pad.connected ? cardFocus : nil, glyphs: pad.connected ? pad.glyphs : nil, close: { closeCard() }, art: canFrameMedia,
                          profileRows: cardProfileRows, scrolls: wide && verticalSizeClass == .compact,   // short of height (iPhone landscape): the body scrolls
-                         adjustArt: canFrameMedia ? { closeCard(); beginFraming() } : nil)
+                         adjustArt: canFrameMedia ? { closeCard(); beginFraming() } : nil,
+                         gateAtStartOn: !m.skipAtStart,
+                         gateAtStartLocked: launcherFromEnv,
+                         toggleGateAtStart: { if !launcherFromEnv { m.skipAtStart.toggle() } })
                     .frame(width: w)
                     .frame(maxHeight: g.size.height - (wide ? 32 : 56), alignment: .top)
                     .padding(.leading, 16).padding(.top, wide ? 22 : 44)
@@ -1657,7 +1663,10 @@ struct LauncherView: View {
     }
     // The card's pad order (§20.1), as it reads top to bottom: ✕, the picture, name, the switch, the folder and saves rows while the switch is on, then Appearance
     private var cardOrder: [NX18CardItem] {
-        var o: [NX18CardItem] = [.close, .picture, .name, .profile]
+        var o: [NX18CardItem] = [.close, .picture, .name]
+        if NX18ProfileMiiHook.openStudio != nil { o.append(.miiStudio) }
+        o.append(.discordImport)
+        o.append(.profile)
         if NX18Profile.shared.enabled {
             o.append(.folder)
             if case .chosen = NX18Profile.shared.folderState { o.append(contentsOf: [.saves, .captures]) }
@@ -1838,14 +1847,6 @@ struct LauncherView: View {
         status.console = (deckChrome?.isSwitch2Cartridge == true ? .switch2 : nil) ?? m.console.flatMap(LauncherStatus.Console.init(rawValue:))
         refreshCloud()   // free memory left the line with the Gate panel (gate-ui O4), and its 2-second refresh with it
     }
-    // The Gate's status line (gate-ui O4, and the owner's console touches): the console, the preset, play time and when it was last played; cloud saves live in About this game
-    private var gateStatus: LauncherStatus {
-        var s = LauncherStatus()
-        s.console = status.console
-        s.preset = m.hasPresets ? m.presetLabel : nil
-        s.playMinutes = status.playMinutes; s.lastPlayed = status.lastPlayed
-        return s
-    }
     // This game's cloud-save folder as the start uses it (CloudSaves.m dm_cloud_saves_env): the NX 18 folder while the Profile shares this game's saves there, else the game's own
     // folder. The status and the Cloud saves page read only the own folder before, so a game whose saves went to the NX 18 folder (the Profile's Connect or Create) showed Off
     private func refreshCloud() { status.cloud = dmCloudFolderName() != nil ? .on : .off }
@@ -1864,6 +1865,7 @@ struct LauncherView: View {
             for env in m.gateEmbeddedMainIDs {
                 lines.append([LauncherFocus.tile(env)])
             }
+            lines.append([.action("preset.copy"), .action("preset.import")])
         case .customize:
             if pages.count > 1 { lines.append([.pageBack]) }
             for g in m.gateCustomizeGroups {
@@ -1879,20 +1881,22 @@ struct LauncherView: View {
             if pages.count > 1 { lines.append([.pageBack]) }
             lines.append([.action("cloud.choose")])
             if status.cloud != .off { lines.append([.action("cloud.off")]) }
-        case .controls:   // the Controller group (including extra rows), then the Touch controls group (LauncherPanel.swift controlsPage)
+        case .controls:   // the Controller group (including DM_RUMBLE and extra rows), then the Touch controls group (LauncherPanel.swift controlsPage)
             if pages.count > 1 { lines.append([.pageBack]) }
             lines += m.gateControllerRows.map { [LauncherFocus.row($0.env)] }
+            if let rumble = m.gateRow("DM_RUMBLE") { lines.append([LauncherFocus.row(rumble.env)]) }
             lines += m.gateControllerExtraRows.map { [LauncherFocus.row($0.env)] }
             if !m.gateControllerRows.isEmpty, m.controlsButton { lines.append([.action("controls.all")]) }   // Use for all my games, at the foot of the Controller group
             lines += m.gateTouchRows.map { [LauncherFocus.row($0.env)] }
-            if !m.gateTouchRows.isEmpty { lines.append([.action("touch.edit")]) }   // Edit layout, at the foot of the Touch controls group
+            if !m.gateTouchRows.isEmpty {
+                lines.append([.action("touch.edit")])   // Edit layout, at the foot of the Touch controls group
+                lines.append([.action("touch.copy"), .action("touch.import")])
+            }
         case .options(let env):
             lines.append([.pageBack]); lines += (m.gateRow(env)?.options ?? []).map { [LauncherFocus.option(env, $0[0])] }
         }
         return LauncherFocusMap(lines: lines)
     }
-    @Environment(\.dynamicTypeSize) private var typeSize
-    private var stackedChips: Bool { typeSize >= .xxLarge }   // the panel's 2 × 2 (and one column) chips: two a line for the controller too
 
     private func handle(_ e: LauncherPadEvent) {
         if TouchLayoutEditor.shown != nil { if e == .b { TouchLayoutEditor.closeShown() }; return }   // Edit layout's editor is up over the Gate: B closes it (Done), nothing reaches the Gate behind it
@@ -1939,6 +1943,8 @@ struct LauncherView: View {
                     if !launcherFromEnv { m.skipAtStart.toggle() }
                 case .picture: profileFlow.choosePicture(pad: true)
                 case .name: profileFlow.editName(pad: true)
+                case .miiStudio: closeCard(); NX18ProfileMiiHook.openStudio?()
+                case .discordImport: NotificationCenter.default.post(name: NX18Card.discordImportTrigger, object: nil)
                 case .profile: profileFlow.toggleProfile()
                 case .folder: profileFlow.chooseFolder(pad: true)
                 case .saves: profileFlow.savesTapped()
@@ -2191,6 +2197,7 @@ struct LauncherView: View {
                 withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
                     dockTab = nil
                     dockFocus = dockFocusIndex(for: tab)
+                    deckFocusZone = .dock
                 }
                 return
             }
@@ -2280,6 +2287,10 @@ struct LauncherView: View {
         case .action("cloud.off"): confirming = .confirmCloudOff
         case .action("controls.all"): if m.controlsShare == .ready { m.useControlsForAllGames() }
         case .action("touch.edit"): TouchLayoutEditor.openAtGate(m, titleID: gameContext.titleID)
+        case .action("preset.copy"): NotificationCenter.default.post(name: GatePanel.shareNoticeChanged, object: NX18ShareCode.copyPreset(from: m))
+        case .action("preset.import"): NotificationCenter.default.post(name: GatePanel.shareNoticeChanged, object: NX18ShareCode.importPresetFromClipboard(into: m))
+        case .action("touch.copy"): NotificationCenter.default.post(name: GatePanel.shareNoticeChanged, object: NX18ShareCode.copyTouchLayout())
+        case .action("touch.import"): NotificationCenter.default.post(name: GatePanel.shareNoticeChanged, object: NX18ShareCode.importTouchLayoutFromClipboard())
         case .action: break
         case .pageBack: handle(.b)
         case .reset: if m.changed { confirming = .confirmReset }
@@ -3133,6 +3144,7 @@ private struct Switch2FilesDrawer: View {
         }
         .onAppear { onItemCountChanged?(totalFocusItems) }
         .onChange(of: captures.count) { _, _ in onItemCountChanged?(totalFocusItems) }
+        .onChange(of: documents.count) { _, _ in onItemCountChanged?(totalFocusItems) }
         .task {
             let dirs = captureDirs.isEmpty
                 ? [FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("Captures")].compactMap { $0 }
@@ -3210,6 +3222,28 @@ private struct Switch2FilesDrawer: View {
             pop.permittedArrowDirections = []
         }
         top.present(vc, animated: true)
+    }
+}
+
+/// Reference-counted UIDevice battery monitoring so paged LauncherView instances never clobber one another on disappear.
+@MainActor private enum LauncherBatteryMonitor {
+    private static var refCount = 0
+    private static var wasEnabled = false
+
+    static func acquire() {
+        if refCount == 0 {
+            wasEnabled = UIDevice.current.isBatteryMonitoringEnabled
+            UIDevice.current.isBatteryMonitoringEnabled = true
+        }
+        refCount += 1
+    }
+
+    static func release() {
+        guard refCount > 0 else { return }
+        refCount -= 1
+        if refCount == 0 {
+            UIDevice.current.isBatteryMonitoringEnabled = wasEnabled
+        }
     }
 }
 

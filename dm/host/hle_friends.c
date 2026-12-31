@@ -167,6 +167,15 @@ int fr_async_check_ok(const void *ctx) {
     return found;
 }
 
+static void fr_async_evict(const void *ctx) {
+    if (!ctx) return;
+    pthread_mutex_lock(&g_fr_mu);
+    for (int i = 0; i < FR_ASYNC_RING_SIZE; i++) {
+        if (g_fr_async_ring[i] == ctx) g_fr_async_ring[i] = NULL;
+    }
+    pthread_mutex_unlock(&g_fr_mu);
+}
+
 int fr_data_count(void) {
     pthread_mutex_lock(&g_fr_mu);
     fr_refresh_locked();
@@ -276,7 +285,7 @@ static const fr_entry_t *fr_find_locked(uint64_t nsa_id) {
 HLE_FORCE("_ZN2nn7friends10InitializeEv", "connects to the friends service (cut)", void, h_fr_Initialize, void) {}
 // AsyncContext: no request is sent; the completion event fires immediately and the result comes from the active-friends ring
 HLE_FORCE("_ZN2nn7friends12AsyncContextC1Ev", "async context creates no session (cut)", void, h_fr_AcCtor, void *self) { (void)self; }
-HLE_FORCE("_ZN2nn7friends12AsyncContextD1Ev", "async context has no session to close (cut)", void, h_fr_AcDtor, void *self) { (void)self; }
+HLE_FORCE("_ZN2nn7friends12AsyncContextD1Ev", "async context has no session to close (cut)", void, h_fr_AcDtor, void *self) { fr_async_evict(self); }
 HLE_FORCE("_ZN2nn7friends12AsyncContext14GetSystemEventEPNS_2os11SystemEventE", "completion event fires immediately (cut)", Result, h_fr_AcGetEv, void *self, void *ev) { (void)self; hle_signal_system_event(ev); return RES_OK; }
 HLE_FORCE("_ZNK2nn7friends12AsyncContext9GetResultEv", "async result succeeds only for recorded active-friends operations", Result, h_fr_AcResult, const void *self) {
     return fr_async_check_ok(self) ? RES_OK : RES_FAIL;

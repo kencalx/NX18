@@ -801,23 +801,12 @@ struct SettingsView: View {
         cleaningStorage = true
         defer { cleaningStorage = false }
         let before = storageRows.compactMap(\.build).reduce(Int64(0), +)
-        let activeIDs = Set(library.jobs.compactMap { $0.value.isActive ? $0.key : nil })
-        let playingID = library.playing
-        let idleWorkDirs: [URL] = storageRows.compactMap { r in
-            guard let dir = r.buildFolder, !activeIDs.contains(r.id), playingID != r.id else { return nil }
-            return dir
-        }
-        await Task.detached(priority: .utility) {
-            for dir in idleWorkDirs {
-                BuildCleanup.cleanTempFiles(in: dir)
-                BuildCleanup.purgeHeavyBuildArtifacts(in: dir)
-            }
-        }.value
+        let cleanedGames = await library.cleanIdleBuildCaches(rows: storageRows)
         await loadStorageSummary()
         let after = storageRows.compactMap(\.build).reduce(Int64(0), +)
         let freed = max(0, before - after)
         storageCleanupBanner = freed > 0
-            ? "Cleaned \(formatBytes(freed)) of build caches across \(idleWorkDirs.count) idle game(s)."
+            ? "Cleaned \(formatBytes(freed)) of build caches across \(cleanedGames) idle game(s)."
             : "No reclaimable build caches found."
     }
 

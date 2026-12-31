@@ -72,8 +72,6 @@ struct ConsoleBuildImportView: View {
     @State private var showBeamLinkQRScanner: Bool = false
     @Environment(\.dismiss) private var dismiss
     @State private var padToken: UUID?
-    @State private var padActive: Bool = false
-    @State private var focusedAction: Int = 0
 
     private enum SingleArchiveTarget {
         case base, update
@@ -205,18 +203,28 @@ struct ConsoleBuildImportView: View {
         }
     }
 
+    private var hasChildModalOpen: Bool {
+        showBeamLinkQRScanner || showCartFolderPicker || showFileImporter
+            || showSingleArchiveImporter || showDLCImporter || showShareSheet
+    }
+
     private func handlePad(_ action: BeamPadAction) {
+        if hasChildModalOpen {
+            if action == .cancel {
+                if showBeamLinkQRScanner { showBeamLinkQRScanner = false }
+                else if showCartFolderPicker { showCartFolderPicker = false }
+                else if showShareSheet { showShareSheet = false }
+            }
+            return
+        }
         let modes = ConsoleAddCartMode.allCases
         switch action {
         case .cancel:
-            if showBeamLinkQRScanner { showBeamLinkQRScanner = false }
-            else { dismiss() }
+            dismiss()
         case .shoulderLeft, .left:
-            padActive = true
             let cur = modes.firstIndex(of: activeMode) ?? 0
             activeMode = modes[(cur - 1 + modes.count) % modes.count]
         case .shoulderRight, .right:
-            padActive = true
             let cur = modes.firstIndex(of: activeMode) ?? 0
             activeMode = modes[(cur + 1) % modes.count]
         case .actionX:
@@ -1585,7 +1593,11 @@ struct ConsoleBuildImportView: View {
             if url.pathExtension.lowercased() == "nx" {
                 onDeviceBuilder.setBaseArchive(url)
                 onDeviceBuilder.lastError = nil
-                importFeedback = "Loaded \(url.lastPathComponent) into On-Device Builder as an NX Virtual Cartridge (no prod.keys needed). Tap \"Build on Device\" above to install."
+                withAnimation(.easeOut(duration: 0.16)) {
+                    showAllSections = false
+                    activeMode = .buildOnDevice
+                }
+                importFeedback = "Loaded \(url.lastPathComponent) into On-Device Builder as an NX Virtual Cartridge (no prod.keys needed)."
                 Task {
                     await onDeviceBuilder.inspectSelectedBaseArchiveIfNeeded()
                 }

@@ -311,6 +311,11 @@ static void ndve_build(void) {
 static inline void ndve_ane_invalidate(void) {
     atomic_fetch_add_explicit(&g_nd.ane_gen, 1u, memory_order_acq_rel);
     atomic_store_explicit(&g_nd.ane_done_slot, -1, memory_order_release);
+    for (int s = 0; s < 2; s++) {
+        if (g_nd.ane_out[s] && !atomic_load_explicit(&g_nd.ane_busy[s], memory_order_acquire)) {
+            memset(g_nd.ane_out[s].contents, 0, g_nd.ane_out[s].length);
+        }
+    }
 }
 static int ndve_fail(NvShader *cs, const char *why) {
     if (g_nd.pos > 1) { g_nd.off = 1; MLOG("[RED] NDVE engine: %s at %s after %d of the network's dispatches were skipped; the engine is off from now on (this frame's movie picture is not updated)", why, cs->key, g_nd.pos - 1); }
@@ -501,8 +506,9 @@ static int ndve_ane_submit(id<MTLTexture> rgba, id<MTLTexture> dst, int want_out
     const int slot = (done >= 0) ? (done ^ 1) : (g_nd.ane_next_slot & 1);
     const int can_pack = (slot != done) && !atomic_load_explicit(&g_nd.ane_busy[slot], memory_order_acquire);
     id<MTLTexture> target = dst ? dst : g_nd.ane_pic;
-    const int do_unpack = (done >= 0) || want_out_even_if_warming;
-    if (!can_pack && !do_unpack) return 0;
+    const int do_unpack = (done >= 0);
+    const int do_pass_through = (!do_unpack && want_out_even_if_warming);
+    if (!can_pack && !do_unpack && !do_pass_through) return 0;
     g_nd.ane_last_sub = g_sub_serial;
     g_nd.gpu_last_sub = g_sub_serial;
     g_nd.gpu_seq = g_fence + 1;
@@ -522,15 +528,19 @@ static int ndve_ane_submit(id<MTLTexture> rgba, id<MTLTexture> dst, int want_out
     if (do_unpack) {
         if (can_pack && target == rgba) [ce barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()];
         sc_forget(target);
-        const int use_slot = done >= 0 ? done : 0;
+        const int use_slot = done;
         [ce setComputePipelineState:g_nd.ps_ane_unpack];
         [at setTexture:rgba.gpuResourceID atIndex:0];
-        [at setTexture:(done >= 0 ? g_nd.ane_ref[use_slot] : rgba).gpuResourceID atIndex:1];
+        [at setTexture:g_nd.ane_ref[use_slot].gpuResourceID atIndex:1];
         [at setTexture:target.gpuResourceID atIndex:2];
         [at setAddress:g_nd.ane_out[use_slot].gpuAddress atIndex:0];
-        [at setAddress:g_nd.ane_flags.gpuAddress + (done >= 0 ? 0u : 128u) atIndex:1];
+        [at setAddress:g_nd.ane_flags.gpuAddress atIndex:1];
         [at setAddress:g_nd.args.gpuAddress atIndex:4];
         [ce dispatchThreadgroups:MTLSizeMake((960 + 31) / 32, (540 + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    } else if (do_pass_through && target != rgba) {
+        // Warm-up pass-through without reading ane_out[0] while ANE may be writing it or before first valid delta.
+        sc_forget(target);
+        enc_b_copy_texture(ce, rgba, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(1920, 1080, 1), target, 0, 0, MTLOriginMake(0, 0, 0));
     }
     enc_c_end(ce);
     args_dirty_all();
@@ -570,7 +580,7 @@ static int ndve_ane_submit(id<MTLTexture> rgba, id<MTLTexture> dst, int want_out
     if (done >= 0 && !g_nd.ane_frames++) {
         MLOG("NDVE ANE: first movie frame enhanced by dedicated Apple Neural Engine U-Net (0%% GPU U-Net compute)");
     }
-    return done >= 0 ? 2 : (do_unpack ? 1 : 0);
+    return done >= 0 ? 2 : (do_pass_through ? 1 : 0);
 }
 // The image (img) or texture (tex) binding of a stage-5 reflection entry, or nil; *id_out (when given) its texture ID
 static id<MTLTexture> ndve_tex_id(NvShader *cs, int kind, int reg, int *id_out) {

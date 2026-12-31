@@ -190,6 +190,7 @@ struct BeamStreamView: View {
         .persistentSystemOverlays(.hidden)
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
+            BeamConsoleGamepad.shared.pauseForStream()
             ConsoleSocialManager.shared.setStreamQuietMode(true)
             client.onToggleHUD = {
                 toggleHUD(fromController: true)
@@ -208,6 +209,7 @@ struct BeamStreamView: View {
             client.onHUDPadAction = nil
             client.stop()
             ConsoleSocialManager.shared.setStreamQuietMode(false)
+            BeamConsoleGamepad.shared.resumeFromStream()
         }
     }
 

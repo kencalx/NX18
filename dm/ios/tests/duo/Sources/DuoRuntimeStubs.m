@@ -280,13 +280,12 @@ bool dm_menu_net_status(char *out_title, int title_cap, char *out_subtitle, int 
     if (out_subtitle && sub_cap > 0) out_subtitle[0] = 0;
     return false;
 }
-void dm_vitals_bench_start(void) {}
-int dm_vitals_bench_status(char *out_title, int title_cap, char *out_sub, int sub_cap) {
-    if (out_title && title_cap > 0) out_title[0] = 0;
-    if (out_sub && sub_cap > 0) out_sub[0] = 0;
-    return 0;
-}
 void dm_thermal_set(int level) { (void)level; }
+bool dm_replay_clip_available(void) { return false; }
+bool dm_replay_clip_save(const char *out_mp4_path, void (*done)(void *ctx, const char *path, int ok), void *ctx) {
+    (void)out_mp4_path; (void)done; (void)ctx; return false;
+}
+int dm_audio_io_effective_ms(void) { return 5; }
 void dm_gov_flush_cache(int force) { (void)force; }
 int dm_has_camera_aspect(void) { return 0; }
 int dm_joy_mouse_wanted(void) { return 0; }

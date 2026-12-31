@@ -1102,7 +1102,7 @@ static void *nq_worker(void *unused) {
                         } else {
                             g_exec_yield=NULL; mtl_exec_has_dispatch(-1); mtl_exec_set_mdx_hint(1); mtl_exec_rest(NULL,0);
                             uint64_t split_f=mtl_sub_commit();
-                            if(split_f>q->physical) q->physical=split_f;
+                            pthread_mutex_lock(&nq_mu); if(split_f>q->physical) q->physical=split_f; pthread_mutex_unlock(&nq_mu);
                             mtl_sub_begin(); mtl_pool_reap(oldest); mtl_sub_ready(j->submitted>q->wait_passed?j->submitted:q->wait_passed); mtl_sub_cpu_limit(j->written>q->wait_written?j->written:q->wait_written); nvn_ft_poll();
                             g_exec_yield=nq_yield_on()?nq_sub_yield:NULL;
                         }

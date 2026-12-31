@@ -828,10 +828,20 @@ private struct MacMiniJoyConGlyph: View {
 struct MacVirtualCartDesignCard: View {
     @Environment(Library.self) private var library
     let game: LibraryGame
+    @State private var loadedDesign: VirtualCartDesign?
+
+    private struct LoadKey: Equatable {
+        let gameID: UUID
+        let titleID: String
+        let isSwitch2: Bool
+        let revision: Int
+    }
 
     var body: some View {
         let rev = MacCartDesignRevisionStore.shared.revision
-        let design = MacVirtualCartDesignStore.load(for: game)
+        let tid = MacVirtualCartDesignStore.effectiveTitleID(for: game)
+        let isSw2 = MacVirtualCartDesignStore.isSwitch2(for: game)
+        let design = loadedDesign ?? .defaultDesign(titleID: tid, isSwitch2: isSw2)
 
         GroupBox {
             HStack(spacing: 16) {
@@ -916,6 +926,15 @@ struct MacVirtualCartDesignCard: View {
             }
             .padding(8)
         }
+        .task(id: LoadKey(gameID: game.id, titleID: tid, isSwitch2: isSw2, revision: rev)) {
+            let g = game
+            let fetched = await Task.detached(priority: .userInitiated) {
+                MacVirtualCartDesignStore.load(for: g)
+            }.value
+            if !Task.isCancelled {
+                loadedDesign = fetched
+            }
+        }
     }
 }
 
@@ -941,6 +960,16 @@ struct MacVirtualCartDesignerSheet: View {
     @State private var framingSource: FramingWrapper?
     @State private var statusBanner: String?
     @State private var errorMessage: String?
+    @State private var canFrameArt = false
+    @State private var canFrameVideo = false
+
+    private struct MediaCheckKey: Equatable {
+        let gameID: UUID
+        let artPath: String?
+        let builtArt: String?
+        let videoPath: String?
+        let revision: Int
+    }
 
     private enum PreviewMode: String, CaseIterable, Identifiable {
         case card2D = "2D Card"
@@ -1257,7 +1286,7 @@ struct MacVirtualCartDesignerSheet: View {
                                     title: "Hero Key Art",
                                     detail: g.art?.lastPathComponent ?? (g.builtArt != nil ? "Default build art" : "None"),
                                     hasCustom: g.art != nil,
-                                    canFrame: HomeBackdrop.packedArt(for: g) != nil,
+                                    canFrame: canFrameArt,
                                     onImport: { beginImport(.heroArt) },
                                     onFrame: {
                                         if let img = HomeBackdrop.packedArt(for: g) {
@@ -1273,7 +1302,7 @@ struct MacVirtualCartDesignerSheet: View {
                                     title: "Hero Video (.mp4 / .mov)",
                                     detail: g.artVideo?.lastPathComponent ?? "None",
                                     hasCustom: g.artVideo != nil,
-                                    canFrame: g.artVideo.map { FileManager.default.fileExists(atPath: $0.path) } ?? false,
+                                    canFrame: canFrameVideo,
                                     onImport: { beginImport(.heroVideo) },
                                     onFrame: {
                                         if let v = g.artVideo {
@@ -1358,13 +1387,37 @@ struct MacVirtualCartDesignerSheet: View {
                 .padding(.vertical, 12)
             }
             .frame(minWidth: 860, idealWidth: 920, minHeight: 620, idealHeight: 680)
-            .onAppear {
+            .task(id: gameID) {
                 if !loaded {
-                    let initial = MacVirtualCartDesignStore.load(for: g)
-                    design = initial
-                    shellColor = Color(cartHex: initial.shellColorHex)
-                    bannerColor = Color(cartHex: initial.bannerColorHex)
-                    loaded = true
+                    let initial = await Task.detached(priority: .userInitiated) {
+                        MacVirtualCartDesignStore.load(for: g)
+                    }.value
+                    if !Task.isCancelled {
+                        design = initial
+                        shellColor = Color(cartHex: initial.shellColorHex)
+                        bannerColor = Color(cartHex: initial.bannerColorHex)
+                        loaded = true
+                    }
+                }
+            }
+            .task(id: MediaCheckKey(
+                gameID: g.id,
+                artPath: g.art?.path,
+                builtArt: g.builtArt,
+                videoPath: g.artVideo?.path,
+                revision: previewRevision
+            )) {
+                let artPaths = [g.art?.path, g.builtArt].compactMap { $0 }
+                let videoPath = g.artVideo?.path
+                let (hasArt, hasVideo) = await Task.detached(priority: .userInitiated) {
+                    let fm = FileManager.default
+                    let artOK = artPaths.contains { fm.fileExists(atPath: $0) }
+                    let vidOK = videoPath.map { fm.fileExists(atPath: $0) } ?? false
+                    return (artOK, vidOK)
+                }.value
+                if !Task.isCancelled {
+                    canFrameArt = hasArt
+                    canFrameVideo = hasVideo
                 }
             }
             .sheet(isPresented: $showFull3D) {

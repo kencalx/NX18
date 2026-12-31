@@ -449,17 +449,6 @@ struct NX18SectionHeader: View {
     }
 }
 
-extension View {
-    // The controller's focus: a cyan 2 pt outline around the item, just outside it (a capsule with a large radius). It takes no touches
-    func nx18Focus(_ on: Bool, cornerRadius: CGFloat = 10) -> some View {
-        overlay {
-            if on {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).strokeBorder(NX18Palette.cyan, lineWidth: 2).padding(-3).allowsHitTesting(false)
-            }
-        }
-    }
-}
-
 
 // The line under the game's name: the console the game was built for, when it was last played, cloud saves and free memory, each only when known. The launcher passes what
 // it knows (launcher.json's console, Documents/save's newest file, CloudSaves, os_proc_available_memory) and refreshes it
@@ -518,15 +507,6 @@ struct LauncherStatus: Equatable {
     }
 }
 // The status line as one wrapping line of muted text with the console's coloured dot, read by VoiceOver as one sentence. Nothing for a status with nothing known
-// The Gate's greeting beside the NX 18 mark, fading after a few seconds (the owner's console touches, X2.0; moved 12-02): by the hour, with the Profile's name unless it is the default
-enum LauncherGreeting {
-    static func text(name: String, hour: Int) -> String {
-        let part = switch hour { case 5..<12: "Good morning"; case 12..<17: "Good afternoon"; case 17..<22: "Good evening"; default: "Welcome back" }
-        let n = name.trimmingCharacters(in: .whitespaces)
-        return n.isEmpty || n == "Player" ? part : "\(part), \(n)"
-    }
-}
-
 struct LauncherStatusLine: View {
     let status: LauncherStatus
     var color: Color = NX18Palette.muted

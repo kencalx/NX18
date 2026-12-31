@@ -14,7 +14,7 @@ The 1.0.0 Switch cartridge (`v0`) has six AArch64 programs on Nintendo SDK 20.5.
 ## What it needs
 
 - Pack the six programs together from the cartridge. The Mac host uses the existing `oe::ExecuteProgram` support and shares one save across them.
-- Program 0 uses `shaderless on`. Its 2,272 bytes of main text initialize the SDK and then hand off to program 1 without creating a renderer. [Packing a non-rendering entry program](../../../docs/reference/packing.md)
+- Program 0 is a non-rendering entry dispatcher: its 2,272 bytes of main text initialize the SDK and hand off to program 1 without creating a renderer. [Packing a non-rendering entry program](../../../docs/reference/packing.md)
 - The three DLC NSPs supply licences for indices 239, 901 and 902. Their contents are already in the game.
 
 ## Mac testing

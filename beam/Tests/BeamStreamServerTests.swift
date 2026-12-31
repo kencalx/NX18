@@ -5,14 +5,18 @@ import Testing
 @Suite("Beam Stream v1 Control Plane")
 @MainActor
 struct BeamStreamServerTests {
-    private func makeLibrary() -> Library {
-        let suite = "org.nx18.beam.stream.tests.\(UUID().uuidString)"
+    private func makeLibrary() -> (library: Library, cleanup: () -> Void) {
+        let suite = "org.nx18.beam.test.stream.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         let settings = BeamSettings(defaults: defaults)
         let tmpDir = FileManager.default.temporaryDirectory
             .appending(path: "nx18-stream-test-\(UUID().uuidString)", directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        return Library(settings: settings, folder: tmpDir)
+        let cleanup: () -> Void = {
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: tmpDir)
+        }
+        return (Library(settings: settings, folder: tmpDir), cleanup)
     }
 
     private func pair(_ server: BeamLinkServer) async -> String {
@@ -44,7 +48,8 @@ struct BeamStreamServerTests {
     @Test("stream start requires bearer auth")
     func streamStartRequiresAuth() async {
         let server = BeamLinkServer(storage: InMemoryBeamLinkTokenStore())
-        let lib = makeLibrary()
+        let (lib, cleanup) = makeLibrary()
+        defer { cleanup() }
         let req = BeamLinkHTTP.Request(
             method: "POST",
             path: "/api/v1/stream/start",
@@ -60,7 +65,8 @@ struct BeamStreamServerTests {
     func streamStatusAndStopIdle() async {
         let server = BeamLinkServer(storage: InMemoryBeamLinkTokenStore())
         let token = await pair(server)
-        let lib = makeLibrary()
+        let (lib, cleanup) = makeLibrary()
+        defer { cleanup() }
 
         let statusReq = BeamLinkHTTP.Request(
             method: "GET",
@@ -90,7 +96,8 @@ struct BeamStreamServerTests {
     func streamStartUnknownTitle404() async {
         let server = BeamLinkServer(storage: InMemoryBeamLinkTokenStore())
         let token = await pair(server)
-        let lib = makeLibrary()
+        let (lib, cleanup) = makeLibrary()
+        defer { cleanup() }
 
         let req = BeamLinkHTTP.Request(
             method: "POST",
@@ -110,7 +117,8 @@ struct BeamStreamServerTests {
     func streamStartUnbuiltMacApp409() async {
         let server = BeamLinkServer(storage: InMemoryBeamLinkTokenStore())
         let token = await pair(server)
-        let lib = makeLibrary()
+        let (lib, cleanup) = makeLibrary()
+        defer { cleanup() }
         let gameID = UUID()
         lib.games.append(LibraryGame(
             id: gameID,
@@ -136,7 +144,8 @@ struct BeamStreamServerTests {
     func gamesListIncludesCanStream() async {
         let server = BeamLinkServer(storage: InMemoryBeamLinkTokenStore())
         let token = await pair(server)
-        let lib = makeLibrary()
+        let (lib, cleanup) = makeLibrary()
+        defer { cleanup() }
         lib.games.append(LibraryGame(
             id: UUID(),
             source: URL(fileURLWithPath: "/tmp/nonexistent-nx18-stream-test"),

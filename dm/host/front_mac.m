@@ -56,8 +56,6 @@ static void merge_rumble_to(void (*sink)(const dm_haptic_state *));
 // The power state for the power detail line (hle_nvn.c power_detail, DM_POWER_DETAIL): the internal battery's level and charging state (IOPowerSources; a Mac with no battery
 // has none, and the line says so once) and Low Power Mode (NSProcessInfo). Both are safe off the main thread
 int dm_power_source(int *pct, int *state, int *lpm) {
-    static dispatch_once_t ior_once;
-    dispatch_once(&ior_once, ^{ dm_ioreport_start(); });
     int known = 2; *pct = -1; *state = 0; *lpm = NSProcessInfo.processInfo.lowPowerModeEnabled;
     CFTypeRef info = IOPSCopyPowerSourcesInfo(); if (!info) return known;
     CFArrayRef list = IOPSCopyPowerSourcesList(info);

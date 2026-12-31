@@ -28,7 +28,9 @@ final class BeamConsoleGamepad {
 
     private(set) var connectedCount: Int = 0
     private(set) var isPausedForGameplay: Bool = false
+    private(set) var isPausedForStream: Bool = false
     var hasConnectedController: Bool { connectedCount > 0 }
+    private var isPaused: Bool { isPausedForGameplay || isPausedForStream }
 
     @ObservationIgnored private var handlerStack: [(token: UUID, handler: @MainActor (BeamPadAction) -> Void)] = []
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
@@ -42,15 +44,18 @@ final class BeamConsoleGamepad {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.refreshConnectedCount()
-                if !self.handlerStack.isEmpty && !self.isPausedForGameplay {
-                    self.attachAll()
+                if !self.handlerStack.isEmpty && !self.isPaused {
+                    self.attachAll(forceRebind: false)
                 }
             }
         })
         observers.append(nc.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.clearRepeat()
-                self?.refreshConnectedCount()
+                guard let self else { return }
+                self.clearRepeat()
+                let live = Set(GCController.controllers().map { ObjectIdentifier($0) })
+                self.attachedControllers.formIntersection(live)
+                self.refreshConnectedCount()
             }
         })
         observers.append(nc.addObserver(forName: Notification.Name("NX18BeamWillEnterGameplay"), object: nil, queue: .main) { [weak self] _ in
@@ -66,13 +71,28 @@ final class BeamConsoleGamepad {
     func resumeForConsole() {
         isPausedForGameplay = false
         refreshConnectedCount()
-        if !handlerStack.isEmpty {
-            attachAll()
+        if !handlerStack.isEmpty && !isPaused {
+            attachAll(forceRebind: true)
+        }
+    }
+
+    func pauseForStream() {
+        isPausedForStream = true
+        clearRepeat()
+        detachAll()
+    }
+
+    func resumeFromStream() {
+        isPausedForStream = false
+        refreshConnectedCount()
+        if !handlerStack.isEmpty && !isPaused {
+            attachAll(forceRebind: true)
         }
     }
 
     func stopForGameplay() {
         isPausedForGameplay = true
+        isPausedForStream = false
         clearRepeat()
         handlerStack.removeAll()
         detachAll()
@@ -80,20 +100,22 @@ final class BeamConsoleGamepad {
 
     @discardableResult
     func pushHandler(_ handler: @escaping @MainActor (BeamPadAction) -> Void) -> UUID {
-        let wasEmpty = handlerStack.isEmpty
         let token = UUID()
         handlerStack.append((token, handler))
-        if wasEmpty && !isPausedForGameplay {
-            attachAll()
+        clearRepeat()
+        if !isPaused {
+            attachAll(forceRebind: true)
         }
         return token
     }
 
     func popHandler(_ token: UUID) {
         handlerStack.removeAll { $0.token == token }
+        clearRepeat()
         if handlerStack.isEmpty {
-            clearRepeat()
             detachAll()
+        } else if !isPaused {
+            attachAll(forceRebind: true)
         }
     }
 
@@ -120,7 +142,7 @@ final class BeamConsoleGamepad {
     }
 
     private func emit(_ action: BeamPadAction) {
-        guard !isPausedForGameplay, let top = handlerStack.last else { return }
+        guard !isPaused, let top = handlerStack.last else { return }
         top.handler(action)
     }
 
@@ -128,12 +150,14 @@ final class BeamConsoleGamepad {
         connectedCount = GCController.controllers().count
     }
 
-    private func attachAll() {
+    private func attachAll(forceRebind: Bool = false) {
         let ctrls = GCController.controllers()
         connectedCount = ctrls.count
+        let live = Set(ctrls.map { ObjectIdentifier($0) })
+        attachedControllers.formIntersection(live)
         for ctrl in ctrls {
             let oid = ObjectIdentifier(ctrl)
-            if attachedControllers.contains(oid) { continue }
+            if !forceRebind && attachedControllers.contains(oid) { continue }
             attachedControllers.insert(oid)
             ctrl.handlerQueue = .main
 

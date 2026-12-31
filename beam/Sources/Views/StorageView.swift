@@ -102,7 +102,7 @@ struct StorageView: View {
                                 .help("Show the build folder in Finder").accessibilityLabel("Show \(r.title)'s build folder in Finder")
                             Button("Move to Trash", systemImage: "trash") { trashing = r }.labelStyle(.iconOnly)
                                 .help("Move the build folder to the Trash").accessibilityLabel("Move \(r.title)'s build folder to the Trash")
-                                .disabled((library.jobs[r.id]?.isActive ?? false) || library.playing == r.id)
+                                .disabled((library.jobs[r.id]?.isActive ?? false) || (VirtualCartManager.shared.jobs[r.id]?.isActive ?? false) || library.playing == r.id)
                         }
                     }
                 }.width(70)
@@ -157,23 +157,12 @@ struct StorageView: View {
         cleaningAll = true
         defer { cleaningAll = false }
         let before = rows.compactMap(\.build).reduce(0, +)
-        let activeIDs = Set(library.jobs.compactMap { $0.value.isActive ? $0.key : nil })
-        let playingID = library.playing
-        let idleWorkDirs: [URL] = rows.compactMap { r in
-            guard let dir = r.buildFolder, !activeIDs.contains(r.id), playingID != r.id else { return nil }
-            return dir
-        }
-        await Task.detached(priority: .utility) {
-            for dir in idleWorkDirs {
-                BuildCleanup.cleanTempFiles(in: dir)
-                BuildCleanup.purgeHeavyBuildArtifacts(in: dir)
-            }
-        }.value
+        let cleanedGames = await library.cleanIdleBuildCaches(rows: rows)
         await load()
         let after = rows.compactMap(\.build).reduce(0, +)
         let freed = max(0, before - after)
         lastCleanedBanner = freed > 0
-            ? "Cleaned \(size(freed)) of build caches across \(idleWorkDirs.count) idle game(s)."
+            ? "Cleaned \(size(freed)) of build caches across \(cleanedGames) idle game(s)."
             : "No reclaimable build caches found."
     }
 
@@ -183,5 +172,65 @@ struct StorageView: View {
         let games = library.games, space = settings.buildSpace
         rows = await Task.detached { Storage.rows(games, buildSpace: space) }.value
         loading = false
+    }
+}
+
+extension Library {
+    /// Cleans temporary and heavy build caches for every idle game in `rows`, skipping games with an
+    /// active build job, active Virtual Cart job, or active gameplay session, while preserving built
+    /// outputs and any game icons stored inside the purged build area.
+    func cleanIdleBuildCaches(rows: [StorageRow]) async -> Int {
+        let activeBuildIDs = Set(jobs.compactMap { $0.value.isActive ? $0.key : nil })
+        let activeCartIDs = Set(VirtualCartManager.shared.jobs.compactMap { $0.value.isActive ? $0.key : nil })
+        let playingID = playing
+
+        struct CleanTarget: Sendable {
+            let gameID: UUID
+            let workDir: URL
+            let keepOutputs: [URL]
+            let builtIcon: String?
+        }
+
+        let targets: [CleanTarget] = rows.compactMap { r in
+            guard let dir = r.buildFolder,
+                  !activeBuildIDs.contains(r.id),
+                  !activeCartIDs.contains(r.id),
+                  playingID != r.id else {
+                return nil
+            }
+            let game = games.first(where: { $0.id == r.id })
+            var keep: [URL] = []
+            if let out = r.outputPath { keep.append(out) }
+            if let app = macApp(r.id) { keep.append(app) }
+            if let g = game, let nx = VirtualCartManager.resolveVirtualCartURL(for: g) {
+                keep.append(nx)
+            }
+            return CleanTarget(gameID: r.id, workDir: dir, keepOutputs: keep, builtIcon: game?.builtIcon)
+        }
+
+        let relocatedIcons: [(UUID, String)] = await Task.detached(priority: .utility) {
+            var updates: [(UUID, String)] = []
+            for t in targets {
+                if let preserved = BuildCleanup.preserveIconIfInsidePurgedArea(iconPath: t.builtIcon, work: t.workDir),
+                   preserved != t.builtIcon {
+                    updates.append((t.gameID, preserved))
+                }
+                BuildCleanup.cleanTempFiles(in: t.workDir)
+                BuildCleanup.purgeHeavyBuildArtifacts(in: t.workDir, keepOutputs: t.keepOutputs)
+            }
+            return updates
+        }.value
+
+        if !relocatedIcons.isEmpty {
+            var changed = false
+            for (gid, newPath) in relocatedIcons {
+                if let idx = games.firstIndex(where: { $0.id == gid }), games[idx].builtIcon != newPath {
+                    games[idx].builtIcon = newPath
+                    changed = true
+                }
+            }
+            if changed { save() }
+        }
+        return targets.count
     }
 }

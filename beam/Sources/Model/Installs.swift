@@ -9,6 +9,8 @@ struct InstallBuildFingerprint: Codable, Sendable, Equatable {
     var target: BuildRequest.Target
     var gpu: String?
     var package: String?
+    var titleId: String? = nil
+    var programIndex: Int? = nil
     var bundleID: String
     var appName: String?
     var noMods: Bool
@@ -17,10 +19,12 @@ struct InstallBuildFingerprint: Codable, Sendable, Equatable {
     var separateRomFS: Bool = false
     var inputsDigest: String
 
-    init(nx18: BuiltFrom, target: BuildRequest.Target, gpu: String? = nil, package: String? = nil, bundleID: String,
+    init(nx18: BuiltFrom, target: BuildRequest.Target, gpu: String? = nil, package: String? = nil,
+         titleId: String? = nil, programIndex: Int? = nil, bundleID: String,
          appName: String? = nil, noMods: Bool, artFocus: String? = nil, languages: [String]? = nil,
          separateRomFS: Bool = false, inputsDigest: String) {
-        self.nx18 = nx18; self.target = target; self.gpu = gpu; self.package = package; self.bundleID = bundleID
+        self.nx18 = nx18; self.target = target; self.gpu = gpu; self.package = package
+        self.titleId = titleId; self.programIndex = programIndex; self.bundleID = bundleID
         self.appName = appName; self.noMods = noMods; self.artFocus = artFocus; self.languages = languages
         self.separateRomFS = separateRomFS; self.inputsDigest = inputsDigest
     }
@@ -31,6 +35,8 @@ struct InstallBuildFingerprint: Codable, Sendable, Equatable {
         target = try c.decode(BuildRequest.Target.self, forKey: .target)
         gpu = try c.decodeIfPresent(String.self, forKey: .gpu)
         package = try c.decodeIfPresent(String.self, forKey: .package)
+        titleId = try c.decodeIfPresent(String.self, forKey: .titleId)
+        programIndex = try c.decodeIfPresent(Int.self, forKey: .programIndex)
         bundleID = try c.decode(String.self, forKey: .bundleID)
         appName = try c.decodeIfPresent(String.self, forKey: .appName)
         noMods = try c.decode(Bool.self, forKey: .noMods)
@@ -88,7 +94,8 @@ struct InstallBuildFingerprint: Codable, Sendable, Equatable {
         feedFile("logo", req.logo)
         feedFile("icon", req.icon)
         let digest = h.finalize().map { String(format: "%02x", $0) }.joined()
-        return InstallBuildFingerprint(nx18: nx18, target: req.target, gpu: req.gpu, package: req.package, bundleID: bundleID,
+        return InstallBuildFingerprint(nx18: nx18, target: req.target, gpu: req.gpu, package: req.package,
+                                       titleId: req.titleId, programIndex: req.programIndex, bundleID: bundleID,
                                        appName: req.appName, noMods: req.noMods, artFocus: req.artFocus?.text,
                                        languages: GameLanguages.fingerprintKey(for: req.languages),
                                        separateRomFS: req.romfsSeparate, inputsDigest: digest)

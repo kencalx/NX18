@@ -476,10 +476,9 @@ private struct BeamWidgetView: View {
         let top = entry.games[0]
         return VStack(alignment: .leading, spacing: 8) {
             header(compact: true)
-            linked(top) {
-                heroCard(top, compact: true, hero: hero)
-            }
+            heroCard(top, compact: true, hero: hero)
         }
+        .widgetURL(top.deepLinkURL)
     }
 
     // MARK: Medium (4-game Adaptive Glass Switch 2 Shelf)

@@ -58,8 +58,11 @@ extension Library {
                 shaderStale[g.id] = .shaders
                 continue
             }
-            if let b = g.lastBuild, b.ok {
+            if let b = g.macBuildRecord ?? g.lastBuild, b.ok {
                 built.append(RebuildRule.Built(id: g.id, from: b.nx18, titles: RebuildRule.titles(of: g.identity)))
+            } else if g.lastBuild == nil {
+                // Playable .nx cart added/converted without a prior Mac build still tracks checkout/chain updates.
+                built.append(RebuildRule.Built(id: g.id, from: nil, titles: RebuildRule.titles(of: g.identity)))
             }
         }
 

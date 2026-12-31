@@ -8,9 +8,12 @@ enum Tool {
     /// `log`: the output is written there, through `logFilter` when one is given (the player's signing details out of xcodebuild.log, XcodeSigning.redacted).
     /// While a game plays from Beam the tool runs at background priority, and one already running moves there when a game starts (BuildPriority): an Install's
     /// xcodebuild signing, codesign and devicectl leave the game the performance cores, as a build does (code check 2026-11-28 #31)
-    static func run(_ exe: String, _ args: [String], log: URL? = nil, logFilter: (@Sendable (String) -> String)? = nil,
+    static func run(_ exe: String, _ args: [String], directory: URL? = nil, environment: [String: String]? = nil,
+                    log: URL? = nil, logFilter: (@Sendable (String) -> String)? = nil,
                     onStdoutChunk: (@Sendable (Data) -> Void)? = nil) async throws -> Result {
         let p = Process(); p.executableURL = URL(fileURLWithPath: exe); p.arguments = args
+        if let directory { p.currentDirectoryURL = directory }
+        if let environment { p.environment = environment }
         p.qualityOfService = .userInitiated
         let o = Pipe(), e = Pipe(); p.standardOutput = o; p.standardError = e; p.standardInput = FileHandle.nullDevice
         let outHandle = o.fileHandleForReading
@@ -322,7 +325,22 @@ enum DeviceCtl {
         return Invocation(executable: binPath, prefixArgs: [])
     }
 
-    private static let cachedInvocation: Invocation = resolveInvocation(fallbackDeveloperDir: { runXcodeSelectPrintPath() })
+    private static let invocationLock = NSLock()
+    private nonisolated(unsafe) static var cachedInvocationState: (devDir: String?, checkedAt: Date, invocation: Invocation)?
+
+    private static func currentInvocation() -> Invocation {
+        let devDir = ProcessInfo.processInfo.environment["DEVELOPER_DIR"]
+        let now = Date()
+        if let cached = invocationLock.withLock({ cachedInvocationState }),
+           cached.devDir == devDir,
+           now.timeIntervalSince(cached.checkedAt) < 60,
+           FileManager.default.isExecutableFile(atPath: cached.invocation.executable) {
+            return cached.invocation
+        }
+        let resolved = resolveInvocation(fallbackDeveloperDir: { runXcodeSelectPrintPath() })
+        invocationLock.withLock { cachedInvocationState = (devDir, now, resolved) }
+        return resolved
+    }
 
     static func failureMessage(jsonObject: [String: Any], stdout: String, stderr: String) -> String {
         if let m = message(jsonObject)?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty { return m }
@@ -336,7 +354,7 @@ enum DeviceCtl {
     static func json(_ args: [String], progress: (@Sendable (Double) -> Void)? = nil) async throws -> [String: Any] {
         let out = FileManager.default.temporaryDirectory.appending(path: "beam-devicectl-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: out) }
-        let inv = cachedInvocation
+        let inv = currentInvocation()
         var fullArgs = inv.prefixArgs + args + ["--json-output", out.path]
         let onChunk: (@Sendable (Data) -> Void)?
         if let progress {

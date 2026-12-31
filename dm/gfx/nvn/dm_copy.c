@@ -1891,8 +1891,8 @@ static void dm_neon_tex_ane_norm_rgba8(uint8_t *dst_rgba, const uint8_t *base_rg
         float16x8_t sc1 = inv_wx_f16 ? vmulq_f16(vld1q_f16((const float16_t *)(const void *)(inv_wx_f16 + i + 8u)), vrow_sc) : vrow_sc;
         uint8x16x4_t dst;
         for (int c = 0; c < 3; c++) {
-            float16x8_t f0 = vminq_f16(vmaxq_f16(vmulq_f16(vld1q_f16((const float16_t *)(const void *)(accs[c] + i)), sc0), vzero), v255);
-            float16x8_t f1 = vminq_f16(vmaxq_f16(vmulq_f16(vld1q_f16((const float16_t *)(const void *)(accs[c] + i + 8u)), sc1), vzero), v255);
+            float16x8_t f0 = vminnmq_f16(vmaxnmq_f16(vmulq_f16(vld1q_f16((const float16_t *)(const void *)(accs[c] + i)), sc0), vzero), v255);
+            float16x8_t f1 = vminnmq_f16(vmaxnmq_f16(vmulq_f16(vld1q_f16((const float16_t *)(const void *)(accs[c] + i + 8u)), sc1), vzero), v255);
             dst.val[c] = vcombine_u8(vmovn_u16(vcvtnq_u16_f16(f0)), vmovn_u16(vcvtnq_u16_f16(f1)));
         }
         uint8x16x4_t base = vld4q_u8(base_rgba + i * 4u);
@@ -1919,10 +1919,10 @@ static void dm_neon_tex_ane_norm_rgba8(uint8_t *dst_rgba, const uint8_t *base_rg
         for (int c = 0; c < 3; c++) {
             float16x8_t ah0 = vld1q_f16((const float16_t *)(const void *)(accs[c] + i));
             float16x8_t ah1 = vld1q_f16((const float16_t *)(const void *)(accs[c] + i + 8u));
-            float32x4_t f0 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(ah0)), sc0), vzero), v255);
-            float32x4_t f1 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(ah0)), sc1), vzero), v255);
-            float32x4_t f2 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(ah1)), sc2), vzero), v255);
-            float32x4_t f3 = vminq_f32(vmaxq_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(ah1)), sc3), vzero), v255);
+            float32x4_t f0 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(ah0)), sc0), vzero), v255);
+            float32x4_t f1 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(ah0)), sc1), vzero), v255);
+            float32x4_t f2 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vcvt_f32_f16(vget_low_f16(ah1)), sc2), vzero), v255);
+            float32x4_t f3 = vminnmq_f32(vmaxnmq_f32(vmulq_f32(vcvt_f32_f16(vget_high_f16(ah1)), sc3), vzero), v255);
             uint16x8_t u0 = vcombine_u16(vqmovn_u32(vcvtnq_u32_f32(f0)), vqmovn_u32(vcvtnq_u32_f32(f1)));
             uint16x8_t u1 = vcombine_u16(vqmovn_u32(vcvtnq_u32_f32(f2)), vqmovn_u32(vcvtnq_u32_f32(f3)));
             dst.val[c] = vcombine_u8(vmovn_u16(u0), vmovn_u16(u1));
@@ -2862,6 +2862,8 @@ int dm_fast_rgb3_expand_alpha_try(void *dst, const void *src, size_t pixels, uin
     const size_t sbytes = pixels * 3u * (size_t)bpc;
     const size_t dbytes = pixels * 4u * (size_t)bpc;
     int overlap = (d8 < s8 + sbytes) && (s8 < d8 + dbytes);
+    // Backward in-place expansion is only non-clobbering when dst >= src (d8 + 4*bpc*x >= s8 + 3*bpc*x for all x).
+    if (overlap && d8 < s8) return 0;
 
     if (bpc == 1u) {
         uint8_t a = (uint8_t)alpha_bits;

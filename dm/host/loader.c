@@ -154,9 +154,14 @@ void *guest_sym(const char *name) {
 }
 // For modules with the patch area before the base (patch_off < 0) addresses in the patch area count too, as for modules whose patch area follows the image (crash reports, the GC pause's "in guest code" test)
 typedef struct { uintptr_t lo, hi; int mod_idx; } mod_span_t;
-static mod_span_t *g_mod_spans;
-static int g_mod_nspans, g_mod_spans_nmod;
-static _Atomic uint64_t g_mod_span_seq;   // even = stable, odd = rebuilding
+typedef struct mod_span_snap {
+    int nspans;
+    int nmod;
+    struct mod_span_snap *prev;   // keeps retired snapshots immutable & reachable for lock-free / signal-handler readers (no UAF, no LSan leak)
+    mod_span_t spans[];
+} mod_span_snap_t;
+static _Atomic(mod_span_snap_t *) g_mod_snap;
+static pthread_mutex_t g_mod_snap_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static int mod_span_cmp(const void *a, const void *b) {
     const mod_span_t *x = a, *y = b;
@@ -165,43 +170,42 @@ static int mod_span_cmp(const void *a, const void *b) {
     return 0;
 }
 static void mod_spans_rebuild(void) {
+    pthread_mutex_lock(&g_mod_snap_mu);
     int nmod = g_nmod, need = nmod * 2;
-    mod_span_t *tmp = need > 0 ? malloc((size_t)need * sizeof *tmp) : NULL;
-    int ns = 0;
-    if (tmp) {
+    mod_span_snap_t *snap = need > 0 ? malloc(sizeof *snap + (size_t)need * sizeof(mod_span_t)) : NULL;
+    if (snap) {
+        int ns = 0;
         for (int i = 0; i < nmod; i++) {
             const uint8_t *b = g_mod[i].base;
             if (!b) continue;
-            if (g_mod[i].size) tmp[ns++] = (mod_span_t){ (uintptr_t)b, (uintptr_t)(b + g_mod[i].size), i };
+            if (g_mod[i].size) snap->spans[ns++] = (mod_span_t){ (uintptr_t)b, (uintptr_t)(b + g_mod[i].size), i };
             if (g_mod[i].patch_off < 0 && g_mod[i].patch_len) {
                 uintptr_t plo = (uintptr_t)(b + g_mod[i].patch_off);
-                tmp[ns++] = (mod_span_t){ plo, plo + (uintptr_t)g_mod[i].patch_len, i };
+                snap->spans[ns++] = (mod_span_t){ plo, plo + (uintptr_t)g_mod[i].patch_len, i };
             }
         }
-        if (ns > 1) qsort(tmp, (size_t)ns, sizeof *tmp, mod_span_cmp);
+        if (ns > 1) qsort(snap->spans, (size_t)ns, sizeof(mod_span_t), mod_span_cmp);
+        snap->nspans = ns;
+        snap->nmod = nmod;
+        snap->prev = atomic_load_explicit(&g_mod_snap, memory_order_relaxed);
+        atomic_store_explicit(&g_mod_snap, snap, memory_order_release);
     }
-    atomic_fetch_add_explicit(&g_mod_span_seq, 1, memory_order_acq_rel);
-    free(g_mod_spans);
-    g_mod_spans = tmp;
-    g_mod_nspans = ns;
-    g_mod_spans_nmod = nmod;
-    atomic_fetch_add_explicit(&g_mod_span_seq, 1, memory_order_release);
+    pthread_mutex_unlock(&g_mod_snap_mu);
 }
 #define DM_MODULE_OF_DEFINED 1
 module_t *module_of(const void *p) {
     uintptr_t a = (uintptr_t)p;
-    uint64_t s1 = atomic_load_explicit(&g_mod_span_seq, memory_order_acquire);
-    if (!(s1 & 1) && g_mod_spans && g_mod_nspans > 0 && g_mod_spans_nmod == g_nmod) {
-        const mod_span_t *sp = g_mod_spans;
-        int lo = 0, hi = g_mod_nspans, idx = -1;
+    const mod_span_snap_t *snap = atomic_load_explicit(&g_mod_snap, memory_order_acquire);
+    if (snap && snap->nspans > 0 && snap->nmod == g_nmod) {
+        const mod_span_t *sp = snap->spans;
+        int lo = 0, hi = snap->nspans;
         while (lo < hi) {
             int mid = lo + (hi - lo) / 2;
             if (a < sp[mid].lo) hi = mid;
             else if (a >= sp[mid].hi) lo = mid + 1;
-            else { idx = sp[mid].mod_idx; break; }
+            else return &g_mod[sp[mid].mod_idx];
         }
-        if (atomic_load_explicit(&g_mod_span_seq, memory_order_acquire) == s1)
-            return idx >= 0 ? &g_mod[idx] : NULL;
+        return NULL;
     }
     for (int i = 0; i < g_nmod; i++) {
         const uint8_t *b = g_mod[i].base;

@@ -25,6 +25,11 @@ extern void hle_close_handle(uint32_t h) __attribute__((weak));
 __attribute__((weak)) void hle_close_handle(uint32_t h) { (void)h; }
 #endif
 static struct {
+    void *ctx;
+    void (*close)(void *);
+    int refs;
+} g_sf_ctx[SF_MAX];
+static struct {
     char name[16];
     _Atomic int used;
     _Atomic int closing;
@@ -34,7 +39,7 @@ static struct {
     _Atomic uint32_t seen_hi[4];    // 4-slot lock-free CAS cache for cmd >= 128
     sf_answer answer;
     void *ctx;
-    void (*close)(void *);
+    int ctx_ref;                    // index into g_sf_ctx (refcounted across DuplicateSession), or -1 when no close callback
 } g_sf[SF_MAX];
 DM_LINE(pthread_mutex_t, g_sf_mu, PTHREAD_MUTEX_INITIALIZER);
 #define g_sf_mu (g_sf_mu_line_.g_sf_mu)
@@ -66,14 +71,24 @@ static int sf_slot(uint32_t h) {
 static uint32_t sf_new(const char *name, int domain, sf_answer answer, void *ctx, void (*close)(void *)) {
     pthread_mutex_lock(&g_sf_mu);
     unsigned i = 0; while (i < SF_MAX && atomic_load_explicit(&g_sf[i].used, memory_order_relaxed)) i++;
-    if (i == SF_MAX) die("sf: more than %d host service sessions", SF_MAX);
+    if (i == SF_MAX) { pthread_mutex_unlock(&g_sf_mu); die("sf: more than %d host service sessions", SF_MAX); }
+    int cref = -1;
+    if (close) {
+        unsigned r = 0; while (r < SF_MAX && g_sf_ctx[r].refs > 0) r++;
+        if (r == SF_MAX) { pthread_mutex_unlock(&g_sf_mu); die("sf: more than %d shared session contexts", SF_MAX); }
+        g_sf_ctx[r].ctx = ctx;
+        g_sf_ctx[r].close = close;
+        g_sf_ctx[r].refs = 1;
+        cref = (int)r;
+    }
     strlcpy(g_sf[i].name, name, sizeof g_sf[i].name);
     g_sf[i].in_flight = 0;
     atomic_store_explicit(&g_sf[i].closing, 0, memory_order_relaxed);
     atomic_store_explicit(&g_sf[i].domain, (uint8_t)(domain != 0), memory_order_relaxed);
     sf_seen_clear((int)i);
     g_sf[i].answer = answer;
-    g_sf[i].ctx = ctx; g_sf[i].close = close;
+    g_sf[i].ctx = ctx;
+    g_sf[i].ctx_ref = cref;
     atomic_store_explicit(&g_sf[i].used, 1, memory_order_release);
     pthread_mutex_unlock(&g_sf_mu);
     return SF_H0 + i;
@@ -124,6 +139,22 @@ HLE_FORCE("_ZN2nn2sf4hipc20ConnectToHipcServiceEPNS_3svc6HandleEPKc", "connect t
     LOG("[RED] sf: the game connects to service %.8s itself, which the host does not serve", name);
     return 0xe15u;   // sm ResultNotRegistered
 }
+static void sf_finalize_slot_locked(unsigned i, void (**close_out)(void *), void **ctx_out) {
+    int cref = g_sf[i].ctx_ref;
+    g_sf[i].ctx_ref = -1;
+    g_sf[i].ctx = NULL;
+    g_sf[i].answer = NULL;
+    atomic_store_explicit(&g_sf[i].domain, 0, memory_order_relaxed);
+    sf_seen_clear((int)i);
+    atomic_store_explicit(&g_sf[i].closing, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_sf[i].used, 0, memory_order_release);
+    if (cref >= 0 && cref < SF_MAX && g_sf_ctx[cref].refs > 0 && --g_sf_ctx[cref].refs == 0) {
+        *close_out = g_sf_ctx[cref].close;
+        *ctx_out = g_sf_ctx[cref].ctx;
+        g_sf_ctx[cref].close = NULL;
+        g_sf_ctx[cref].ctx = NULL;
+    }
+}
 void sf_close_session(uint32_t h) {
     unsigned i = h - SF_H0;
     void (*close_fn)(void *) = NULL;
@@ -138,33 +169,17 @@ void sf_close_session(uint32_t h) {
     }
     atomic_store_explicit(&g_sf[i].closing, 1, memory_order_release);
     if (g_sf[i].in_flight == 0) {
-        close_fn = g_sf[i].close;
-        ctx = g_sf[i].ctx;
-        g_sf[i].close = NULL;
-        g_sf[i].ctx = NULL;
-        g_sf[i].answer = NULL;
-        atomic_store_explicit(&g_sf[i].domain, 0, memory_order_relaxed);
-        sf_seen_clear((int)i);
-        atomic_store_explicit(&g_sf[i].closing, 0, memory_order_relaxed);
-        atomic_store_explicit(&g_sf[i].used, 0, memory_order_release);
+        sf_finalize_slot_locked(i, &close_fn, &ctx);
     }
     pthread_mutex_unlock(&g_sf_mu);
-    if (close_fn) close_fn(ctx);   // the session's own state ends with it (an audio renderer stops rendering)
+    if (close_fn) close_fn(ctx);   // the session's own state ends with its last handle (an audio renderer stops rendering)
 }
 static void sf_release_in_flight(int i) {
     void (*close_fn)(void *) = NULL;
     void *ctx = NULL;
     pthread_mutex_lock(&g_sf_mu);
     if (--g_sf[i].in_flight == 0 && atomic_load_explicit(&g_sf[i].closing, memory_order_relaxed)) {
-        close_fn = g_sf[i].close;
-        ctx = g_sf[i].ctx;
-        g_sf[i].close = NULL;
-        g_sf[i].ctx = NULL;
-        g_sf[i].answer = NULL;
-        atomic_store_explicit(&g_sf[i].domain, 0, memory_order_relaxed);
-        sf_seen_clear(i);
-        atomic_store_explicit(&g_sf[i].closing, 0, memory_order_relaxed);
-        atomic_store_explicit(&g_sf[i].used, 0, memory_order_release);
+        sf_finalize_slot_locked((unsigned)i, &close_fn, &ctx);
     }
     pthread_mutex_unlock(&g_sf_mu);
     if (close_fn) close_fn(ctx);
@@ -194,15 +209,22 @@ HLE_FORCE("_ZN2nn2sf4hipc6client16DuplicateSessionEPNS_3svc6HandleES4_", "contro
         LOG("[RED] sf: DuplicateSession on %#x, not a host session", h);
         return RES_FAIL;
     }
-    char name[16];
-    memcpy(name, g_sf[idx].name, sizeof name);
-    name[sizeof name - 1] = '\0';
-    int dom = (int)atomic_load_explicit(&g_sf[idx].domain, memory_order_acquire);
-    sf_answer answer = g_sf[idx].answer;
-    void *ctx = g_sf[idx].ctx;
+    unsigned ni = 0; while (ni < SF_MAX && atomic_load_explicit(&g_sf[ni].used, memory_order_relaxed)) ni++;
+    if (ni == SF_MAX) { pthread_mutex_unlock(&g_sf_mu); die("sf: more than %d host service sessions", SF_MAX); }
+    strlcpy(g_sf[ni].name, g_sf[idx].name, sizeof g_sf[ni].name);
+    g_sf[ni].in_flight = 0;
+    atomic_store_explicit(&g_sf[ni].closing, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_sf[ni].domain, atomic_load_explicit(&g_sf[idx].domain, memory_order_acquire), memory_order_relaxed);
+    sf_seen_clear((int)ni);
+    g_sf[ni].answer = g_sf[idx].answer;
+    g_sf[ni].ctx = g_sf[idx].ctx;
+    int cref = g_sf[idx].ctx_ref;
+    g_sf[ni].ctx_ref = cref;
+    if (cref >= 0 && cref < SF_MAX) g_sf_ctx[cref].refs++;
+    atomic_store_explicit(&g_sf[ni].used, 1, memory_order_release);
     pthread_mutex_unlock(&g_sf_mu);
-    *out = sf_new(name, dom, answer, ctx, NULL);
-    return RES_OK;   // the state stays the original session's: it ends when that one closes
+    *out = SF_H0 + ni;
+    return RES_OK;   // shared ctx stays alive until the last duplicated handle closes
 }
 HLE_FORCE("_ZN2nn2sf4hipc6client18DuplicateSessionExEPNS_3svc6HandleES4_j", "control request: clone a session (with a tag) → a new host session to the same service", Result, h_sf_DupEx,
           uint32_t *out, uint32_t h, unsigned tag) { (void)tag; return h_sf_Dup(out, h); }

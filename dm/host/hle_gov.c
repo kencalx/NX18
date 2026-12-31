@@ -1850,6 +1850,7 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
     }
 
     uint32_t last_ane_seq = g_gov.last_ane_seq;
+    uint32_t last_ane_seq_orig = last_ane_seq;
     gov_unlock();
 
     // Async ANE inference + C FP16 mirror + deterministic analytical fallback (outside internal lock).
@@ -1929,8 +1930,10 @@ void dm_gov_tick_250ms(const dm_gov_sample_t *s) {
 
     gov_lock();
 
-    if (ane_used) {
+    if (new_ane_seq != last_ane_seq_orig) {
         g_gov.last_ane_seq = new_ane_seq;
+    }
+    if (ane_used) {
         g_gov.ane_evals++;
     } else {
         g_gov.cpu_evals++;

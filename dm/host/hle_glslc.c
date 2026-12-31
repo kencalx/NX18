@@ -112,16 +112,23 @@ static int run_add(uint64_t k) {   // 1: new this run
 }
 
 static void capture(const void *obj) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;   // the game may compile on several threads
     static const char *dir; static int init;
+    pthread_mutex_lock(&mu);
     if (!init) { init = 1; dir = getenv("DM_GLSLC_CAPTURE"); if (dir) { mkdir(dir, 0755); LOG("glslc: run-time compile outputs are saved to %s", dir); } }
+    const char *cap_dir = dir;
+    pthread_mutex_unlock(&mu);
     const uint8_t *const *res = *(const uint8_t *const *const *)obj;
     if (!res || !res[0] || !res[1] || !res[0][0xc] || res[0][0xd]) return;
     const uint8_t *out = res[1]; uint32_t n = *(const uint32_t *)(out + 0x44);
     if (*(const uint32_t *)out != 0x19866891 || n < 0x48 || n > (64u << 20)) { LOG("[RED] glslc: unknown output header (magic %#x length %#x), not saved", *(const uint32_t *)out, n); return; }
     uint64_t h = 0xcbf29ce484222325ull; for (uint32_t i = 0; i < n; i++) h = (h ^ out[i]) * 0x100000001b3ull;
     char path[1024];
-    if (dir) {   // the NSP script's capture run: every output
-        if (save(dir, h, out, n, path, sizeof path) > 0) LOG("glslc: saved a run-time compile output %s (%u bytes)", path, n);
+    if (cap_dir) {   // the NSP script's capture run: every output (serialize .glslc.partial writes across compile threads)
+        pthread_mutex_lock(&mu);
+        int saved = save(cap_dir, h, out, n, path, sizeof path);
+        pthread_mutex_unlock(&mu);
+        if (saved > 0) LOG("glslc: saved a run-time compile output %s (%u bytes)", path, n);
         return;
     }
     uint8_t keys[GLSLC_MAX_STAGES][8]; int nk = glslc_keys(out, n, keys), nmiss = 0; char miss[17] = ""; uint64_t combo = 0xcbf29ce484222325ull;
@@ -132,7 +139,7 @@ static void capture(const void *obj) {
         if (!nmiss) memcpy(miss, hex, sizeof hex);
         nmiss++;
     }
-    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static unsigned seen, unread;   // the game may compile on several threads
+    static unsigned seen, unread;
     if (!nk) {   // the split would read no shader out of it either: saved, it would only stop the next build's split
         pthread_mutex_lock(&mu); unsigned u = run_add(h) ? ++unread : 0; pthread_mutex_unlock(&mu);
         if (u == 1) LOG("[RED] glslc: the game compiled an output whose stages this host cannot read (output %016llx, %u bytes): not saved, its draws may be missing", (unsigned long long)h, n);

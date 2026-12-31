@@ -66,9 +66,15 @@ extension Library {
     /// Adds a profile: read, then kept as a copy in Beam's Signing/Profiles (the player's file stays where it was)
     func addProfile(_ file: URL) async {
         guard let p = await Profile.read(file) else { lastError = "That file is not a provisioning profile (.mobileprovision)."; return }
+        let safeID = p.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard UUID(uuidString: safeID) != nil,
+              !safeID.contains("/"), !safeID.contains("\\"), !safeID.contains("..") else {
+            lastError = "That provisioning profile has an invalid UUID."
+            return
+        }
         let dir = BeamKeychain.folder.appending(path: "Profiles")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let dst = dir.appending(path: "\(p.id).mobileprovision")
+        let dst = dir.appending(path: "\(safeID).mobileprovision")
         try? FileManager.default.removeItem(at: dst)
         do { try FileManager.default.copyItem(at: file, to: dst) } catch { lastError = error.localizedDescription; return }
         if !p.memory { lastError = "Added, but the profile \"\(p.name)\" does not grant the Increased Memory Limit and Extended Virtual Addressing, so Beam will not sign with it. Turn both on for its App ID in your developer account and download it again." }
@@ -144,7 +150,7 @@ extension Library {
         fetchDevices: @escaping @Sendable () async throws -> [DeviceInfo] = { try await DeviceCtl.devices() },
         fetchApps: (@Sendable (String) async throws -> [DeviceApp])? = { try await DeviceCtl.apps(on: $0) }
     ) async {
-        if let inFlight = devicePresenceTask {
+        while let inFlight = devicePresenceTask {
             await inFlight.value
             if !force { return }
         }
@@ -280,22 +286,6 @@ extension Library {
                     bundleID = profile.bundleID(forGame: bundleID)
                     if let why = profile.problem(identity: identity, deviceUDID: device.udid, bundleID: bundleID) { job.state = .failed(why); return }
                 }
-                var victim: InstallRecord?
-                switch Slots.plan(installing: bundleID, freeTeam: team.free, onDevice: apps, records: installs) {
-                case .fits: break
-                case .full:
-                    job.state = .failed("This device already has 3 apps from a free account, none of them installed by Beam. Remove one on the device, then install again."); return
-                case .replaces(let b):
-                    guard swap else {
-                        let title = installs.first { $0.bundleID == b }.flatMap { r in games.first { $0.id == r.gameID }?.title } ?? b
-                        job.state = .cancelled; jobs[id] = nil
-                        swapQuestion = SwapQuestion(gameID: id, device: device, victim: b, victimTitle: title); return
-                    }
-                    victim = installs.first { $0.bundleID == b && $0.deviceID == device.id && !$0.removed }
-                }
-                if team.free && known == nil && Slots.appIDsThisWeek(installs) >= Slots.weeklyAppIDs {
-                    job.state = .failed("This Apple account registered 10 new App IDs this week, the most a free account may. Reinstall a game you already have, or wait a few days."); return
-                }
                 // 1. the build: the game's Xcode project (Xcode signing), direct staged `.app` (certificate with --out-app), or IPA (older checkout)
                 let work = BuildRequest.defaultWorkDir(source: g.source, titleId: ident.titleId, buildSpace: settings.buildSpace)
                 job.workDir = work
@@ -403,16 +393,7 @@ extension Library {
                         }
                     }
                     guard entitlementsVerified, prov?.grantsMemory == true else { throw DeviceError.signing(MemoryEntitlements.missingText) }
-                    try Task.checkCancellation()
-                    // 3. a swap: the save off the device first, then the old game removed
-                    if let v = victim {
-                        job.enterDevicePhase("Making room", step: "Copying the save of \(games.first { $0.id == v.gameID }?.title ?? v.bundleID) to this Mac"); updateDock()
-                        let copy = Library.defaultFolder.appending(path: "Saves/\(v.bundleID)/\(Int(Date.now.timeIntervalSince1970))")
-                        try await DeviceCtl.copySave(of: v.bundleID, on: device.id, to: copy)
-                        try await DeviceCtl.uninstall(v.bundleID, on: device.id)
-                        if let i = installs.firstIndex(of: v) { installs[i].removed = true; installs[i].savedCopy = copy }
-                    }
-                    // 4. installed; a save Beam copied off at an earlier swap goes back
+                    // 3. installed; a save Beam copied off at an earlier swap goes back
                     try Task.checkCancellation()
                     job.enterDevicePhase("Installing on \(device.name)"); updateDock()
                     let installStream = AsyncStream<Double>.makeStream()
@@ -472,7 +453,7 @@ extension Library {
                         }
                     }
                     markDeviceConnected(device.id, connected: true)
-                    applyOptimisticDeviceApps(on: device.id, installedBundleID: bundleID, installedName: g.title, removedBundleID: victim?.bundleID)
+                    applyOptimisticDeviceApps(on: device.id, installedBundleID: bundleID, installedName: g.title, removedBundleID: nil)
                     job.state = .done
                     if settings.cleanAfterBuild {
                         if let gi = games.firstIndex(where: { $0.id == id }) {

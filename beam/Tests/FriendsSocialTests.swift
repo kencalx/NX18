@@ -221,11 +221,20 @@ import Testing
     }
 
     @Test func qrPayloadParserHandlesAllFormats() {
-        let fURL = "nx18beam://friend?code=NX-1234-5678-9012&name=Zelda&pk=AAA&ek=BBB"
+        let zeldaBundle = SocialCrypto.KeyBundle.generate()
+        let zelda = SocialIdentity.make(from: zeldaBundle, displayName: "Zelda")
+        let fURL = SocialFriendLink.buildURL(identity: zelda)!.absoluteString
         if case .friend(let code, let name, let pk, let ek) = NX18QRPayloadParser.parse(fURL) {
-            #expect(code == "NX-1234-5678-9012" && name == "Zelda" && pk == "AAA" && ek == "BBB")
+            #expect(code == zelda.friendCode && name == "Zelda" && pk == zelda.signingPublicKeyBase64 && ek == zelda.agreementPublicKeyBase64)
         } else {
             Issue.record("Expected .friend payload")
+        }
+        // Spoofed/unvalidated pk/ek parameters that fail SocialFriendLink.parse MUST be rejected.
+        let spoofedURL = "nx18beam://friend?code=NX-1234-5678-9012&name=Zelda&pk=AAA&ek=BBB"
+        if case .unknown = NX18QRPayloadParser.parse(spoofedURL) {
+            // expected
+        } else {
+            Issue.record("Expected .unknown for spoofed pk/ek friend link")
         }
         if case .roomJoin(let u) = NX18QRPayloadParser.parse("nx18beam://join?mode=lan&peer=192.168.1.5") {
             #expect(u.scheme == "nx18beam")

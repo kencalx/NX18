@@ -20,6 +20,7 @@ import UniformTypeIdentifiers
 import WebKit
 
 private func info(_ key: String) -> String? { Bundle.main.object(forInfoDictionaryKey: key) as? String }
+private func envString(_ key: String) -> String? { getenv(key).map { String(cString: $0) } }
 // nx18Line (NX 18's release and build) is shared: dm/ios/Sources/NX18Look.swift
 
 /// The host's comparison of the two saves (dm/host/save_sync.c). This launcher links save_sync.o but imports no C header (pack_app.py builds it with swiftc and no bridging
@@ -952,7 +953,7 @@ struct LauncherView: View {
 
     // Where the host keeps the save (launcher.c: DM_SAVE, else Application Support/nxnative/<title ID>/save), for Last played
     static var saveFolder: URL? {
-        if let s = ProcessInfo.processInfo.environment["DM_SAVE"], !s.isEmpty { return URL(fileURLWithPath: s) }
+        if let s = envString("DM_SAVE"), !s.isEmpty { return URL(fileURLWithPath: s) }
         guard let id = info("DMTitleID"), !id.isEmpty else { return nil }
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/nxnative/\(id)/save")
     }
@@ -1292,9 +1293,9 @@ struct AboutGameSheet: View {
 enum CloudSavesSection {   // the folder's helpers; the page itself is the Gate panel's Cloud saves (LauncherPanel.swift)
     // DM_SAVE_SYNC as an env file or the launch environment set it; nil when neither did
     static let fixed: String? = {
-        let env = ProcessInfo.processInfo.environment
-        let keys = ((env["DM_ENV_FILE_KEYS"] ?? "") + " " + (env["DM_ENV_LAUNCH_KEYS"] ?? "")).split(separator: " ")
-        return keys.contains("DM_SAVE_SYNC") || env["DM_SAVE_SYNC"] != nil ? env["DM_SAVE_SYNC"] : nil
+        let keys = ((envString("DM_ENV_FILE_KEYS") ?? "") + " " + (envString("DM_ENV_LAUNCH_KEYS") ?? "")).split(separator: " ")
+        let val = envString("DM_SAVE_SYNC")
+        return keys.contains("DM_SAVE_SYNC") || val != nil ? val : nil
     }()
 
 
@@ -1309,12 +1310,6 @@ enum CloudSavesSection {   // the folder's helpers; the page itself is the Gate 
     }
 
     static let drive = NSHomeDirectory() + "/Library/Mobile Documents/com~apple~CloudDocs"   // iCloud Drive, as the Finder shows it
-
-    /// A path under iCloud Drive as the Finder and the Files app name it: iCloud Drive › Documents › dev › Zelda; any other path as it is
-    static func shown(_ path: String) -> String {
-        guard path == drive || path.hasPrefix(drive + "/") else { return path }
-        return (["iCloud Drive"] + path.dropFirst(drive.count).split(separator: "/").map(String.init)).joined(separator: " › ")
-    }
 }
 
 private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -1520,10 +1515,28 @@ public func dmMacLauncher() -> Int32 {
         guard (try? (url.path + "\n").write(to: f, atomically: true, encoding: .utf8)) != nil else { NSSound.beep(); return }
         fputs("launcher: NX 18 folder chosen\n", stderr)   // never its path
         let local = NX18Profile.shared.local
-        // the folder's Profile when it has a newer one, else this Mac's goes there
-        if !NX18ProfileSync.pull(local: local, folder: url) { NX18ProfileSync.push(local: local, folder: url) }
-        NX18Profile.shared.reload(); NX18Profile.shared.refreshFolderState()
-        MacSavesFlow.shared.enterShared()
+        let isLocalRoot = local == NX18Profile.localRoot()
+        let saves = MacSavesFlow.shared
+        guard saves.busy == nil else { return }
+        saves.busy = "Syncing your profile…"; saves.note = nil
+        Task.detached(priority: .userInitiated) {
+            // the folder's Profile when it has a newer one, else this Mac's goes there
+            let pulled = NX18ProfileSync.pull(local: local, folder: url)
+            if !pulled { NX18ProfileSync.push(local: local, folder: url) }
+            if isLocalRoot {
+                NX18ControlsSync.pull(local: NX18Controls.localRoot(), folder: url)
+                NX18MiiEnv.pullFromFolder(url)
+            }
+            let appearance = pulled
+                ? (try? String(contentsOf: local.appendingPathComponent("appearance.txt"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                : nil
+            await MainActor.run {
+                MacSavesFlow.shared.busy = nil
+                if pulled { NX18Profile.shared.applyPulled(appearance: appearance) } else { NX18Profile.shared.reload() }
+                NX18Profile.shared.refreshFolderState()
+                MacSavesFlow.shared.enterShared()
+            }
+        }
     }
 }
 
@@ -1664,7 +1677,7 @@ private enum MacDiscordRPC {
 
     static func start() {
         stop()
-        if ProcessInfo.processInfo.environment["DM_DISCORD_RPC"] == "0" { return }
+        if envString("DM_DISCORD_RPC") == "0" { return }
         let appID = NX18Discord.appID
         guard !appID.isEmpty else { return }
         guard let sock = connectSocket() else { return }
@@ -1678,7 +1691,7 @@ private enum MacDiscordRPC {
         let game = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
             ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String)
             ?? "NX 18"
-        let opMode = ProcessInfo.processInfo.environment["DM_OPMODE"] == "0" ? "Handheld" : "Docked"
+        let opMode = envString("DM_OPMODE") == "0" ? "Handheld" : "Docked"
         let activity: [String: Any] = [
             "details": game,
             "state": "\(opMode) · NX 18",

@@ -69,9 +69,6 @@ int beam_ios_has_real_host(void) {
 }
 
 __attribute__((weak))
-void dm_profile_env(void) {}
-
-__attribute__((weak))
 int dm_apply_saved_game_settings(const char *title_id, const char *dm_dir) {
     (void)title_id;
     (void)dm_dir;
@@ -386,6 +383,208 @@ int nx18_offline_romfs_read_file(void *handle, const char *name, void **out_buf,
     *out_len = (size_t)found->b;
     return 0;
 }
+
+__attribute__((weak))
+void front_ios_audio_session(void) {}
+
+__attribute__((weak))
+void dm_gfx_quit_begin(void) {}
+
+__attribute__((weak))
+void dm_capture_follow_set(_Bool on) { (void)on; }
+
+__attribute__((weak))
+_Bool dm_capture_recording(void) { return 0; }
+
+__attribute__((weak))
+int dm_capture_recording_seconds(void) { return 0; }
+
+__attribute__((weak))
+uint64_t dm_fs_last_commit_ns(void) { return 0; }
+
+__attribute__((weak))
+void dm_gamepad_panel_closed(void) {}
+
+__attribute__((weak))
+int dm_pad_layout(void) { return 0; }
+
+__attribute__((weak))
+_Bool dm_pad_layout_offered(int layout) { (void)layout; return 0; }
+
+__attribute__((weak))
+void dm_pad_layout_set(int layout) { (void)layout; }
+
+__attribute__((weak))
+void dm_gamepad_touch_feedback(_Bool on) { (void)on; }
+
+__attribute__((weak))
+void dm_gamepad_touch_look(const char *env, const char *value) {
+    (void)env;
+    (void)value;
+}
+
+__attribute__((weak))
+void dm_gamepad_motion_changed(void) {}
+
+__attribute__((weak))
+double dm_gamepad_size(void) { return 1.0; }
+
+__attribute__((weak))
+_Bool dm_setting_live(const char *env, const char *value) {
+    (void)env;
+    (void)value;
+    return 0;
+}
+
+__attribute__((weak))
+void dm_setting_env(const char *env, const char *value) {
+    (void)env;
+    (void)value;
+}
+
+__attribute__((weak))
+_Bool dm_setting_held(const char *env) { (void)env; return 0; }
+
+__attribute__((weak))
+const char *dm_setting_held_value(const char *env) { (void)env; return NULL; }
+
+__attribute__((weak))
+const char *dm_setting_why(const char *env) { (void)env; return NULL; }
+
+__attribute__((weak))
+_Bool dm_setting_working(const char *env) { (void)env; return 0; }
+
+__attribute__((weak))
+void dm_exit_to_gate(void) {}
+
+__attribute__((weak))
+_Bool dm_gamepad_panel_open_now(void) { return 0; }
+
+__attribute__((weak))
+void dm_gamepad_menu_open(void) {}
+
+__attribute__((weak))
+int dm_gamepad_touch_hidden(void) { return 0; }
+
+__attribute__((weak))
+int dm_cheats_found(void) { return 0; }
+
+__attribute__((weak))
+int dm_cheats_ncheats(void) { return 0; }
+
+__attribute__((weak))
+const char *dm_cheats_build(void) { return NULL; }
+
+__attribute__((weak))
+const char *dm_cheats_version(void) { return NULL; }
+
+__attribute__((weak))
+const char *dm_cheats_dir_path(void) { return NULL; }
+
+__attribute__((weak))
+int dm_cheats_nothers(void) { return 0; }
+
+__attribute__((weak))
+const char *dm_cheat_name_at(int i) { (void)i; return NULL; }
+
+__attribute__((weak))
+const char *dm_cheat_why_at(int i) { (void)i; return NULL; }
+
+__attribute__((weak))
+const char *dm_cheat_section_at(int i) { (void)i; return NULL; }
+
+__attribute__((weak))
+int dm_cheat_kind_at(int i) { (void)i; return 0; }
+
+__attribute__((weak))
+int dm_cheat_flags_at(int i) { (void)i; return 0; }
+
+__attribute__((weak))
+int dm_cheat_on_at(int i) { (void)i; return 0; }
+
+__attribute__((weak))
+void dm_cheat_toggle(int i) { (void)i; }
+
+__attribute__((weak))
+void dm_cheats_reload(void) {}
+
+__attribute__((weak))
+int dm_cheats_master(void) { return 0; }
+
+__attribute__((weak))
+void dm_cheats_master_set(int on) { (void)on; }
+
+__attribute__((weak))
+_Bool dm_menu_has_nfp(void) { return 0; }
+
+__attribute__((weak))
+_Bool dm_menu_amiibo_name(char *out, int cap) {
+    if (out && cap > 0) out[0] = '\0';
+    return 0;
+}
+
+__attribute__((weak))
+_Bool dm_menu_amiibo_dir(char *out, int cap) {
+    if (out && cap > 0) out[0] = '\0';
+    return 0;
+}
+
+__attribute__((weak))
+void dm_menu_amiibo_remove(void) {}
+
+__attribute__((weak))
+void dm_menu_amiibo_pick(void) {}
+
+__attribute__((weak))
+void dm_menu_amiibo_scan_path(const char *path) { (void)path; }
+
+__attribute__((weak))
+void dm_amiibo_picker_teardown(void) {}
+
+__attribute__((weak))
+void dm_vitals_set_level(int level) { (void)level; }
+
+__attribute__((weak))
+int dm_vitals_get_level(void) { return 0; }
+
+__attribute__((weak))
+void dm_vitals_set_expanded(int expanded) { (void)expanded; }
+
+__attribute__((weak))
+void dm_vitals_menu_open(int open) { (void)open; }
+
+__attribute__((weak))
+void dm_vitals_foreground(int fg) { (void)fg; }
+
+__attribute__((weak))
+const char *dm_vitals_compact_text(int drop) { (void)drop; return ""; }
+
+__attribute__((weak))
+int dm_vitals_thermal(void) { return -1; }
+
+__attribute__((weak))
+int dm_vitals_battery(void) { return -1; }
+
+__attribute__((weak))
+int dm_vitals_timer_running(void) { return 0; }
+
+__attribute__((weak))
+void dm_vitals_peek(int force_if_off) { (void)force_if_off; }
+
+__attribute__((weak))
+void dm_vitals_hide_peek(void) {}
+
+__attribute__((weak))
+int dm_vitals_is_peeking(void) { return 0; }
+
+__attribute__((weak))
+void dm_gamepad_edit_begin(void) {}
+
+__attribute__((weak))
+void dm_gamepad_edit_end(void) {}
+
+__attribute__((weak))
+int dm_pad_layout_saved(void) { return 0; }
 
 __attribute__((weak))
 int32_t nx18_ios_extract_pso_seed(const char *nx_path, const char *out_tsv_path) {

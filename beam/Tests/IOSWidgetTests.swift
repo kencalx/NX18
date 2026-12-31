@@ -234,7 +234,9 @@ import Testing
         #expect(headerArg.contains("dm/third_party/lzham/include"))
         #expect(headerArg.contains("dm/third_party/lzham/lzhamdecomp"))
 
-        if fm.fileExists(atPath: "/Volumes/LaCie/tools/capstone-ios/iphoneos/libcapstone_ios.a") {
+        let capstoneLib = BeamIOSInstaller.toolsRoot(checkoutFolder: repoRoot)
+            .appending(path: "capstone-ios/iphoneos/libcapstone_ios.a")
+        if fm.fileExists(atPath: capstoneLib.path) {
             let args = BeamIOSInstaller.offlineShaderBuildArgs(checkoutFolder: repoRoot)
             #expect(!args.isEmpty)
             let joined = args.joined(separator: " ")

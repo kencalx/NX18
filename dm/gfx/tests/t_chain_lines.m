@@ -59,7 +59,7 @@ int main(void) { @autoreleasepool {
       CHECK(dt >= 10.0 && dt < 60.0, "deadline wait lasted %.1f ms", dt);
       _Atomic uint64_t *np = &note;
       dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8000000), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-          pthread_mutex_lock(&g_note_mu); atomic_store(np, 6); pthread_cond_broadcast(&g_note_cv); pthread_mutex_unlock(&g_note_mu);
+          rec_note_publish(np, 6);
       });
       t0 = CACurrentMediaTime();
       CHECK(rec_note_wait_until(&note, 6, t0 + 0.100) == 1, "signalled before deadline returns 1");

@@ -52,6 +52,7 @@ struct BeamOverviewGridView: View {
     @State private var pendingDesignerGame: ConsoleGameItem?
     @State private var exportedCartImageURL: URL?
     @State private var designRevision: Int = 0
+    @State private var designsByTID: [String: VirtualCartDesign] = [:]
     @State private var playMinutesByTID: [String: Double] = [:]
     @State private var focusedIndex: Int = 0
     @State private var headerFocusID: String? = nil
@@ -189,6 +190,18 @@ struct BeamOverviewGridView: View {
             }.value
             playMinutesByTID = loaded
         }
+        .task(id: "\(games.map(\.titleID).joined(separator: ","))|\(designRevision)") {
+            let entries: [(String, URL?, Bool)] = games.map { ($0.titleID.uppercased(), $0.directoryURL, $0.isSwitch2) }
+            let loaded = await Task.detached(priority: .utility) { () -> [String: VirtualCartDesign] in
+                var map: [String: VirtualCartDesign] = [:]
+                map.reserveCapacity(entries.count)
+                for (tid, dir, isSwitch2) in entries {
+                    map[tid] = VirtualCartDesignStore.load(gameDir: dir, titleID: tid, isSwitch2: isSwitch2)
+                }
+                return map
+            }.value
+            designsByTID = loaded
+        }
         .nxTextRoot()
         .tint(GateColor.line)
         .preferredColorScheme(NX18Appearance.current.scheme)
@@ -261,17 +274,27 @@ struct BeamOverviewGridView: View {
         return items
     }
 
-    private var headerFocusIDs: [String] {
-        var ids = ["profile", "friends"]
+    private var hasExternalRefresh: Bool {
+        games.contains(where: { $0.isExternalNX && !$0.isExternalNXConnected }) && onRefresh != nil
+    }
+
+    private var topHeaderFocusIDs: [String] {
+        var ids = ["profile"]
+        if hasExternalRefresh { ids.append("refresh") }
+        ids.append("friends")
         if toolsChipExpanded {
             ids.append(contentsOf: overviewToolItems.map(\.id))
         } else {
             ids.append("tools.collapsed")
         }
-        ids.append("style")
-        ids.append("sort")
         ids.append("close")
         return ids
+    }
+
+    private var subHeaderFocusIDs: [String] { ["style", "sort"] }
+
+    private var hasChildModalOpen: Bool {
+        designerGame != nil || showcaseGame != nil || pendingDeleteGame != nil || exportedCartImageURL != nil
     }
 
     private func headerBar(wide: Bool) -> some View {
@@ -311,6 +334,7 @@ struct BeamOverviewGridView: View {
                     headerPill(title: wide ? "Refresh" : nil, systemImage: "arrow.clockwise") {
                         Task { await onRefresh() }
                     }
+                    .beamControllerCapsuleFocus(activeHeader == "refresh")
                     .accessibilityLabel("Refresh External Drives")
                 }
                 friendsHeaderPill(wide: wide)
@@ -524,6 +548,8 @@ struct BeamOverviewGridView: View {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { toolsChipExpanded = true }
                 headerFocusID = tools[0].id
             }
+        case "refresh":
+            if let onRefresh { Task { await onRefresh() } }
         case "style": toggleDisplayStyle()
         case "sort": cycleSort(by: 1)
         case "close": onClose()
@@ -536,9 +562,20 @@ struct BeamOverviewGridView: View {
     }
 
     private func handlePadAction(_ action: BeamPadAction) {
+        if hasChildModalOpen {
+            if action == .cancel {
+                if pendingDeleteGame != nil { pendingDeleteGame = nil }
+                else if exportedCartImageURL != nil { exportedCartImageURL = nil }
+                else if showcaseGame != nil { showcaseGame = nil }
+                else if designerGame != nil { designerGame = nil }
+            }
+            return
+        }
+
         let items = filteredGames
         let cols = max(1, currentCols)
-        let hIDs = headerFocusIDs
+        let topIDs = topHeaderFocusIDs
+        let subIDs = subHeaderFocusIDs
 
         switch action {
         case .cancel:
@@ -563,16 +600,18 @@ struct BeamOverviewGridView: View {
         }
 
         if let hID = headerFocusID {
-            let cur = hIDs.firstIndex(of: hID) ?? 0
+            let inSubRow = subIDs.contains(hID)
+            let rowIDs = inSubRow ? subIDs : topIDs
+            let cur = rowIDs.firstIndex(of: hID) ?? 0
             switch action {
             case .left:
-                let nextID = hIDs[max(0, cur - 1)]
+                let nextID = rowIDs[max(0, cur - 1)]
                 if !nextID.hasPrefix("tool.") && toolsChipExpanded {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { toolsChipExpanded = false }
                 }
                 headerFocusID = nextID
             case .right:
-                let nextID = hIDs[min(hIDs.count - 1, cur + 1)]
+                let nextID = rowIDs[min(rowIDs.count - 1, cur + 1)]
                 if nextID == "tools.collapsed" {
                     let tools = overviewToolItems
                     if !tools.isEmpty {
@@ -587,11 +626,17 @@ struct BeamOverviewGridView: View {
                     }
                     headerFocusID = nextID
                 }
+            case .up:
+                if inSubRow {
+                    headerFocusID = "friends"
+                }
             case .down:
                 if toolsChipExpanded {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { toolsChipExpanded = false }
                 }
-                if !items.isEmpty {
+                if !inSubRow {
+                    headerFocusID = "style"
+                } else if !items.isEmpty {
                     headerFocusID = nil
                     padActive = true
                     focusedIndex = min(focusedIndex, items.count - 1)
@@ -616,7 +661,7 @@ struct BeamOverviewGridView: View {
         case .up:
             padActive = true
             if items.isEmpty || focusedIndex < cols {
-                headerFocusID = "friends"
+                headerFocusID = "style"
             } else {
                 focusedIndex = max(0, focusedIndex - cols)
             }
@@ -657,11 +702,8 @@ struct BeamOverviewGridView: View {
         } label: {
             VStack(alignment: .leading, spacing: 7) {
                 if displayStyle == .cartridges {
-                    let design = VirtualCartDesignStore.load(
-                        gameDir: game.directoryURL,
-                        titleID: game.titleID,
-                        isSwitch2: game.isSwitch2
-                    )
+                    let design = designsByTID[game.titleID.uppercased()]
+                        ?? .defaultDesign(titleID: game.titleID, isSwitch2: game.isSwitch2)
                     VirtualCartCardView(game: game, design: design, revision: designRevision)
                         .overlay(alignment: .topTrailing) {
                             if !game.isReadyForDirectPlay {

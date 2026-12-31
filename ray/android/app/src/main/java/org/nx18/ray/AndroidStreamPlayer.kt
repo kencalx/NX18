@@ -85,7 +85,8 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         streamHeight = height.coerceAtLeast(16)
         currentCodecId = codecId
         configureVideoDecoder(mime, streamWidth, streamHeight, surface)
-        val useNativeAudio = try { RayBridge.isNativeAAudioActive() } catch (_: Throwable) { false }
+        try { RayBridge.requestIdr() } catch (_: Throwable) {}
+        val useNativeAudio = try { RayBridge.setNativeAudioActive(true) } catch (_: Throwable) { false }
         if (!useNativeAudio) {
             configureAudioOutput()
         }
@@ -335,6 +336,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
     fun stop() {
+        try { RayBridge.setNativeAudioActive(false) } catch (_: Throwable) {}
         if (!running.getAndSet(false)) return
         sensorManager.unregisterListener(this)
         val vt = videoThread

@@ -607,12 +607,59 @@ public enum NX18MiiAvatarExporter {
 
 // MARK: - Reusable SwiftUI Portrait View (2D or Live Orbitable 3D)
 
+private final class NX18Mii2DCacheKey: NSObject {
+    let mii: NX18MiiCharInfo
+    let pixelSize: Int
+
+    init(mii: NX18MiiCharInfo, pixelSize: Int) {
+        self.mii = mii
+        self.pixelSize = pixelSize
+    }
+
+    override var hash: Int {
+        var h = Hasher()
+        h.combine(mii)
+        h.combine(pixelSize)
+        return h.finalize()
+    }
+
+    override func isEqual(_ object: Any?) -> Bool {
+        guard let other = object as? NX18Mii2DCacheKey else { return false }
+        return pixelSize == other.pixelSize && mii == other.mii
+    }
+}
+
+private final class NX18MiiCGImageBox {
+    let image: CGImage
+    init(_ image: CGImage) { self.image = image }
+}
+
+@MainActor
+private enum NX18MiiPortraitCache {
+    private static let cache2D: NSCache<NX18Mii2DCacheKey, NX18MiiCGImageBox> = {
+        let c = NSCache<NX18Mii2DCacheKey, NX18MiiCGImageBox>()
+        c.countLimit = 48
+        return c
+    }()
+
+    static func image2D(for mii: NX18MiiCharInfo, pixelSize: Int) -> CGImage? {
+        cache2D.object(forKey: NX18Mii2DCacheKey(mii: mii, pixelSize: pixelSize))?.image
+    }
+
+    static func store2D(_ image: CGImage, for mii: NX18MiiCharInfo, pixelSize: Int) {
+        cache2D.setObject(NX18MiiCGImageBox(image), forKey: NX18Mii2DCacheKey(mii: mii, pixelSize: pixelSize))
+    }
+}
+
 public struct NX18MiiPortraitView: View {
     public let mii: NX18MiiCharInfo
     public var use3D: Bool = false
     public var model3D: NX18MiiModel3D? = nil
     public var interactiveOrbit: Bool = false
     public var size: CGFloat = 96
+
+    @State private var cachedScene: SCNScene?
+    @State private var cachedImage: CGImage?
 
     public init(
         mii: NX18MiiCharInfo,
@@ -628,14 +675,35 @@ public struct NX18MiiPortraitView: View {
         self.size = size
     }
 
+    private struct RenderKey: Equatable {
+        let mii: NX18MiiCharInfo
+        let use3D: Bool
+        let modelID: ObjectIdentifier?
+        let pixelSize: Int
+    }
+
+    private var pixelSize: Int {
+        max(96, Int(size * 2))
+    }
+
+    private var renderKey: RenderKey {
+        RenderKey(
+            mii: mii,
+            use3D: use3D,
+            modelID: model3D.map(ObjectIdentifier.init),
+            pixelSize: pixelSize
+        )
+    }
+
     public var body: some View {
+        let displayed2D = cachedImage ?? NX18MiiPortraitCache.image2D(for: mii, pixelSize: pixelSize)
         Group {
-            if use3D, let model3D, let scene = model3D.buildScene(for: mii) {
+            if use3D, model3D != nil, let scene = cachedScene {
                 SceneView(
                     scene: scene,
                     options: interactiveOrbit ? [.allowsCameraControl, .autoenablesDefaultLighting] : [.autoenablesDefaultLighting]
                 )
-            } else if let cg = NX18MiiRenderer2D.renderCGImage(for: mii, size: max(96, Int(size * 2))) {
+            } else if let cg = displayed2D {
                 #if os(macOS)
                 Image(nsImage: NSImage(cgImage: cg, size: NSSize(width: size, height: size)))
                     .resizable()
@@ -651,5 +719,25 @@ public struct NX18MiiPortraitView: View {
         }
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
+        .task(id: renderKey) {
+            let targetMii = mii
+            let targetPx = pixelSize
+            if use3D, let model3D {
+                cachedScene = model3D.buildScene(for: targetMii)
+                if cachedScene != nil { return }
+            } else {
+                cachedScene = nil
+            }
+            if let hit = NX18MiiPortraitCache.image2D(for: targetMii, pixelSize: targetPx) {
+                cachedImage = hit
+                return
+            }
+            let rendered = await Task.detached(priority: .userInitiated) {
+                NX18MiiRenderer2D.renderCGImage(for: targetMii, size: targetPx)
+            }.value
+            guard !Task.isCancelled, let rendered else { return }
+            NX18MiiPortraitCache.store2D(rendered, for: targetMii, pixelSize: targetPx)
+            cachedImage = rendered
+        }
     }
 }

@@ -526,6 +526,27 @@ static int fault_slot_seq(int i, uintptr_t a, uint64_t *rw_seq) {
                 mp(pa, (size_t)cnt << g_shift, PROT_READ | PROT_WRITE);
                 stamp_run(r, p, p + cnt);
                 for (uint32_t c = 0; c < cnt; c++) { sparse_note(r, p + c); atomic_store(&r->state[p + c], PG_NONE); }
+                // Lock-free (signal-safe) post-mprotect overlap cleanup: if a concurrent pool registration landed
+                // on any boundary/overlapping page between the pre-check and mp(), stamp and release its pages too
+                // so it is never left with state=PG_PROT on an unprotected writable page.
+                if (atomic_load_explicit(&g_range_epoch, memory_order_acquire) != ep) {
+                    uintptr_t pe = pa + ((uintptr_t)cnt << g_shift);
+                    uint32_t ov[IDX_HITS];
+                    int nk = idx_find(pa, pe, ov);
+                    int nall = atomic_load(&g_nr);
+                    int lim = nk >= 0 ? nk : nall;
+                    for (int t = 0; t < lim; t++) {
+                        int j = nk >= 0 ? (int)ov[t] : t;
+                        if (j == i || j >= nall) continue;
+                        range_t *r2 = rg(j);
+                        if (!live_at(j) || rb(r2) >= pe || re(r2) <= pa || !pin(r2)) continue;
+                        uintptr_t b2 = rb(r2), e2 = re(r2);
+                        uintptr_t lo2 = pa > b2 ? pa : b2, hi2 = pe < e2 ? pe : e2;
+                        for (uintptr_t qa = lo2; qa < hi2; qa += g_pg)
+                            release_page(r2, (qa - b2) >> g_shift, NULL, NULL);
+                        unpin(r2);
+                    }
+                }
                 atomic_fetch_add(&g_faults, 1);
                 atomic_fetch_add_explicit(&g_fault_by[NVN_WP_PKG_UP], 1, memory_order_relaxed);
                 t_next_p = p + cnt; t_run = batch;

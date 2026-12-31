@@ -1002,7 +1002,8 @@ static inline int romfs_decode_frame_common(romfs_img *m, uint64_t file_off, uin
     }
     uint8_t sbuf[512];
     int owned = 0;
-    uint8_t *cbuf = stored_len <= sizeof sbuf ? sbuf : dm_zstd_scratch(stored_len, &owned);
+    int use_scratch = stored_len > sizeof sbuf;
+    uint8_t *cbuf = use_scratch ? dm_zstd_scratch(stored_len, &owned) : sbuf;
     if (!cbuf) { errno = ENOMEM; return 0; }
     int ok = romfs_image_meta_read(m, cbuf, stored_len, file_off);
     if (ok) {
@@ -1011,6 +1012,7 @@ static inline int romfs_decode_frame_common(romfs_img *m, uint64_t file_off, uin
         if (got != dst_len) { errno = EIO; ok = 0; }
     }
     if (owned) free(cbuf);
+    else if (use_scratch) dm_zstd_scratch_release();
     return ok;
 }
 
@@ -1418,6 +1420,7 @@ static int romfs_zstd_decode_prefix(romfs_img *m, uint64_t file_off, uint32_t st
     if (!ctx) { errno = ENOMEM; return 0; }
     if (!dm_zstd_stream_begin(ctx, ddict)) {
         if (own_ctx) ZSTD_freeDCtx(ctx);
+        else dm_zstd_dctx_reset(ctx);
         errno = EIO;
         return 0;
     }
@@ -1485,6 +1488,7 @@ done:
     if (own_ctx) ZSTD_freeDCtx(ctx);
     else dm_zstd_dctx_reset(ctx);
     if (in_owned) free(in_buf);
+    else if (in_buf) dm_zstd_scratch_release();
     if (ok) {
         memcpy(dst, out_buf + off, want);
         if (do_cache && out.pos > 0 && out.pos <= (size_t)ROMFS_ZPREFIX_MAX) {
@@ -2894,6 +2898,18 @@ static int romfs_nx_check_localized(const uint8_t *pool, size_t pool_sz, const u
     return 1;
 }
 
+static int romfs_prefetch_depth_env(void) {
+    int pf_depth = 1;
+    const char *pf_env = getenv("DM_ROMFS_PREFETCH_DEPTH");
+    if (pf_env && *pf_env) {
+        int parsed = atoi(pf_env);
+        if (parsed < 1) parsed = 1;
+        if (parsed > 4) parsed = 4;
+        pf_depth = parsed;
+    }
+    return pf_depth;
+}
+
 static int romfs_nx_try_mount(int fd, uint64_t file_size, const char *path, const uint8_t hdr[256],
                               int require_romfs_subdir, int *out_is_damage, romfs_img **out_img) {
     *out_is_damage = 0;
@@ -4006,6 +4022,7 @@ static int romfs_nx_try_mount(int fd, uint64_t file_size, const char *path, cons
         fp ^= fp >> 31;
         m->fingerprint = fp ? fp : UINT64_C(1);
     }
+    m->prefetch_depth = romfs_prefetch_depth_env();
     m->head_memo = (_Atomic uint8_t *)calloc((size_t)m->n, sizeof(_Atomic uint8_t));
     *out_img = m;
     m = NULL;
@@ -4371,15 +4388,7 @@ static romfs_img *romfs_image_open_capped(const char *path, uint64_t max_data_mm
     }
     if (next_child != n) goto bad;
     if (ver == 4) {
-        int pf_depth = 1;
-        const char *pf_env = getenv("DM_ROMFS_PREFETCH_DEPTH");
-        if (pf_env && *pf_env) {
-            int parsed = atoi(pf_env);
-            if (parsed < 1) parsed = 1;
-            if (parsed > 4) parsed = 4;
-            pf_depth = parsed;
-        }
-        m->prefetch_depth = pf_depth;
+        m->prefetch_depth = romfs_prefetch_depth_env();
         // Close index fd and open the referenced target .nx archive.
         close(m->fd);
         m->fd = -1;

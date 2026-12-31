@@ -78,7 +78,8 @@ fn try_direct_udp_punch(
     t_tok: &str,
     key: &[u8; 32],
     assigned_player: u8,
-) -> Option<UdpSocket> {
+    c2h_seq: &AtomicU64,
+) -> Option<(UdpSocket, u64)> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     let client_ep = crate::stun::probe_socket(&sock, Duration::from_millis(300))?;
     let proxy_addr = format!("{t_host}:{t_port}").to_socket_addrs().ok()?.next()?;
@@ -110,11 +111,11 @@ fn try_direct_udp_punch(
     let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
     let caps = [stream_proto::HELLO_CAP_RS_FEC | stream_proto::HELLO_CAP_ECN];
     let deadline = Instant::now() + Duration::from_millis(750);
-    let mut seq = 1u64;
     let mut probes = 0u32;
     let mut buf = [0u8; 2048];
     while Instant::now() < deadline {
         if probes < 6 {
+            let seq = c2h_seq.fetch_add(1, Ordering::Relaxed) + 1;
             if let Some(wire) = stream_proto::pack_packet(
                 key,
                 stream_proto::DIR_C2H,
@@ -124,14 +125,14 @@ fn try_direct_udp_punch(
                 &caps,
             ) {
                 let _ = sock.send(&wire);
-                seq += 1;
             }
             probes += 1;
         }
         if let Ok(n) = sock.recv(&mut buf) {
             if stream_proto::unpack_packet(key, stream_proto::DIR_H2C, &buf[..n]).is_some() {
                 let _ = sock.set_read_timeout(Some(Duration::from_millis(12)));
-                return Some(sock);
+                let next_seq = c2h_seq.load(Ordering::Relaxed) + 1;
+                return Some((sock, next_seq));
             }
         }
     }
@@ -169,15 +170,32 @@ impl StreamWorker {
         let t0 = Instant::now();
 
         if is_tunnel {
-            let t_host = cfg.tunnel_host.unwrap_or_else(|| "127.0.0.1".to_string());
+            let t_host = cfg
+                .tunnel_host
+                .filter(|h| !h.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if !cfg.host.trim().is_empty() {
+                        cfg.host.clone()
+                    } else {
+                        "127.0.0.1".to_string()
+                    }
+                });
             let t_port = cfg.tunnel_port.unwrap_or(41818);
             let t_path = cfg.tunnel_path.unwrap();
             let t_tok = cfg.tunnel_bearer_token.unwrap_or_default();
 
             // Happy-Eyeballs: attempt direct STUN-punched P2P UDP before falling back to HTTP 101 Cloud Bridge.
-            if let Some(punched_sock) =
-                try_direct_udp_punch(&t_host, t_port, &t_tok, &key, shared.assigned_player)
-            {
+            if let Some((punched_sock, next_seq)) = try_direct_udp_punch(
+                &t_host,
+                t_port,
+                &t_tok,
+                &key,
+                shared.assigned_player,
+                &shared.c2h_seq,
+            ) {
+                // Ensure c2h_seq never reuses any nonce already transmitted during UDP hole-punching.
+                let min_used = next_seq.saturating_sub(1);
+                let _ = shared.c2h_seq.fetch_max(min_used, Ordering::Relaxed);
                 if let Ok(mut st) = shared.stats.lock() {
                     st.is_tunnel = false;
                 }

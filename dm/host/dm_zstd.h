@@ -111,14 +111,20 @@ static void dm_zstd_key_init(void) {
 static inline void dm_zstd_tls_release_bufs_(dm_zstd_tls *t, uint32_t gen) {
     if (!t) return;
     pthread_mutex_lock(&t->mu);
-    if (t->dctx) { ZSTD_freeDCtx(t->dctx); t->dctx = NULL; }
-    free(t->cbuf); t->cbuf = NULL; t->cbuf_cap = 0;
     free(t->spare_blk); t->spare_blk = NULL; t->spare_cap = 0;
-    t->small_streak = 0;
     t->blk_small_streak = 0;
-    t->trim_gen = gen;
-    atomic_store_explicit(&t->in_use, 0, memory_order_release);
-    atomic_store_explicit(&t->dctx_busy, 0u, memory_order_release);
+    int cbuf_busy = atomic_load_explicit(&t->in_use, memory_order_acquire) != 0;
+    if (!cbuf_busy) {
+        free(t->cbuf); t->cbuf = NULL; t->cbuf_cap = 0;
+        t->small_streak = 0;
+    }
+    int dctx_busy = atomic_load_explicit(&t->dctx_busy, memory_order_acquire) != 0u;
+    if (!dctx_busy && t->dctx) {
+        ZSTD_freeDCtx(t->dctx); t->dctx = NULL;
+    }
+    if (!cbuf_busy && !dctx_busy) {
+        t->trim_gen = gen;
+    }
     pthread_mutex_unlock(&t->mu);
 }
 static inline void dm_zstd_tls_trim_self(void) {

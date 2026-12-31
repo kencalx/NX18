@@ -312,7 +312,11 @@ import Testing
             .deletingLastPathComponent() // beam
             .deletingLastPathComponent() // repo root
         let chain = VirtualCartManager.currentDMSHChain(checkout: NX18Checkout(folder: repoRoot))
-        #expect(chain == "3215c1b350a0")
+        let headerText = try String(contentsOf: repoRoot.appending(path: "dm/gfx/nvn/dmsh_chain.h"), encoding: .utf8)
+        let match = try #require(headerText.firstMatch(of: /#define\s+DMSH_CHAIN\s+"([0-9a-fA-F]+)"/))
+        let expectedChain = String(match.1)
+        #expect(chain == expectedChain)
+        #expect(chain?.count == 12)
     }
 
     @MainActor @Test func onePressConvertEligibilityAndResolvedEntryAssets() throws {

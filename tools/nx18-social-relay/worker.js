@@ -6,8 +6,11 @@ import { DurableObject } from "cloudflare:workers";
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_INBOX_ITEMS = 200;
+const MAX_INBOX_PER_SENDER = 40;
 const INBOX_PAGE_LIMIT = 30;
 const MAX_ACK_BATCH = 20;
+const SEND_RATE_WINDOW_S = 60;
+const MAX_SENDS_PER_WINDOW = 60;
 const TIMESTAMP_SKEW_S = 300;
 const ACK_TTL_S = TIMESTAMP_SKEW_S * 2 + 60;
 const PROFILE_TTL_S = 30 * 24 * 3600;
@@ -17,6 +20,11 @@ const ID_RE = /^[0-9A-Za-z_-]{8,80}$/;
 const HOST_ID_RE = /^[0-9A-Za-z_-]{16,80}$/;
 const MAX_BRIDGE_CLIENTS_PER_HOST = 16;
 const MAX_BRIDGE_CLIENTS_PER_IP = 4;
+const MAX_UNVERIFIED_BRIDGE_CLIENTS_PER_HOST = 6;
+const MAX_UNVERIFIED_BRIDGE_CLIENTS_PER_IP = 2;
+const BRIDGE_HANDSHAKE_TIMEOUT_MS = 10_000;
+const BRIDGE_CONNECT_WINDOW_S = 60;
+const MAX_BRIDGE_CONNECTS_PER_IP_WINDOW = 16;
 
 const MUX_OP_OPEN = 0x01;
 const MUX_OP_DATA = 0x02;
@@ -48,8 +56,22 @@ function profileContentKey(p) {
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, X-NX18-Code, X-NX18-Key, X-NX18-Timestamp, X-NX18-Sig",
+  "Access-Control-Allow-Headers":
+    "Content-Type, X-NX18-Code, X-NX18-Key, X-NX18-Timestamp, X-NX18-Sig, X-NX18-Bridge-Token",
 };
+
+function constantTimeEqualStr(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function sha256HexString(str) {
+  return bytesToHex(await sha256Bytes(new TextEncoder().encode(str)));
+}
 
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -149,6 +171,42 @@ async function verifyHostUpgradeAuth(request, hostId) {
   }
 }
 
+async function verifyOptionalClientUpgradeAuth(request, hostId) {
+  const code = (request.headers.get("X-NX18-Code") || "").trim().toUpperCase();
+  const keyB64 = (request.headers.get("X-NX18-Key") || "").trim();
+  const tsStr = (request.headers.get("X-NX18-Timestamp") || "").trim();
+  const sigB64 = (request.headers.get("X-NX18-Sig") || "").trim();
+  if (!code && !keyB64 && !tsStr && !sigB64) {
+    return { present: false, ok: false };
+  }
+  if (!/^NX-\d{4}-\d{4}-\d{4}$/.test(code) || !keyB64 || !tsStr || !sigB64) {
+    return { present: true, ok: false, error: "Malformed client auth headers" };
+  }
+  const ts = Number(tsStr);
+  const now = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(ts) || Math.abs(now - ts) > TIMESTAMP_SKEW_S) {
+    return { present: true, ok: false, error: "Timestamp outside allowed window" };
+  }
+  let pubBytes, sigBytes;
+  try {
+    pubBytes = b64ToBytes(keyB64);
+    sigBytes = b64ToBytes(sigB64);
+  } catch {
+    return { present: true, ok: false, error: "Invalid base64 client auth header" };
+  }
+  if (pubBytes.length !== 32 || sigBytes.length !== 64 || (await deriveFriendCode(pubBytes)) !== code) {
+    return { present: true, ok: false, error: "Invalid client auth identity" };
+  }
+  const canonical = new TextEncoder().encode(`BEAMLINK-CLIENT\n${hostId}\n${tsStr}`);
+  try {
+    const key = await crypto.subtle.importKey("raw", pubBytes, { name: "Ed25519" }, false, ["verify"]);
+    const valid = await crypto.subtle.verify({ name: "Ed25519" }, key, sigBytes, canonical);
+    return valid ? { present: true, ok: true, code } : { present: true, ok: false, error: "Invalid client signature" };
+  } catch {
+    return { present: true, ok: false, error: "Ed25519 verification error" };
+  }
+}
+
 function encodeMuxControl(op, connId) {
   const frame = new Uint8Array(5);
   frame[0] = op;
@@ -190,9 +248,112 @@ export class BeamLinkBridgeRoom extends DurableObject {
           sig TEXT PRIMARY KEY,
           seen_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS bridge_state (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          active_host_session TEXT NOT NULL DEFAULT '',
+          bridge_token_hash TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS client_connect_log (
+          ip TEXT NOT NULL,
+          ts INTEGER NOT NULL
+        );
       `);
     });
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+
+  _getBridgeState() {
+    const rows = this.ctx.storage.sql
+      .exec("SELECT active_host_session, bridge_token_hash FROM bridge_state WHERE id = 1")
+      .toArray();
+    if (rows.length === 0) {
+      return { activeHostSession: "", bridgeTokenHash: "" };
+    }
+    return {
+      activeHostSession: String(rows[0].active_host_session || ""),
+      bridgeTokenHash: String(rows[0].bridge_token_hash || ""),
+    };
+  }
+
+  _setBridgeState(activeHostSession, bridgeTokenHash) {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO bridge_state (id, active_host_session, bridge_token_hash)
+       VALUES (1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         active_host_session = excluded.active_host_session,
+         bridge_token_hash = excluded.bridge_token_hash`,
+      activeHostSession,
+      bridgeTokenHash
+    );
+  }
+
+  _isSocketOpen(ws) {
+    // WebSocket.OPEN === 1; treat CLOSING (2) / CLOSED (3) as unusable.
+    return typeof ws.readyState !== "number" || ws.readyState === 1;
+  }
+
+  _activeHost() {
+    const { activeHostSession } = this._getBridgeState();
+    if (activeHostSession) {
+      const tagged = this.ctx.getWebSockets("h:" + activeHostSession);
+      for (let i = tagged.length - 1; i >= 0; i--) {
+        const ws = tagged[i];
+        const att = ws.deserializeAttachment();
+        if (att && !att.superseded && this._isSocketOpen(ws)) {
+          return ws;
+        }
+      }
+    }
+    const hosts = this.ctx.getWebSockets("host");
+    for (let i = hosts.length - 1; i >= 0; i--) {
+      const ws = hosts[i];
+      const att = ws.deserializeAttachment();
+      if (att && !att.superseded && this._isSocketOpen(ws)) {
+        return ws;
+      }
+    }
+    return null;
+  }
+
+  _sweepStaleClients(nowMs) {
+    const active = [];
+    for (const ws of this.ctx.getWebSockets("client")) {
+      const att = ws.deserializeAttachment();
+      if (!att || !this._isSocketOpen(ws)) {
+        continue;
+      }
+      if (!att.verified && Number.isFinite(att.connectedAt) && nowMs - att.connectedAt >= BRIDGE_HANDSHAKE_TIMEOUT_MS) {
+        try {
+          ws.close(1008, "Handshake timeout");
+        } catch {}
+        const host = this._activeHost();
+        if (host && att.connId) {
+          try {
+            host.send(encodeMuxControl(MUX_OP_CLOSE, att.connId));
+          } catch {}
+        }
+        continue;
+      }
+      active.push({ ws, att });
+    }
+    return active;
+  }
+
+  async alarm() {
+    const nowMs = Date.now();
+    const remaining = this._sweepStaleClients(nowMs);
+    let nextWake = null;
+    for (const { att } of remaining) {
+      if (!att.verified && Number.isFinite(att.connectedAt)) {
+        const exp = att.connectedAt + BRIDGE_HANDSHAKE_TIMEOUT_MS;
+        if (nextWake === null || exp < nextWake) nextWake = exp;
+      }
+    }
+    if (nextWake !== null) {
+      try {
+        await this.ctx.storage.setAlarm(Math.max(nextWake, nowMs + 1000));
+      } catch {}
+    }
   }
 
   async fetch(request) {
@@ -236,6 +397,10 @@ export class BeamLinkBridgeRoom extends DurableObject {
 
       for (const oldHost of this.ctx.getWebSockets("host")) {
         try {
+          const oldAtt = oldHost.deserializeAttachment() || {};
+          oldHost.serializeAttachment({ ...oldAtt, superseded: true });
+        } catch {}
+        try {
           oldHost.close(1012, "Superseded");
         } catch {}
       }
@@ -245,30 +410,95 @@ export class BeamLinkBridgeRoom extends DurableObject {
         } catch {}
       }
 
+      const rawBridgeToken = (request.headers.get("X-NX18-Bridge-Token") || "").trim();
+      const bridgeTokenHash = rawBridgeToken ? await sha256HexString(rawBridgeToken) : "";
+      const hostSessionId = crypto.randomUUID().replace(/-/g, "").slice(0, 16);
+      this._setBridgeState(hostSessionId, bridgeTokenHash);
+
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
-      server.serializeAttachment({ role: "host", hostId });
-      this.ctx.acceptWebSocket(server, ["host"]);
+      server.serializeAttachment({ role: "host", hostId, hostSessionId, superseded: false });
+      this.ctx.acceptWebSocket(server, ["host", "h:" + hostSessionId]);
       return new Response(null, { status: 101, webSocket: client });
     }
 
     if (path === "/v1/beamlink/client") {
-      const hosts = this.ctx.getWebSockets("host");
-      if (hosts.length === 0) {
+      const host = this._activeHost();
+      if (!host) {
         return json({ error: "Mac Beam Link host is offline" }, 503);
       }
-      const activeClients = this.ctx.getWebSockets("client");
+
+      // Enforce host-configured bridge token when the host registered one;
+      // remains backward-compatible with existing Mac/iOS/Ray clients when unset.
+      const { bridgeTokenHash } = this._getBridgeState();
+      let tokenVerified = false;
+      if (bridgeTokenHash) {
+        const supplied = (
+          request.headers.get("X-NX18-Bridge-Token") ||
+          url.searchParams.get("bridge_token") ||
+          url.searchParams.get("token") ||
+          ""
+        ).trim();
+        if (!supplied) {
+          return json({ error: "Missing bridge token" }, 401);
+        }
+        const suppliedHash = await sha256HexString(supplied);
+        if (!constantTimeEqualStr(suppliedHash, bridgeTokenHash)) {
+          return json({ error: "Invalid bridge token" }, 401);
+        }
+        tokenVerified = true;
+      }
+
+      const clientAuth = await verifyOptionalClientUpgradeAuth(request, hostId);
+      if (clientAuth.present && !clientAuth.ok) {
+        return json({ error: clientAuth.error }, 401);
+      }
+      const preVerified = tokenVerified || clientAuth.ok;
+
+      const nowMs = Date.now();
+      const nowSec = Math.floor(nowMs / 1000);
+      const clientIp = (request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For") || "unknown")
+        .split(",")[0]
+        .trim();
+
+      // Sliding-window per-IP connection rate limit prevents rapid unauthenticated slot churn.
+      this.ctx.storage.sql.exec("DELETE FROM client_connect_log WHERE ts < ?", nowSec - BRIDGE_CONNECT_WINDOW_S);
+      if (!preVerified) {
+        const recent = this.ctx.storage.sql
+          .exec("SELECT COUNT(*) AS cnt FROM client_connect_log WHERE ip = ?", clientIp)
+          .toArray();
+        const cnt = recent.length > 0 ? Number(recent[0].cnt || 0) : 0;
+        if (cnt >= MAX_BRIDGE_CONNECTS_PER_IP_WINDOW) {
+          return json({ error: "Too many connection attempts" }, 429);
+        }
+      }
+      this.ctx.storage.sql.exec("INSERT INTO client_connect_log (ip, ts) VALUES (?, ?)", clientIp, nowSec);
+
+      const activeClients = this._sweepStaleClients(nowMs);
       if (activeClients.length >= MAX_BRIDGE_CLIENTS_PER_HOST) {
         return json({ error: "Too many concurrent connections" }, 429);
       }
-      const clientIp = (request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For") || "unknown").split(",")[0].trim();
       let ipCount = 0;
-      for (const ws of activeClients) {
-        const att = ws.deserializeAttachment();
-        if (att && att.clientIp === clientIp) ipCount++;
+      let unverifiedTotal = 0;
+      let unverifiedIp = 0;
+      for (const { att } of activeClients) {
+        if (att.clientIp === clientIp) ipCount++;
+        if (!att.verified) {
+          unverifiedTotal++;
+          if (att.clientIp === clientIp) unverifiedIp++;
+        }
       }
       if (ipCount >= MAX_BRIDGE_CLIENTS_PER_IP) {
         return json({ error: "Too many concurrent connections from this client" }, 429);
+      }
+      // Cap unverified (pre-handshake) slots so unauthenticated callers cannot starve verified sessions.
+      if (!preVerified) {
+        if (unverifiedTotal >= MAX_UNVERIFIED_BRIDGE_CLIENTS_PER_HOST) {
+          return json({ error: "Too many pending unverified connections" }, 429);
+        }
+        if (unverifiedIp >= MAX_UNVERIFIED_BRIDGE_CLIENTS_PER_IP) {
+          return json({ error: "Too many pending connections from this client" }, 429);
+        }
       }
 
       let connId = 0;
@@ -291,16 +521,33 @@ export class BeamLinkBridgeRoom extends DurableObject {
 
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
-      server.serializeAttachment({ role: "client", connId, connHex, clientIp });
+      server.serializeAttachment({
+        role: "client",
+        connId,
+        connHex,
+        clientIp,
+        verified: preVerified,
+        connectedAt: nowMs,
+      });
       this.ctx.acceptWebSocket(server, ["client", "c:" + connHex]);
 
       try {
-        hosts[0].send(encodeMuxControl(MUX_OP_OPEN, connId));
+        host.send(encodeMuxControl(MUX_OP_OPEN, connId));
       } catch {
         try {
           server.close(1012, "Host unreachable");
         } catch {}
         return json({ error: "Mac Beam Link host is offline" }, 503);
+      }
+
+      if (!preVerified) {
+        try {
+          const curAlarm = await this.ctx.storage.getAlarm();
+          const targetAlarm = nowMs + BRIDGE_HANDSHAKE_TIMEOUT_MS + 500;
+          if (!curAlarm || curAlarm > targetAlarm) {
+            await this.ctx.storage.setAlarm(targetAlarm);
+          }
+        } catch {}
       }
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -316,15 +563,15 @@ export class BeamLinkBridgeRoom extends DurableObject {
     if (!att) return;
 
     if (att.role === "client") {
-      const hosts = this.ctx.getWebSockets("host");
-      if (hosts.length === 0) {
+      const host = this._activeHost();
+      if (!host) {
         try {
           ws.close(1012, "Host offline");
         } catch {}
         return;
       }
       try {
-        hosts[0].send(encodeMuxData(att.connId, bytes));
+        host.send(encodeMuxData(att.connId, bytes));
       } catch {
         try {
           ws.close(1011, "Host write failed");
@@ -334,6 +581,11 @@ export class BeamLinkBridgeRoom extends DurableObject {
     }
 
     if (att.role === "host") {
+      if (att.superseded) return;
+      const { activeHostSession } = this._getBridgeState();
+      if (activeHostSession && att.hostSessionId && att.hostSessionId !== activeHostSession) {
+        return;
+      }
       if (bytes.byteLength < 5) return;
       const op = bytes[0];
       const connId =
@@ -343,6 +595,12 @@ export class BeamLinkBridgeRoom extends DurableObject {
       if (targets.length === 0) return;
       const target = targets[0];
       if (op === MUX_OP_DATA) {
+        try {
+          const tAtt = target.deserializeAttachment();
+          if (tAtt && !tAtt.verified) {
+            target.serializeAttachment({ ...tAtt, verified: true });
+          }
+        } catch {}
         try {
           target.send(bytes.slice(5));
         } catch {
@@ -378,14 +636,21 @@ export class BeamLinkBridgeRoom extends DurableObject {
     const att = ws.deserializeAttachment();
     if (!att) return;
     if (att.role === "client") {
-      const hosts = this.ctx.getWebSockets("host");
-      if (hosts.length > 0) {
+      const host = this._activeHost();
+      if (host) {
         try {
-          hosts[0].send(encodeMuxControl(MUX_OP_CLOSE, att.connId));
+          host.send(encodeMuxControl(MUX_OP_CLOSE, att.connId));
         } catch {}
       }
     } else if (att.role === "host") {
-      const remainingHosts = this.ctx.getWebSockets("host").filter((h) => h !== ws);
+      if (att.superseded) return;
+      const { activeHostSession } = this._getBridgeState();
+      if (activeHostSession && att.hostSessionId && att.hostSessionId !== activeHostSession) {
+        return;
+      }
+      const remainingHosts = this.ctx
+        .getWebSockets("host")
+        .filter((h) => h !== ws && this._isSocketOpen(h) && !(h.deserializeAttachment()?.superseded));
       if (remainingHosts.length === 0) {
         for (const clientWs of this.ctx.getWebSockets("client")) {
           try {
@@ -428,7 +693,19 @@ export default {
       if (!/^NX-\d{4}-\d{4}-\d{4}$/.test(code)) return json({ error: "Invalid friend code" }, 400);
       const raw = await env.NX18_SOCIAL_KV.get(`profile:${code}`);
       if (!raw) return json({ error: "Profile not found" }, 404);
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && "_storedAt" in parsed) {
+          delete parsed._storedAt;
+          return json(parsed);
+        }
+      } catch {}
       return new Response(raw, { status: 200, headers: { "Content-Type": "application/json", ...CORS_HEADERS } });
+    }
+
+    const declaredLen = Number(request.headers.get("Content-Length") || "0");
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_BODY_BYTES) {
+      return json({ error: "Payload too large" }, 413);
     }
 
     const rawBodyBytes = new Uint8Array(await request.arrayBuffer());
@@ -474,11 +751,46 @@ export default {
       const acked = await env.NX18_SOCIAL_KV.get(`ack:${recipient}:${envObj.id}`);
       if (acked) return json({ ok: true, deduped: true });
 
+      // Per-sender sliding-window rate limit + per-sender / per-recipient inbox caps
+      // prevent low-ID KV lexicographical flooding from starving legitimate inbox messages.
+      const windowBucket = Math.floor(Date.now() / (SEND_RATE_WINDOW_S * 1000));
+      const rateKey = `rate:send:${auth.code}:${windowBucket}`;
+      const [rateRaw, listed] = await Promise.all([
+        env.NX18_SOCIAL_KV.get(rateKey),
+        env.NX18_SOCIAL_KV.list({ prefix: `item:${recipient}:`, limit: MAX_INBOX_ITEMS + 1 }),
+      ]);
+      const sentInWindow = Number(rateRaw || "0");
+      if (Number.isFinite(sentInWindow) && sentInWindow >= MAX_SENDS_PER_WINDOW) {
+        return json({ error: "Send rate limit exceeded" }, 429);
+      }
+
       const itemKey = `item:${recipient}:${envObj.id}`;
-      await env.NX18_SOCIAL_KV.put(itemKey, JSON.stringify(envObj), {
-        expirationTtl: INBOX_TTL_S,
-        metadata: { serverTsMs: Date.now(), id: envObj.id },
-      });
+      const existingKeys = Array.isArray(listed.keys) ? listed.keys : [];
+      const alreadyExists = existingKeys.some((k) => k.name === itemKey);
+      if (!alreadyExists) {
+        let senderCount = 0;
+        for (const k of existingKeys) {
+          if (k.metadata && k.metadata.senderCode === auth.code) {
+            senderCount++;
+          }
+        }
+        if (senderCount >= MAX_INBOX_PER_SENDER) {
+          return json({ error: "Recipient inbox sender quota exceeded" }, 429);
+        }
+        if (existingKeys.length >= MAX_INBOX_ITEMS) {
+          return json({ error: "Recipient inbox full" }, 429);
+        }
+      }
+
+      await Promise.all([
+        env.NX18_SOCIAL_KV.put(itemKey, JSON.stringify(envObj), {
+          expirationTtl: INBOX_TTL_S,
+          metadata: { serverTsMs: Date.now(), id: envObj.id, senderCode: auth.code },
+        }),
+        env.NX18_SOCIAL_KV.put(rateKey, String((Number.isFinite(sentInWindow) ? sentInWindow : 0) + 1), {
+          expirationTtl: SEND_RATE_WINDOW_S * 2,
+        }),
+      ]);
       return json({ ok: true });
     }
 
@@ -487,9 +799,24 @@ export default {
       if (target !== auth.code) return json({ error: "Forbidden" }, 403);
       const rawSince = Number(url.searchParams.get("since") || "0");
       const sinceMs = Number.isFinite(rawSince) && rawSince > 0 ? rawSince : 0;
+      const rawStartCursor = (url.searchParams.get("cursor") || "").trim();
+      let startOffset = 0;
+      let startCursor = undefined;
+      if (rawStartCursor.startsWith("off:")) {
+        const parsedOff = Number(rawStartCursor.slice(4));
+        if (Number.isFinite(parsedOff) && parsedOff > 0) {
+          startOffset = Math.floor(parsedOff);
+        }
+      } else if (rawStartCursor) {
+        startCursor = rawStartCursor;
+      }
+      const rawLimit = Number(url.searchParams.get("limit") || String(INBOX_PAGE_LIMIT));
+      const pageLimit = Number.isFinite(rawLimit)
+        ? Math.min(Math.max(Math.floor(rawLimit), 1), INBOX_PAGE_LIMIT)
+        : INBOX_PAGE_LIMIT;
 
       const allKeys = [];
-      let cursor = undefined;
+      let cursor = startCursor;
       let listCalls = 0;
       do {
         const listed = await env.NX18_SOCIAL_KV.list(
@@ -502,20 +829,29 @@ export default {
 
       allKeys.sort((a, b) => Number(a.metadata?.serverTsMs ?? 0) - Number(b.metadata?.serverTsMs ?? 0));
       let excessDeletes = [];
-      if (allKeys.length > MAX_INBOX_ITEMS) {
-        const excess = allKeys.splice(0, Math.min(8, allKeys.length - MAX_INBOX_ITEMS));
+      if (!startCursor && startOffset === 0 && allKeys.length > MAX_INBOX_ITEMS) {
+        const excess = allKeys.splice(0, Math.min(32, allKeys.length - MAX_INBOX_ITEMS));
         excessDeletes = excess.map((k) => env.NX18_SOCIAL_KV.delete(k.name));
       }
 
       const eligibleKeys = sinceMs > 0
-        ? allKeys.filter((k) => Number(k.metadata?.serverTsMs ?? 0) >= sinceMs)
+        ? allKeys.filter((k) => {
+            const ts = Number(k.metadata?.serverTsMs ?? 0);
+            return ts === 0 || ts >= sinceMs;
+          })
         : allKeys;
-      const pageKeys = eligibleKeys.slice(0, INBOX_PAGE_LIMIT);
-      const hasMore = eligibleKeys.length > pageKeys.length || Boolean(cursor);
+      const pageKeys = eligibleKeys.slice(startOffset, startOffset + pageLimit);
+      let nextCursor = null;
+      if (startOffset + pageKeys.length < eligibleKeys.length) {
+        nextCursor = `off:${startOffset + pageKeys.length}`;
+      } else if (cursor) {
+        nextCursor = cursor;
+      }
+      const hasMore = nextCursor !== null;
 
       const [values, legacyRaw] = await Promise.all([
         Promise.all(pageKeys.map((k) => env.NX18_SOCIAL_KV.get(k.name))),
-        env.NX18_SOCIAL_KV.get(`inbox:${target}`),
+        (startCursor || startOffset > 0) ? Promise.resolve(null) : env.NX18_SOCIAL_KV.get(`inbox:${target}`),
         ...excessDeletes,
       ]);
 
@@ -528,7 +864,7 @@ export default {
           const obj = JSON.parse(raw);
           if (obj && typeof obj === "object" && typeof obj.id === "string" && !byId.has(obj.id)) {
             const serverTsMs = Number(pageKeys[i].metadata?.serverTsMs ?? 0);
-            const entry = { obj, serverTsMs };
+            const entry = { obj, serverTsMs, isLegacy: false };
             byId.set(obj.id, entry);
             ordered.push(entry);
           }
@@ -547,7 +883,7 @@ export default {
             );
             for (let i = 0; i < candidates.length; i++) {
               if (!ackChecks[i]) {
-                const entry = { obj: candidates[i], serverTsMs: 0 };
+                const entry = { obj: candidates[i], serverTsMs: 0, isLegacy: true };
                 byId.set(candidates[i].id, entry);
                 ordered.push(entry);
               }
@@ -557,9 +893,9 @@ export default {
       }
 
       const filtered = sinceMs > 0
-        ? ordered.filter((entry) => entry.serverTsMs >= sinceMs)
+        ? ordered.filter((entry) => entry.isLegacy || entry.serverTsMs === 0 || entry.serverTsMs >= sinceMs)
         : ordered;
-      return json({ envelopes: filtered.map((entry) => entry.obj), hasMore });
+      return json({ envelopes: filtered.map((entry) => entry.obj), hasMore, nextCursor });
     }
 
     if (request.method === "POST" && path === "/v1/ack") {

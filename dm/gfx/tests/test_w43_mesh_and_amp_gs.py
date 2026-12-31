@@ -91,7 +91,7 @@ def _foliage_kernel(info, extra_body='', skip_last_comp=False):
     helper = (f'static inline __attribute__((always_inline))\n'
               f'void dmsh_shared_store8_0(thread const int& _9, thread const int& _10, threadgroup spvUnsafeArray<uint, {words}>& _89)\n'
               f'{{\n    ((threadgroup uchar*)&_89[0])[uint(_9)] = uchar(uint(_10));\n}}\n')
-    wg_rd = '    float _50 = as_type<float>(_89[4]);\n    float _54 = as_type<float>(_89[int(uint((as_type<int>(_50) << 2) + 32) >> uint(2))]);\n' if info['task'] else '    uint _50 = _89[0];\n'
+    wg_rd = '    float _50 = as_type<float>(_89[4]);\n    int _51 = (as_type<int>(_50) & 15) << 2;\n    float _54 = as_type<float>(_89[int(uint(_51 + 32) >> uint(2))]);\n' if info['task'] else '    uint _50 = _89[0];\n'
     return (MS_HEAD + helper + f"""
 kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], uint gl_SubgroupInvocationID [[thread_index_in_simdgroup]])
 {{
@@ -457,6 +457,23 @@ class SubtrackAMeshStageDiet(unittest.TestCase):
         w5 = ms.memory(i5)[1] // 4
         s5 = ms.to_stage(_foliage_kernel(i5, extra_body='    threadgroup uint* _ptr = &_89[0]; (void)_ptr;\n'), i5)
         self.assertIn(f'for (uint i = dm_lid; i < {w5 // 4}u; i += 32u) ((device uint4*)&_89[0])[i] = uint4(0u);', s5)
+
+        # 6. Unbounded or out-of-range task payload index -> fails closed (zeros full shrunk range)
+        i6 = _foliage_mesh_info(task=True)
+        lay6, sz6 = ms.memory(i6)
+        w6_shrunk = (sz6 // 4) - (lay6[2] // 4)
+        s6 = ms.to_stage(
+            _foliage_kernel(i6, extra_body='    float _55 = as_type<float>(_89[int(uint((as_type<int>(_50) << 2) + 32) >> uint(2))]); (void)_55;\n'),
+            i6,
+        )
+        self.assertIn(f'for (uint i = dm_lid; i < {w6_shrunk // 4}u; i += 32u) ((device uint4*)&_89[0])[i] = uint4(0u);', s6)
+
+        # 7. Reassigned task payload index variable -> fails closed
+        i7 = _foliage_mesh_info(task=True)
+        lay7, sz7 = ms.memory(i7)
+        w7_shrunk = (sz7 // 4) - (lay7[2] // 4)
+        s7 = ms.to_stage(_foliage_kernel(i7, extra_body='    _51 = 1024;\n'), i7)
+        self.assertIn(f'for (uint i = dm_lid; i < {w7_shrunk // 4}u; i += 32u) ((device uint4*)&_89[0])[i] = uint4(0u);', s7)
 
     def test_w8b_private_vsoa_symbol_preserved(self):
         self.assertTrue(hasattr(ms, '_try_private_vertex_soa'))

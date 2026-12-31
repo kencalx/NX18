@@ -134,15 +134,17 @@ __attribute__((weak)) void front_ios_audio_session(void);
 __attribute__((weak)) void dm_memory_reports_start(void);
 __attribute__((weak)) void dm_runtime_profile_reset(void);
 
+static bool g_hud_enabled_from_saved_choice = false;
+static BOOL g_tv_scene_connected = NO;
+
 int beam_ios_is_gameplay_mode(void) { return g_gameplay_mode; }
-const char *beam_ios_active_title_id(void) { return g_active_title_id; }
 const char *dm_active_title_id(void) { return g_active_title_id[0] ? g_active_title_id : NULL; }
 const char *dm_active_game_name(void) { return g_active_game_name[0] ? g_active_game_name : NULL; }
 const char *dm_active_game_version(void) { return g_active_game_version[0] ? g_active_game_version : NULL; }
 const char *beam_ios_boot_diagnostic(void) { return g_boot_diag; }
 int front_ios_boot_ok(void) { return g_boot_ok; }
 const char *front_ios_boot_message(void) { return g_boot_diag[0] ? g_boot_diag : NULL; }
-bool front_ios_hud_enabled_from_saved_choice(void) { return false; }
+bool front_ios_hud_enabled_from_saved_choice(void) { return g_hud_enabled_from_saved_choice; }
 
 const char *front_ios_device_check(void) {
     static char msg[256];
@@ -201,6 +203,7 @@ static void tracked_unsetenv(const char *key) {
 
 static void restore_gameplay_env_and_state(void) {
     release_active_external_nx_access();
+    g_hud_enabled_from_saved_choice = false;
     if (dm_runtime_profile_reset) dm_runtime_profile_reset();
     if (g_touched_env) {
         for (NSString *key in g_touched_env) {
@@ -431,6 +434,58 @@ static BOOL launcher_json_needs_self_heal(NSString *dmDir) {
         if (!hasNative) return YES;
     }
     return NO;
+}
+
+static void apply_tv_autodocked_if_needed(void) {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    id autoDockedObj = [ud objectForKey:@"nx18.tv.autoDocked"];
+    BOOL autoDocked = (autoDockedObj == nil) ? YES : [ud boolForKey:@"nx18.tv.autoDocked"];
+    if (!autoDocked) return;
+
+    __block BOOL hasExternalDisplay = g_tv_scene_connected;
+    if (!hasExternalDisplay && UIApplication.sharedApplication != nil) {
+        void (^checkTV)(void) = ^{
+            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                if ([scene.session.role isEqualToString:UIWindowSceneSessionRoleExternalDisplayNonInteractive]) {
+                    hasExternalDisplay = YES;
+                    break;
+                }
+            }
+        };
+        if ([NSThread isMainThread]) {
+            checkTV();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), checkTV);
+        }
+    }
+    if (hasExternalDisplay) {
+        tracked_setenv("DM_OPMODE", "1", 1);
+    }
+}
+
+static void apply_saved_hud_choice_if_needed(NSString *titleID) {
+    g_hud_enabled_from_saved_choice = false;
+    const char *ignoreSaved = getenv("DM_SAVED_CHOICES");
+    if (ignoreSaved && strcmp(ignoreSaved, "0") == 0) return;
+    if (getenv("MTL_HUD_ENABLED")) return;
+
+    BOOL wantsHUD = NO;
+    const char *dmHud = getenv("DM_METAL_HUD");
+    if (dmHud && atoi(dmHud) != 0) {
+        wantsHUD = YES;
+    } else if (!dmHud) {
+        NSString *suiteName = [NSString stringWithFormat:@"org.nx18.beam.game.%@", titleID.uppercaseString];
+        NSUserDefaults *suite = [[NSUserDefaults alloc] initWithSuiteName:suiteName];
+        id saved = [suite objectForKey:@"launcher.DM_METAL_HUD"] ?: [NSUserDefaults.standardUserDefaults objectForKey:@"launcher.DM_METAL_HUD"];
+        if ([saved isKindOfClass:NSString.class] && [(NSString *)saved isEqualToString:@"1"]) {
+            wantsHUD = YES;
+        }
+    }
+    if (wantsHUD) {
+        tracked_setenv("MTL_HUD_ENABLED", "1", 0);
+        tracked_setenv("MTL_HUD_HIDE_METALFX_METRICS", "1", 0);
+        g_hud_enabled_from_saved_choice = (getenv("MTL_HUD_ENABLED") != NULL);
+    }
 }
 
 static void apply_saved_launcher_env(NSString *titleID, NSString *dmDir) {
@@ -1103,38 +1158,17 @@ static int prepare_cartridge_gameplay(NSString *titleID, BOOL skipGate, int prog
 
     // Apply per-game Gate overrides & explicit Console multiplayer prefs before env.txt defaults so env.txt works for standalone IPAs.
     apply_saved_launcher_env(titleID, dmDir);
+    apply_saved_hud_choice_if_needed(titleID);
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     NSString *ztDir = [doc stringByAppendingPathComponent:@"ZeroTier"];
 
     if (g_active_game_name[0]) {
         tracked_setenv("DM_GAME_NAME", g_active_game_name, 1);
     }
-    [ud setObject:titleID.uppercaseString forKey:@"nx18.playtime.activeTitleID"];
-    [ud setObject:(g_active_game_name[0] ? @(g_active_game_name) : titleID.uppercaseString) forKey:@"nx18.playtime.activeGameName"];
-    [ud setDouble:NSDate.date.timeIntervalSince1970 forKey:@"nx18.playtime.activeStartedAt"];
 
     // USB-C TV Mode: auto-select Docked mode when an external display scene is connected (default ON).
-    id autoDockedObj = [ud objectForKey:@"nx18.tv.autoDocked"];
-    BOOL autoDocked = (autoDockedObj == nil) ? YES : [ud boolForKey:@"nx18.tv.autoDocked"];
-    if (autoDocked) {
-        __block BOOL hasExternalDisplay = NO;
-        void (^checkTV)(void) = ^{
-            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-                if (scene.session.role == UIWindowSceneSessionRoleExternalDisplayNonInteractive) {
-                    hasExternalDisplay = YES;
-                    break;
-                }
-            }
-        };
-        if ([NSThread isMainThread]) {
-            checkTV();
-        } else {
-            dispatch_sync(dispatch_get_main_queue(), checkTV);
-        }
-        if (hasExternalDisplay) {
-            tracked_setenv("DM_OPMODE", "1", 1);
-        }
-    }
+    // Also re-evaluated once scenes connect in BeamIOSAppDelegate / BeamIOSSceneDelegate for cold boots.
+    apply_tv_autodocked_if_needed();
 
     // Precedence: one-shot join override (consumed immediately) -> per-game override -> global Console multiplayer setting -> env.txt fallback.
     NSString *oneShotMode = [[ud stringForKey:@"nx18.multiplayer.oneshot.mode"] lowercaseString];
@@ -1331,6 +1365,11 @@ static int prepare_cartridge_gameplay(NSString *titleID, BOOL skipGate, int prog
     g_argv[1] = strdup(dmDir.fileSystemRepresentation);
     g_argc = 2;
 
+    // Record playtime start only after all preflight/external-drive checks succeed so failed boots never log phantom playtime.
+    [ud setObject:titleID.uppercaseString forKey:@"nx18.playtime.activeTitleID"];
+    [ud setObject:(g_active_game_name[0] ? @(g_active_game_name) : titleID.uppercaseString) forKey:@"nx18.playtime.activeGameName"];
+    [ud setDouble:NSDate.date.timeIntervalSince1970 forKey:@"nx18.playtime.activeStartedAt"];
+
     if (dm_memory_reports_start) dm_memory_reports_start();
     dm_host_preload_start(g_argc, g_argv);
     fprintf(stderr, "beam-ios boot: gameplay mode ready for %s (framework=%s, bundle=%d, skip_gate=%d, program=%d)\n",
@@ -1456,7 +1495,8 @@ static void *beam_boot_thread(void *p) {
 
 void front_ios_boot(void) {
     static int once = 0;
-    if (once++ || !g_boot_ok) return;
+    if (!g_boot_ok || once) return;
+    once = 1;
     if (front_ios_audio_session) front_ios_audio_session();
     pthread_attr_t a;
     pthread_attr_init(&a);
@@ -1537,61 +1577,6 @@ int beam_ios_zerotier_node_id(char *out_buf, size_t out_cap, int generate_if_mis
     return 0;
 }
 
-int beam_ios_write_active_cartridge(const char *title_id, int skip_gate, int program_index) {
-    if (!title_id || strlen(title_id) != 16) return -1;
-    NSString *tid = [[NSString stringWithUTF8String:title_id] uppercaseString];
-    if (!valid_title_id(tid)) return -1;
-
-    NSDictionary *payload = @{
-        @"title_id": tid,
-        @"skip_gate": @(skip_gate != 0),
-        @"program": @(program_index),
-    };
-    NSError *err = nil;
-    NSData *json = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&err];
-    if (!json) return -2;
-
-    NSString *tokenPath = [documents_dir() stringByAppendingPathComponent:@(NX18_ACTIVE_CARTRIDGE_FILE)];
-    return [json writeToFile:tokenPath options:NSDataWritingAtomic error:&err] ? 0 : -3;
-}
-
-int beam_ios_request_cartridge_handoff(const char *title_id,
-                                       const char *game_title,
-                                       int skip_gate,
-                                       int program_index,
-                                       int exit_after_schedule) {
-    int wrc = beam_ios_write_active_cartridge(title_id, skip_gate, program_index);
-    if (wrc != 0) return wrc;
-
-    NSString *displayTitle = (game_title && *game_title) ? [NSString stringWithUTF8String:game_title]
-                                                         : [NSString stringWithUTF8String:title_id];
-    UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
-    [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
-                          completionHandler:^(BOOL granted, NSError * _Nullable error) {
-        (void)error;
-        if (granted) {
-            UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
-            content.title = [NSString stringWithFormat:@"Launch %@", displayTitle];
-            content.body = @"Tap to cold-boot in zero-overhead Gameplay Mode.";
-            content.sound = nil;
-            UNTimeIntervalNotificationTrigger *trigger =
-                [UNTimeIntervalNotificationTrigger triggerWithTimeInterval:0.35 repeats:NO];
-            UNNotificationRequest *req =
-                [UNNotificationRequest requestWithIdentifier:@"org.nx18.beam.cartridge.handoff"
-                                                     content:content
-                                                     trigger:trigger];
-            [center addNotificationRequest:req withCompletionHandler:nil];
-        }
-        if (exit_after_schedule) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                exit(0);
-            });
-        }
-    }];
-    return 0;
-}
-
 @implementation BeamGameplayFallbackViewController
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -1653,8 +1638,16 @@ int beam_ios_request_cartridge_handoff(const char *title_id,
     }
     dm_set_game_image_header(NULL);
     restore_gameplay_env_and_state();
+    if (!g_boot_ok) {
+        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+        [ud removeObjectForKey:@"nx18.playtime.activeTitleID"];
+        [ud removeObjectForKey:@"nx18.playtime.activeGameName"];
+        [ud removeObjectForKey:@"nx18.playtime.activeStartedAt"];
+    }
     g_boot_diag[0] = '\0';
     g_active_title_id[0] = '\0';
+    g_active_game_name[0] = '\0';
+    g_active_game_version[0] = '\0';
     g_gameplay_mode = 0;
     g_boot_ok = 0;
     UIWindow *win = self.view.window;
@@ -1672,6 +1665,11 @@ int dm_beam_is_console_app(void) { return 1; }
 extern void dm_gfx_quit_begin(void) __attribute__((weak_import));
 
 static void beam_ios_reset_social_presence_idle(void) {
+    // Persist idle presence flag consumed by ConsoleSocialManager on next start/resume to publish .online.
+    [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"nx18.social.pendingIdlePresence"];
+
+    // Keep Friends/ingame_bridge.json strictly within ConsoleSocialManager's BridgePayload schema ({friends, roomURL})
+    // while clearing any stale roomURL from the ended gameplay session.
     NSString *bridgePath = [[documents_dir() stringByAppendingPathComponent:@"Friends"]
                             stringByAppendingPathComponent:@"ingame_bridge.json"];
     NSData *raw = [NSData dataWithContentsOfFile:bridgePath];
@@ -1679,10 +1677,7 @@ static void beam_ios_reset_social_presence_idle(void) {
     id parsed = [NSJSONSerialization JSONObjectWithData:raw options:NSJSONReadingMutableContainers error:nil];
     if (![parsed isKindOfClass:NSMutableDictionary.class]) return;
     NSMutableDictionary *dict = parsed;
-    dict[@"presence"] = @"online";
-    dict[@"inGame"] = @NO;
-    dict[@"titleID"] = NSNull.null;
-    dict[@"gameName"] = NSNull.null;
+    [dict removeObjectForKey:@"roomURL"];
     NSData *out = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
     if (out.length > 0) [out writeToFile:bridgePath atomically:YES];
 }
@@ -1744,8 +1739,14 @@ configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
                               options:(UISceneConnectionOptions *)options {
     (void)application;
     (void)options;
-    NSString *name = [connectingSceneSession.role isEqualToString:UIWindowSceneSessionRoleExternalDisplayNonInteractive]
-                     ? @"TV" : @"Default";
+    BOOL isTVRole = [connectingSceneSession.role isEqualToString:UIWindowSceneSessionRoleExternalDisplayNonInteractive];
+    if (isTVRole) {
+        g_tv_scene_connected = YES;
+        if (g_gameplay_mode) {
+            apply_tv_autodocked_if_needed();
+        }
+    }
+    NSString *name = isTVRole ? @"TV" : @"Default";
     UISceneConfiguration *cfg = [[UISceneConfiguration alloc] initWithName:name sessionRole:connectingSceneSession.role];
     if ([name isEqualToString:@"Default"]) {
         cfg.delegateClass = NSClassFromString(@"BeamIOSSceneDelegate");
@@ -1824,6 +1825,8 @@ willConnectToSession:(UISceneSession *)session
     }
 
     if (g_gameplay_mode && g_boot_ok) {
+        // Re-check USB-C external display scenes now that UIApplicationMain has connected scenes (cold boot).
+        apply_tv_autodocked_if_needed();
         // Zero-Overhead Gameplay Mode: never instantiate BeamIOSConsoleHosting, Album, or BeamLink.
         front_ios_scene(windowScene);
         UIViewController *hostRoot = front_ios_root();

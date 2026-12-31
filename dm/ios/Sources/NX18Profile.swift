@@ -85,6 +85,14 @@ final class NX18Profile: ObservableObject {
         hasPicture = FileManager.default.fileExists(atPath: pictureURL.path)
     }
 
+    func applyPulled(appearance: String? = nil) {
+        reload(); pictureVersion += 1
+        let raw = appearance ?? (try? String(contentsOf: local.appendingPathComponent("appearance.txt"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let raw, let look = NX18Appearance(rawValue: raw), look != NX18Appearance.current {
+            NX18Appearance.store(look, fromFolder: true)   // the latest change on any device wins; nothing is written back
+        }
+    }
+
     /// One-time migration of legacy Beam Console `@AppStorage("nx18.profile.nickname")` and
     /// `Documents/profile_avatar.{png,jpg}` into the real `NX18Profile` store.
     func migrateLegacyBeamConsoleProfileIfNeeded() {

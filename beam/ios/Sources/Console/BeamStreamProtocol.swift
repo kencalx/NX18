@@ -868,7 +868,7 @@ final class BeamStreamSampleBufferBuilder: @unchecked Sendable {
         }
         currentConfig = cfg
         formatDesc = nil
-        guard !cfg.parameterSets.isEmpty else { return }
+        guard !cfg.parameterSets.isEmpty || cfg.codec == BeamStreamConst.codecAV1 else { return }
 
         let sizes = cfg.parameterSets.map { $0.count }
 
@@ -903,6 +903,24 @@ final class BeamStreamSampleBufferBuilder: @unchecked Sendable {
                         parameterSetPointers: &acc,
                         parameterSetSizes: sizes,
                         nalUnitHeaderLength: 4,
+                        formatDescriptionOut: &fd
+                    )
+                } else if cfg.codec == BeamStreamConst.codecAV1 {
+                    var extDict: [CFString: Any] = [:]
+                    if isHDR {
+                        extDict[kCMFormatDescriptionExtension_ColorPrimaries] = kCMFormatDescriptionColorPrimaries_ITU_R_2020
+                        extDict[kCMFormatDescriptionExtension_TransferFunction] = kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ
+                        extDict[kCMFormatDescriptionExtension_YCbCrMatrix] = kCMFormatDescriptionYCbCrMatrix_ITU_R_2020
+                    }
+                    if let av1C = arrData.first, !av1C.isEmpty {
+                        extDict[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] = ["av1C": av1C] as CFDictionary
+                    }
+                    st = CMVideoFormatDescriptionCreate(
+                        allocator: kCFAllocatorDefault,
+                        codecType: kCMVideoCodecType_AV1,
+                        width: Int32(cfg.width),
+                        height: Int32(cfg.height),
+                        extensions: extDict.isEmpty ? nil : (extDict as CFDictionary),
                         formatDescriptionOut: &fd
                     )
                 } else {

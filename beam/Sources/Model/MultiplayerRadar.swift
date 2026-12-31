@@ -58,13 +58,14 @@ final class MultiplayerRadar {
     private(set) var isScanning = false
     private(set) var lastError: String?
 
-    @ObservationIgnored private var browser: NWBrowser?
+    @ObservationIgnored nonisolated(unsafe) private var browser: NWBrowser?
     @ObservationIgnored private let queue = DispatchQueue(label: "org.nx18.beam.radar", qos: .utility)
     @ObservationIgnored nonisolated(unsafe) private var quietModeObserver: NSObjectProtocol?
     @ObservationIgnored private var streamQuietActive = false
     @ObservationIgnored private var wasScanningBeforeQuiet = false
 
     init() {
+        streamQuietActive = BeamLinkServer.shared.isStreamingActive
         quietModeObserver = NotificationCenter.default.addObserver(
             forName: SocialManager.streamQuietModeNotification,
             object: nil,
@@ -86,6 +87,8 @@ final class MultiplayerRadar {
     }
 
     deinit {
+        browser?.cancel()
+        browser = nil
         if let obs = quietModeObserver {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -104,9 +107,9 @@ final class MultiplayerRadar {
         let b = NWBrowser(for: desc, using: params)
         browser = b
 
-        b.stateUpdateHandler = { [weak self] state in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
+        b.stateUpdateHandler = { [weak self, weak b] state in
+            Task { @MainActor [weak self, weak b] in
+                guard let self, let b, self.browser === b else { return }
                 switch state {
                 case .ready:
                     self.isScanning = true
@@ -122,7 +125,7 @@ final class MultiplayerRadar {
             }
         }
 
-        b.browseResultsChangedHandler = { [weak self] results, _ in
+        b.browseResultsChangedHandler = { [weak self, weak b] results, _ in
             let parsed = results.compactMap { result -> RadarPeer? in
                 guard case .service(let name, _, _, _) = result.endpoint else { return nil }
                 var dict: [String: String] = [:]
@@ -138,8 +141,9 @@ final class MultiplayerRadar {
                 return $0.displayHostName.localizedCaseInsensitiveCompare($1.displayHostName) == .orderedAscending
             }
 
-            Task { @MainActor [weak self] in
-                self?.peers = parsed
+            Task { @MainActor [weak self, weak b] in
+                guard let self, let b, self.browser === b else { return }
+                self.peers = parsed
             }
         }
 
@@ -151,6 +155,7 @@ final class MultiplayerRadar {
         browser?.cancel()
         browser = nil
         isScanning = false
+        peers = []
     }
 
     // MARK: - Pure TXT Record Parser (Unit-Tested)

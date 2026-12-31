@@ -157,7 +157,9 @@ struct BeamLinkRemoteTests {
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
 
-        let settings = BeamSettings(defaults: UserDefaults(suiteName: "BeamLinkRemoteTests-\(UUID().uuidString)")!)
+        let suite = "org.nx18.beam.test.remote.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let settings = BeamSettings(defaults: UserDefaults(suiteName: suite)!)
         let library = Library(settings: settings, folder: tmp)
 
         // Seed a game with a 256 KiB IPA to verify multi-frame encrypted HTTP 206 Range transfer.
@@ -363,7 +365,9 @@ struct BeamLinkRemoteTests {
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
 
-        let settings = BeamSettings(defaults: UserDefaults(suiteName: "BeamLinkBridgeTests-\(UUID().uuidString)")!)
+        let suite = "org.nx18.beam.test.bridge.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let settings = BeamSettings(defaults: UserDefaults(suiteName: suite)!)
         let library = Library(settings: settings, folder: tmp)
 
         let ipaURL = tmp.appending(path: "BridgeTest.ipa")

@@ -137,9 +137,9 @@ except Exception as e:
     print(f'gen_build: third-party prebuild skipped ({e}); compiling sources in Xcode', file=sys.stderr)
 tp_skip = {s for s, _ in tp_units} if tp_lib is not None else set()
 
-os.makedirs(f'{gen}/src', exist_ok=True); os.makedirs(f'{gen}/main', exist_ok=True)
+os.makedirs(f'{gen}/src', exist_ok=True); os.makedirs(f'{gen}/main', exist_ok=True); os.makedirs(f'{gen}/nolto', exist_ok=True)
 dirs = []
-want_src, want_main = {}, {}
+want_src, want_main, want_nolto = {}, {}, {}
 for s in srcs:
     d = os.path.dirname(s)
     if d not in dirs: dirs.append(d)
@@ -147,6 +147,7 @@ for s in srcs:
     if os.path.splitext(b)[0].endswith('_mac'): continue   # Mac-only sources are kept out of iOS by the _mac naming convention (for front_mac.m, front_ios.m implements front.h; touch_mac.c is the Mac touch point script)
     if os.path.dirname(s) == os.path.normpath(os.path.join(host, '../ios/Sources')): continue   # iOS sources borrowed by the host (e.g. the touch module) are already compiled by the iOS project itself; collecting another copy would link them twice
     if s == os.path.join(host, 'main.c'): want_main['main.c'] = s; continue
+    if s == os.path.join(host, 'hle_bigstack.c'): want_nolto['hle_bigstack.c'] = s; continue   # carries .alt_entry _dm_bigstack_ret: compiled -fno-lto (matching dm/host/Makefile LTO_SKIP)
     if s in tp_skip: continue
     flat = os.path.relpath(s, dm_dir).replace('/', '__')   # Same-named files in different directories do not collide
     want_src[flat] = s
@@ -154,6 +155,7 @@ for s in srcs:
 
 shared_cache.sync_links(f'{gen}/src', want_src)
 shared_cache.sync_links(f'{gen}/main', want_main)
+shared_cache.sync_links(f'{gen}/nolto', want_nolto)
 # PGO (docs/development.md, PGO). The training build instruments every C / ObjC file of the app (the iOS sources too) and links the profile runtime (DM_PGO_LDFLAGS, which
 # DM_FRAMEWORKS carries into the link). The profile build takes a copy of dm/pgo/host.profdata whose file names are this project's link names (clang names a static function after
 # the file compiled: nvn_mtl.m:f on the Mac, gfx__nvn__nvn_mtl.m:f here; dm/tools/pgo.py ios_stamped), kept in dm/host/gen/pgo/ios-host-<sha12>.profdata (and .order).
@@ -165,7 +167,7 @@ if pgo_gen: pgo_flags, pgo_ld = ['-fprofile-instr-generate'], '-fprofile-instr-g
 elif pgo_use:
     sys.path.insert(0, os.path.join(os.path.dirname(host), 'tools')); import pgo
     ios_src = os.path.normpath(os.path.join(host, '../ios/Sources'))   # compiled by the iOS project under their own names, as main.c (Gen/main/main.c)
-    hs = [s for s in srcs if not os.path.relpath(s, os.path.dirname(host)).startswith('third_party') and s != os.path.join(host, 'main.c') and os.path.dirname(s) != ios_src]
+    hs = [s for s in srcs if not os.path.relpath(s, os.path.dirname(host)).startswith('third_party') and s not in (os.path.join(host, 'main.c'), os.path.join(host, 'hle_bigstack.c')) and os.path.dirname(s) != ios_src]
     names = [os.path.basename(s) for s in hs]
     links = {os.path.basename(s): os.path.relpath(s, os.path.dirname(host)).replace('/', '__') for s in hs if names.count(os.path.basename(s)) == 1}
     prof, ord_file = pgo.ios_stamped(pgo_use, os.path.join(host, 'gen/pgo'), links)

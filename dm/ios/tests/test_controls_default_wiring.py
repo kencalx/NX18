@@ -65,7 +65,8 @@ class ControlsDefaultWiring(unittest.TestCase):
 
     def test_the_button_on_every_panel(self):
         page = body(self.panel, 'private var controlsPage: some View')
-        self.assertLess(page.index('ForEach(m.gateControllerRows)'), page.index('controlsForAll'))
+        self.assertIn('let controllerAll = m.gateControllerRows', page)
+        self.assertLess(page.index('ForEach(Array(controllerAll.enumerated())'), page.index('controlsForAll'))
         self.assertLess(page.index('controlsForAll'), page.index('Touch controls'), 'the foot of the Controller group')
         self.assertIn('useControlsForAllGames()', body(self.panel, 'private var controlsForAll: some View'))
         self.assertIn('controlsForAllRow(m)', self.menu, 'the in-game menu')
@@ -82,7 +83,7 @@ class ControlsDefaultWiring(unittest.TestCase):
         dev = read('beam/Sources/Model/DeviceInstalls.swift'); sign = read('beam/Sources/Model/Signing.swift'); co = read('beam/Sources/Model/NX18Checkout.swift')
         self.assertIn('BeamControls.seed()', dev)
         self.assertIn('controlsSeed: controls', dev)
-        self.assertIn('BeamControls.writeSeed(from: controls, to: app.appending(path: NX18Controls.seedFolder))', dev, 'the certificate route')
+        self.assertIn('BeamControls.writeSeed(from: controls, to: stagedApp.appending(path: NX18Controls.seedFolder))', dev, 'the certificate route')
         self.assertIn('DM_CONTROLS_SEED=', sign)
         self.assertIn('a += ["--controls-seed", controlsSeed.path]', co)
         self.assertIn('BeamControls.seed()', read('beam/Sources/Model/Library.swift'), 'the IPA for other tools')
@@ -94,7 +95,7 @@ class ControlsDefaultWiring(unittest.TestCase):
         lib = read('beam/Sources/Model/Library.swift')
         self.assertIn('BeamGameControls.seed(titleID: ident.titleId)', dev)
         self.assertIn('gameControlsSeed: gameControls', dev, 'the Xcode route')
-        self.assertIn('BeamGameControls.copySeed(gameControls, into: app)', dev, 'the certificate route')
+        self.assertIn('BeamGameControls.copySeed(gameControls, into: stagedApp)', dev, 'the certificate route')
         self.assertIn('DM_GAME_CONTROLS_SEED=', sign)
         self.assertIn('a += ["--game-controls-seed", gameControlsSeed.path]', co)
         self.assertIn('req.gameControlsSeed = await BeamGameControls.seed(titleID: ident.titleId)', lib, 'the IPA for other tools')
@@ -108,7 +109,9 @@ class ControlsDefaultWiring(unittest.TestCase):
         seed = body(self.settings, 'static func applyGameSeed(')
         self.assertIn('mine >= st { return false }', seed, 'once per stamp, never an older one')
         touch = read('dm/ios/Sources/TouchLayout.swift')
-        self.assertIn('static func localRoot() -> URL { _ = bundledSeed; return NX18Controls.localRoot() }', touch, 'every read of the touch layout file goes through localRoot')
+        local_root = body(touch, 'static func localRoot() -> URL')
+        self.assertIn('_ = bundledSeed', local_root, 'every read of the touch layout file goes through localRoot')
+        self.assertIn('return localRoot(forTitleID: activeTID)', local_root)
         self.assertIn('NX18Controls.gameSeedFolder', body(touch, 'static let bundledSeed: Bool = {'))
         self.assertIn('NX18TouchLayout.read(NX18TouchLayout.localRoot())', read('dm/ios/Sources/TouchLayoutEditor.swift'), 'the pad\'s read (dm_touch_layout_load)')
         part = touch[touch.index('static func localRoot()'):touch.index('// This game\'s touch layout file and the NX 18 folder')]

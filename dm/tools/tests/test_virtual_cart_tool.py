@@ -600,6 +600,67 @@ class TestVirtualCartTool(unittest.TestCase):
             info = vct._inspect_nx(nx18_fast, out_nx)
             self.assertTrue(info.get("is_nx18_sealed"))
 
+    def test_stage_nx18_tree_preserves_other_versions(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage_out = root / "stage" / "nx18"
+            existing_v0 = {
+                "version": 0,
+                "build_id": "11112222",
+                "modules": ["main", "sdk"],
+                "has_patched": True,
+                "has_profile": True,
+                "has_mac_shaders": True,
+                "has_ios_shaders": False,
+                "has_jit": False,
+                "has_html": False,
+            }
+            vct.stage_nx18_tree(
+                stage_out,
+                chain="3215c1b350a0",
+                default_version="v65536",
+                versions={
+                    "v65536": {
+                        "version": 65536,
+                        "build_id": "33334444",
+                        "title_id": "0100111122220000",
+                    }
+                },
+                preserve_versions={"v0": existing_v0, "v65536": {"version": 65536, "build_id": "OLD"}},
+            )
+            man = json.loads((stage_out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(man["default_version"], "v65536")
+            self.assertIn("v0", man["versions"])
+            self.assertEqual(man["versions"]["v0"]["build_id"], "11112222")
+            self.assertIn("v65536", man["versions"])
+            self.assertEqual(man["versions"]["v65536"]["build_id"], "33334444")
+
+    def test_resolve_pso_manifest_for_offline_unpacks_gz(self):
+        import gzip
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prof = root / "prof"
+            work = root / "work"
+            prof.mkdir()
+            work.mkdir()
+
+            # Neither plain nor .gz -> None
+            self.assertIsNone(vct._resolve_pso_manifest_for_offline(prof, work))
+
+            # Only .tsv.gz -> decompressed plain UTF-8 manifest under work/pso/
+            sample = "C\t1111111111111111\n"
+            with gzip.open(prof / "pso_manifest.tsv.gz", "wb") as f:
+                f.write(sample.encode("utf-8"))
+            unpacked = vct._resolve_pso_manifest_for_offline(prof, work)
+            self.assertEqual(unpacked, work / "pso" / "pso_manifest.tsv")
+            assert unpacked is not None
+            self.assertEqual(unpacked.read_text(encoding="utf-8"), sample)
+
+            # Plain .tsv present -> None (pso_offline.py reads plain table directly)
+            (prof / "pso_manifest.tsv").write_text(sample, encoding="utf-8")
+            self.assertIsNone(vct._resolve_pso_manifest_for_offline(prof, work))
+
 
 if __name__ == "__main__":
     unittest.main()

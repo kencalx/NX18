@@ -178,29 +178,55 @@ enum BeamIOSInstaller {
         return sortNewestFirst(apps).first
     }
 
+    /// Resolves the out-of-tree iOS tools root dynamically (`NX18_TOOLS_DIR` env, sibling `../tools`,
+    /// or last-resort developer fallback `/Volumes/LaCie/tools`).
+    nonisolated static func toolsRoot(checkoutFolder: URL) -> URL {
+        let fm = FileManager.default
+        if let env = ProcessInfo.processInfo.environment["NX18_TOOLS_DIR"], !env.isEmpty {
+            return URL(fileURLWithPath: env, isDirectory: true)
+        }
+        let sibling = checkoutFolder.deletingLastPathComponent().appending(path: "tools", directoryHint: .isDirectory)
+        if fm.fileExists(atPath: sibling.path) {
+            return sibling
+        }
+        return URL(fileURLWithPath: "/Volumes/LaCie/tools", isDirectory: true)
+    }
+
+    private nonisolated static func quoteLDPath(_ path: String) -> String {
+        let escaped = path.replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
+    }
+
     nonisolated static func iosCoreLDFlags(checkoutFolder: URL) -> String? {
+        let tools = toolsRoot(checkoutFolder: checkoutFolder)
         let candidates = [
             checkoutFolder.appending(path: "dm/tools/nx18_fast_bin/ios/libnx18_ios_core.a"),
-            URL(fileURLWithPath: "/Volumes/LaCie/tools/cargo-target/nx18_ios_core/iphoneos/libnx18_ios_core.a"),
+            tools.appending(path: "cargo-target/nx18_ios_core/iphoneos/libnx18_ios_core.a"),
         ]
         for lib in candidates where FileManager.default.fileExists(atPath: lib.path) {
-            return "-force_load \(lib.path)"
+            return "-force_load \(quoteLDPath(lib.path))"
         }
         return nil
     }
 
     /// Builds/refreshes the universal DM_GAME_DYNAMIC iOS Metal 4 host static archive (`libnx18_ios_host.a`)
-    /// (plus out-of-tree ZeroTier `libzt.a` when present) and returns `-force_load <path> [libzt.a -lc++]` for `NX18_IOS_HOST_LDFLAGS`.
+    /// (plus out-of-tree ZeroTier `libzt.a` when present) and returns `-force_load "<path>" ["libzt.a" -lc++]` for `NX18_IOS_HOST_LDFLAGS`.
     nonisolated static func ensureIOSHostLDFlags(checkoutFolder: URL) async throws -> String? {
         let fm = FileManager.default
-        let libztIOS = "/Volumes/LaCie/tools/libzt/iphoneos/libzt.a"
+        let libztDir: URL = {
+            if let env = ProcessInfo.processInfo.environment["LIBZT_DIR"], !env.isEmpty {
+                return URL(fileURLWithPath: env, isDirectory: true)
+            }
+            return toolsRoot(checkoutFolder: checkoutFolder).appending(path: "libzt", directoryHint: .isDirectory)
+        }()
+        let libztIOS = libztDir.appending(path: "iphoneos/libzt.a").path
         let buildLibzt = checkoutFolder.appending(path: "dm/tools/build_libzt.sh")
         if !fm.fileExists(atPath: libztIOS), fm.fileExists(atPath: buildLibzt.path) {
             _ = try? await Tool.run("/bin/bash", [buildLibzt.path])
         }
         let script = checkoutFolder.appending(path: "dm/tools/build_ios_host.py")
         guard fm.fileExists(atPath: script.path) else { return nil }
-        let python = ["/opt/homebrew/bin/python3", "/usr/bin/python3"].first {
+        let python = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].first {
             fm.isExecutableFile(atPath: $0)
         } ?? "/usr/bin/python3"
         let r = try await Tool.run(python, [script.path, "--print-lib"])
@@ -210,9 +236,9 @@ enum BeamIOSInstaller {
         let libPath = r.out.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !libPath.isEmpty, fm.fileExists(atPath: libPath) else { return nil }
         if fm.fileExists(atPath: libztIOS) {
-            return "-force_load \(libPath) \(libztIOS) -lc++"
+            return "-force_load \(quoteLDPath(libPath)) \(quoteLDPath(libztIOS)) -lc++"
         }
-        return "-force_load \(libPath)"
+        return "-force_load \(quoteLDPath(libPath))"
     }
 
     /// Returns `HEADER_SEARCH_PATHS` matching `beam/ios/project.yml` when building `NX18BeamIOS`
@@ -234,16 +260,17 @@ enum BeamIOSInstaller {
     /// Returns `NX18_IOS_OFFLINE_SHADER_CFLAGS=...` and `NX18_IOS_OFFLINE_SHADER_LDFLAGS=...`
     /// when all Milestone 5 + canonical prep static libraries (`libspirv_cross_ios.a`, `libdmsh_xlate_ios.a`,
     /// `libpython3.13.a`, `libcapstone_ios.a`) and their `ldflags.txt` / headers exist on disk.
-    nonisolated static func offlineShaderBuildArgs(checkoutFolder _: URL) -> [String] {
+    nonisolated static func offlineShaderBuildArgs(checkoutFolder: URL) -> [String] {
         let fm = FileManager.default
-        let spvcLib = "/Volumes/LaCie/tools/spirv-cross-ios/iphoneos/libspirv_cross_ios.a"
-        let xlateLib = "/Volumes/LaCie/tools/dmsh-xlate-ios/iphoneos/libdmsh_xlate_ios.a"
-        let xlateLDFile = "/Volumes/LaCie/tools/dmsh-xlate-ios/iphoneos/ldflags.txt"
-        let pyLib = "/Volumes/LaCie/tools/python-ios/iphoneos/libpython3.13.a"
-        let pyLDFile = "/Volumes/LaCie/tools/python-ios/iphoneos/ldflags.txt"
-        let pyIncDir = "/Volumes/LaCie/tools/python-ios/include/python3.13"
-        let capstoneLib = "/Volumes/LaCie/tools/capstone-ios/iphoneos/libcapstone_ios.a"
-        let capstoneIncDir = "/Volumes/LaCie/tools/capstone-ios/include"
+        let tools = toolsRoot(checkoutFolder: checkoutFolder)
+        let spvcLib = tools.appending(path: "spirv-cross-ios/iphoneos/libspirv_cross_ios.a").path
+        let xlateLib = tools.appending(path: "dmsh-xlate-ios/iphoneos/libdmsh_xlate_ios.a").path
+        let xlateLDFile = tools.appending(path: "dmsh-xlate-ios/iphoneos/ldflags.txt").path
+        let pyLib = tools.appending(path: "python-ios/iphoneos/libpython3.13.a").path
+        let pyLDFile = tools.appending(path: "python-ios/iphoneos/ldflags.txt").path
+        let pyIncDir = tools.appending(path: "python-ios/include/python3.13").path
+        let capstoneLib = tools.appending(path: "capstone-ios/iphoneos/libcapstone_ios.a").path
+        let capstoneIncDir = tools.appending(path: "capstone-ios/include").path
 
         guard fm.fileExists(atPath: spvcLib),
               fm.fileExists(atPath: xlateLib),
@@ -525,17 +552,17 @@ enum BeamIOSInstaller {
         return cleaned.isEmpty ? "ext" : cleaned
     }
 
-    /// Locates the built iOS `.ipa` for a game if present on disk.
-    @MainActor static func iosIPAURL(for game: LibraryGame, settings: BeamSettings) -> URL? {
+    /// Nonisolated filesystem lookup for a built iOS `.ipa`.
+    nonisolated static func iosIPAURLSync(game: LibraryGame, buildSpace: URL?) -> URL? {
         let fm = FileManager.default
-        if let b = game.lastBuild, b.ok, b.target.isIOS, let out = b.output {
+        if let b = game.iosBuildRecord, b.ok, let out = b.output {
             let url = URL(fileURLWithPath: out)
             if url.pathExtension.lowercased() == "ipa", fm.fileExists(atPath: url.path) {
                 return url
             }
         }
         guard let tid = game.identity?.titleId.uppercased(), !tid.isEmpty else { return nil }
-        let work = BuildRequest.defaultWorkDir(source: game.source, titleId: tid, buildSpace: settings.buildSpace)
+        let work = BuildRequest.defaultWorkDir(source: game.source, titleId: tid, buildSpace: buildSpace)
         let searchDirs = [work, BuildRequest.gameFolder(of: game.source)]
         for dir in searchDirs {
             let items = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles])) ?? []
@@ -551,11 +578,16 @@ enum BeamIOSInstaller {
         return nil
     }
 
-    /// Locates a staged/archived cartridge `.zip` for a game if present on disk.
-    @MainActor static func cartridgeArchiveURL(for game: LibraryGame, settings: BeamSettings) -> URL? {
+    /// Locates the built iOS `.ipa` for a game if present on disk.
+    @MainActor static func iosIPAURL(for game: LibraryGame, settings: BeamSettings) -> URL? {
+        iosIPAURLSync(game: game, buildSpace: settings.buildSpace)
+    }
+
+    /// Nonisolated filesystem lookup for a staged/archived cartridge `.zip` / `.nxcart`.
+    nonisolated static func cartridgeArchiveURLSync(game: LibraryGame, buildSpace: URL?) -> URL? {
         guard let tid = game.identity?.titleId.uppercased(), !tid.isEmpty else { return nil }
         let fm = FileManager.default
-        let work = BuildRequest.defaultWorkDir(source: game.source, titleId: tid, buildSpace: settings.buildSpace)
+        let work = BuildRequest.defaultWorkDir(source: game.source, titleId: tid, buildSpace: buildSpace)
         let candidates = [
             work.appending(path: "cartridge/\(tid).nxcart"),
             work.appending(path: "cartridge/\(tid).zip"),
@@ -570,11 +602,16 @@ enum BeamIOSInstaller {
         return nil
     }
 
-    /// Locates a staged unsigned/signed `.app` bundle in the game's work folder for iOS.
-    @MainActor static func iosAppBundleURL(for game: LibraryGame, settings: BeamSettings) -> URL? {
+    /// Locates a staged/archived cartridge `.zip` for a game if present on disk.
+    @MainActor static func cartridgeArchiveURL(for game: LibraryGame, settings: BeamSettings) -> URL? {
+        cartridgeArchiveURLSync(game: game, buildSpace: settings.buildSpace)
+    }
+
+    /// Nonisolated filesystem lookup for a staged unsigned/signed `.app` bundle for iOS.
+    nonisolated static func iosAppBundleURLSync(game: LibraryGame, buildSpace: URL?) -> URL? {
         guard let tid = game.identity?.titleId.uppercased(), !tid.isEmpty else { return nil }
         let fm = FileManager.default
-        let work = BuildRequest.defaultWorkDir(source: game.source, titleId: tid, buildSpace: settings.buildSpace)
+        let work = BuildRequest.defaultWorkDir(source: game.source, titleId: tid, buildSpace: buildSpace)
         for target: BuildRequest.Target in [.iPhone, .iPad] {
             for candidate in [
                 Resigner.stagedApp(work: work, target: target, gpu: nil),
@@ -591,11 +628,16 @@ enum BeamIOSInstaller {
         return nil
     }
 
+    /// Locates a staged unsigned/signed `.app` bundle in the game's work folder for iOS.
+    @MainActor static func iosAppBundleURL(for game: LibraryGame, settings: BeamSettings) -> URL? {
+        iosAppBundleURLSync(game: game, buildSpace: settings.buildSpace)
+    }
+
     /// Nonisolated filesystem check for whether a game has a `.nx` Virtual Cart, built iOS IPA, staged iOS `.app`, cartridge archive, or recorded iOS install.
     nonisolated static func hasIOSBuildSync(game: LibraryGame, buildSpace: URL?, installs: [InstallRecord]) -> Bool {
         if VirtualCartManager.resolveVirtualCartURL(for: game) != nil { return true }
         let fm = FileManager.default
-        if let b = game.lastBuild, b.ok, b.target.isIOS {
+        if let b = game.iosBuildRecord, b.ok {
             if let out = b.output, fm.fileExists(atPath: out) { return true }
         }
         if installs.contains(where: { $0.gameID == game.id && !$0.removed }) { return true }
@@ -636,16 +678,21 @@ enum BeamIOSInstaller {
         hasIOSBuildSync(game: game, buildSpace: settings.buildSpace, installs: installs)
     }
 
-    /// Returns the discovered RomFS image size in bytes, if present in the game's work folder or staged bundle.
-    @MainActor static func romfsSizeBytes(for game: LibraryGame, settings: BeamSettings) -> Int64? {
+    /// Nonisolated lookup for the discovered RomFS image size in bytes.
+    nonisolated static func romfsSizeBytesSync(game: LibraryGame, buildSpace: URL?) -> Int64? {
         guard let tid = game.identity?.titleId.uppercased(), !tid.isEmpty else { return nil }
-        let work = BuildRequest.defaultWorkDir(source: game.source, titleId: tid, buildSpace: settings.buildSpace)
-        let stagedApp = iosAppBundleURL(for: game, settings: settings)
+        let work = BuildRequest.defaultWorkDir(source: game.source, titleId: tid, buildSpace: buildSpace)
+        let stagedApp = iosAppBundleURLSync(game: game, buildSpace: buildSpace)
         guard let url = findRomFSImage(workDir: work, stagedApp: stagedApp),
               let sz = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else {
             return nil
         }
         return Int64(sz)
+    }
+
+    /// Returns the discovered RomFS image size in bytes, if present in the game's work folder or staged bundle.
+    @MainActor static func romfsSizeBytes(for game: LibraryGame, settings: BeamSettings) -> Int64? {
+        romfsSizeBytesSync(game: game, buildSpace: settings.buildSpace)
     }
 
     nonisolated static func findRomFSImage(workDir: URL, stagedApp: URL?) -> URL? {
@@ -1365,7 +1412,7 @@ enum IOSWidgetInstaller {
                 try fm.createDirectory(at: offlineResDir.appending(path: "dm_py/\(sub)", directoryHint: .isDirectory), withIntermediateDirectories: true)
             }
 
-            let pyZipSrc = URL(fileURLWithPath: "/Volumes/LaCie/tools/python-ios/python313.zip")
+            let pyZipSrc = BeamIOSInstaller.toolsRoot(checkoutFolder: checkoutFolder).appending(path: "python-ios/python313.zip")
             if fm.fileExists(atPath: pyZipSrc.path) {
                 try? fm.copyItem(at: pyZipSrc, to: offlineResDir.appending(path: "python313.zip"))
             }
@@ -1436,11 +1483,16 @@ enum IOSWidgetInstaller {
             if fm.fileExists(atPath: bundler.path) {
                 let bundledOut = seedDir.appending(path: "bundled_profiles.json")
                 let profilesZipOut = offlineResDir.appending(path: "profiles.zip")
-                let pyCandidates = [
+                var pyCandidates: [String] = []
+                if let envPy = ProcessInfo.processInfo.environment["NX18_PYTHON"], !envPy.isEmpty {
+                    pyCandidates.append(envPy)
+                }
+                pyCandidates += [
                     checkoutFolder.appending(path: ".venv/bin/python3").path,
-                    "/Volumes/LaCie/venv/bin/python3",
                     "/opt/homebrew/bin/python3",
+                    "/usr/local/bin/python3",
                     "/usr/bin/python3",
+                    "/Volumes/LaCie/venv/bin/python3",
                 ]
                 let pyBin = pyCandidates.first { fm.isExecutableFile(atPath: $0) } ?? "/usr/bin/python3"
                 let runRes = try await Tool.run(pyBin, [
@@ -1529,8 +1581,6 @@ enum IOSWidgetInstaller {
         func writeAllEntitlements() throws {
             // Main app entitlements: keep memory, multicast, CloudKit, & NFC entitlements when paid team/cert grants them.
             try writeEntitlements(to: root.appending(path: "Gen/NX18BeamIOS.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements, includeMulticastEntitlement: keepMulticastEntitlement, includeCloudKitEntitlement: keepCloudKitEntitlement, includeNFCEntitlement: keepNFCEntitlement, cloudKitContainers: cloudKitContainers)
-            try writeEntitlements(to: root.appending(path: "Gen/NX18Beam.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements, includeMulticastEntitlement: keepMulticastEntitlement, includeCloudKitEntitlement: keepCloudKitEntitlement, includeNFCEntitlement: keepNFCEntitlement, cloudKitContainers: cloudKitContainers)
-            try writeEntitlements(to: root.appending(path: "Gen/NX18Hub.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: keepMemoryEntitlements, includeMulticastEntitlement: keepMulticastEntitlement, includeCloudKitEntitlement: keepCloudKitEntitlement, includeNFCEntitlement: keepNFCEntitlement, cloudKitContainers: cloudKitContainers)
             // Extensions NEVER receive memory, multicast, CloudKit, or NFC entitlements.
             try writeEntitlements(to: root.appending(path: "Gen/NX18IOSWidget.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: false, includeMulticastEntitlement: false, includeCloudKitEntitlement: false, includeNFCEntitlement: false)
             try writeEntitlements(to: root.appending(path: "Gen/NX18BuildActivity.entitlements"), appGroup: groupOrNil, includeMemoryEntitlements: false, includeMulticastEntitlement: false, includeCloudKitEntitlement: false, includeNFCEntitlement: false)
@@ -1538,54 +1588,65 @@ enum IOSWidgetInstaller {
         try writeAllEntitlements()
 
         let xcodegen = ["/opt/homebrew/bin/xcodegen", "/usr/local/bin/xcodegen"].first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/opt/homebrew/bin/xcodegen"
-        let (status, errData): (Int32, Data) = try await withCheckedThrowingContinuation { cont in
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: xcodegen)
-            p.arguments = ["generate", "-q"]
-            p.currentDirectoryURL = root
-            var env = ProcessInfo.processInfo.environment
-            env["NX18_HUB_BUNDLE_ID"] = bundleID
-            env["NX18_BEAM_BUNDLE_ID"] = bundleID
-            env["NX18_BUNDLE_ID"] = bundleID
-            env["NX18_TEAM_ID"] = teamID
-            env["NX18_APP_GROUP"] = appGroup
-            env["NX18_BUILD_NUMBER"] = buildNumber
-            p.environment = env
-            let err = Pipe()
-            p.standardError = err
-            p.standardOutput = FileHandle.nullDevice
-            p.terminationHandler = { proc in
-                let data = err.fileHandleForReading.readDataToEndOfFile()
-                cont.resume(returning: (proc.terminationStatus, data))
-            }
-            do {
-                try p.run()
-            } catch {
-                p.terminationHandler = nil
-                try? err.fileHandleForWriting.close()
-                cont.resume(throwing: error)
-            }
-        }
-        guard status == 0 else {
-            let msg = String(decoding: errData, as: UTF8.self)
-            throw DeviceError.failed("xcodegen failed for NX 18 Beam for iOS: \(msg.trimmingCharacters(in: .whitespacesAndNewlines))")
+        var env = ProcessInfo.processInfo.environment
+        env["NX18_BUNDLE_ID"] = bundleID
+        env["NX18_TEAM_ID"] = teamID
+        env["NX18_APP_GROUP"] = appGroup
+        env["NX18_BUILD_NUMBER"] = buildNumber
+        let result = try await Tool.run(xcodegen, ["generate", "-q"], directory: root, environment: env)
+        try Task.checkCancellation()
+        guard result.code == 0 else {
+            throw DeviceError.failed("xcodegen failed for NX 18 Beam for iOS: \(result.err.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
         // Re-apply entitlements after xcodegen so templates declaring `properties: {}` keep our policy.
         try writeAllEntitlements()
     }
 
-    /// Recognizes BOTH the unified NX 18 Beam for iOS app (`org.nx18.<tag>.beam`, preferred)
-    /// and legacy companion hub (`org.nx18.<tag>.hub`).
+    private static let hubBundleIDsDefaultsKey = "nx18.ios.knownHubBundleIDs"
+
+    nonisolated static func recordHubBundleID(_ bundleID: String) {
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var ids = (UserDefaults.standard.stringArray(forKey: hubBundleIDsDefaultsKey)) ?? []
+        if !ids.contains(trimmed) {
+            ids.append(trimmed)
+            UserDefaults.standard.set(ids, forKey: hubBundleIDsDefaultsKey)
+        }
+    }
+
+    /// Recognizes the unified NX 18 Beam for iOS app (`org.nx18.<tag>.beam`, SideStore-rewritten `org.nx18.beam.<TEAMID>`,
+    /// Route A2 custom App IDs), and legacy companion hub (`org.nx18.<tag>.hub`).
     nonisolated static func hubBundleID(on deviceApps: [DeviceApp]) -> String? {
-        if let beam = deviceApps.first(where: { $0.bundleID.hasPrefix("org.nx18.") && $0.bundleID.hasSuffix(".beam") }) {
+        func isExtensionID(_ id: String) -> Bool {
+            id.hasSuffix(".widget") || id.hasSuffix(".buildactivity")
+        }
+        if let beam = deviceApps.first(where: { !$0.bundleID.isEmpty && !isExtensionID($0.bundleID) && $0.bundleID.hasPrefix("org.nx18.") && $0.bundleID.hasSuffix(".beam") }) {
             return beam.bundleID
         }
-        return deviceApps.first(where: { $0.bundleID.hasPrefix("org.nx18.") && $0.bundleID.hasSuffix(".hub") })?.bundleID
+        if let sideStoreBeam = deviceApps.first(where: {
+            !isExtensionID($0.bundleID) && ($0.bundleID == "org.nx18.beam" || $0.bundleID.hasPrefix("org.nx18.beam."))
+        }) {
+            return sideStoreBeam.bundleID
+        }
+        var knownCustom = Set((UserDefaults.standard.stringArray(forKey: hubBundleIDsDefaultsKey)) ?? [])
+        if let map = UserDefaults.standard.dictionary(forKey: appGroupsDefaultsKey) as? [String: String] {
+            knownCustom.formUnion(map.keys)
+        }
+        if let recorded = deviceApps.first(where: { !isExtensionID($0.bundleID) && knownCustom.contains($0.bundleID) }) {
+            return recorded.bundleID
+        }
+        if let legacyHub = deviceApps.first(where: { !isExtensionID($0.bundleID) && $0.bundleID.hasPrefix("org.nx18.") && $0.bundleID.hasSuffix(".hub") }) {
+            return legacyHub.bundleID
+        }
+        return deviceApps.first(where: {
+            $0.byDeveloper && !isExtensionID($0.bundleID) && ($0.name == "NX 18 Beam" || $0.name == "NX18Beam")
+        })?.bundleID
     }
 
     private static let appGroupsDefaultsKey = "nx18.ios.customAppGroups"
 
     nonisolated static func recordAppGroup(_ appGroup: String?, forBundleID bundleID: String) {
+        recordHubBundleID(bundleID)
         var map = (UserDefaults.standard.dictionary(forKey: appGroupsDefaultsKey) as? [String: String]) ?? [:]
         if let appGroup, !appGroup.isEmpty {
             map[bundleID] = appGroup
@@ -1601,9 +1662,17 @@ enum IOSWidgetInstaller {
             return recorded
         }
         guard bundleID.hasPrefix("org.nx18.") else { return nil }
-        if bundleID.hasSuffix(".beam") { return "group." + bundleID.dropLast(5) }
-        if bundleID.hasSuffix(".hub") { return "group." + bundleID.dropLast(4) }
-        return nil
+        let base: Substring
+        if bundleID.hasSuffix(".beam") {
+            base = bundleID.dropLast(5)
+        } else if bundleID.hasSuffix(".hub") {
+            base = bundleID.dropLast(4)
+        } else {
+            return nil
+        }
+        // Require a non-empty <tag> segment after "org.nx18." so "org.nx18.beam" never synthesizes "group.org.nx18".
+        guard base.hasPrefix("org.nx18."), base.count > "org.nx18.".count else { return nil }
+        return "group." + base
     }
 
     /// Applies NX 18's memory entitlement policy for iOS targets:
@@ -1687,6 +1756,19 @@ enum IOSWidgetInstaller {
             }
 
             if dropped.isEmpty {
+                // Only step down optional entitlements when build output actually indicates a signing,
+                // provisioning, capability, or entitlement failure — never on unrelated compile/link/device errors.
+                let isSigningOrEntitlementError =
+                    haystack.contains("provisioning")
+                    || haystack.contains("entitlement")
+                    || haystack.contains("capability")
+                    || haystack.contains("signing")
+                    || haystack.contains("code sign")
+                    || haystack.contains("codesign")
+                    || haystack.contains("profile")
+                    || haystack.contains("app id")
+                    || haystack.contains("developer account")
+                guard isSigningOrEntitlementError else { return nil }
                 if keepMulticast {
                     next.keepMulticast = false
                     dropped.append("LAN multicast")
@@ -1942,7 +2024,15 @@ enum IOSWidgetInstaller {
 
             if let cert {
                 let teamTag = XcodeSigning.teamTag(XcodeTeam(id: cert.profile.teamID, name: cert.profile.name, free: false))
-                let beamID = cert.profile.wildcard ? "org.nx18.\(teamTag).beam" : cert.profile.bundlePattern
+                let beamID = cert.profile.bundleID(forGame: "org.nx18.\(teamTag).beam")
+                if let problem = cert.profile.problem(
+                    identity: cert.identity,
+                    deviceUDID: device.udid,
+                    bundleID: beamID,
+                    requireMemory: false
+                ) {
+                    throw DeviceError.signing(problem)
+                }
                 installedBeamID = beamID
                 let keepMemory = cert.profile.memory
                 let keepMulticast = cert.profile.multicast
@@ -1955,17 +2045,18 @@ enum IOSWidgetInstaller {
                     return first
                 }()
                 let now = Date.now
+                let targetDeviceUDID = device.udid
                 func profileForExtension(bundleID extID: String) -> Profile? {
-                    if cert.profile.wildcard { return cert.profile }
+                    if cert.profile.matches(bundleID: extID) { return cert.profile }
                     return library.profiles.first { prof in
                         guard prof.teamID == cert.profile.teamID,
                               prof.certificates.contains(cert.identity.id),
                               (prof.expires.map { $0 > now } ?? true) else { return false }
-                        if prof.wildcard {
-                            let prefix = String(prof.bundlePattern.dropLast())
-                            return extID.hasPrefix(prefix)
+                        if !prof.allDevices, let udid = targetDeviceUDID,
+                           !prof.devices.contains(where: { $0.caseInsensitiveCompare(udid) == .orderedSame }) {
+                            return false
                         }
-                        return prof.bundlePattern == extID
+                        return prof.matches(bundleID: extID)
                     }
                 }
                 statusText = "Building NX 18 Beam for iOS…"
@@ -2117,7 +2208,7 @@ enum IOSWidgetInstaller {
                     if iteration == 0 {
                         statusText = "Building & signing NX 18 Beam for \(device.name)…"
                     }
-                    guard let _ = try? await IOSWidgetInstaller.runXcodeGen(
+                    try await IOSWidgetInstaller.runXcodeGen(
                         in: root,
                         bundleID: beamID,
                         teamID: team.id,
@@ -2127,9 +2218,7 @@ enum IOSWidgetInstaller {
                         keepMulticastEntitlement: attempt.keepMulticast,
                         keepCloudKitEntitlement: attempt.keepCloudKit,
                         keepNFCEntitlement: attempt.keepNFC
-                    ) else {
-                        throw DeviceError.failed("Could not generate Xcode project for NX 18 Beam.")
-                    }
+                    )
                     guard let proj = BeamIOSInstaller.findXcodeProject(in: root, preferredName: spec.projectName) else {
                         throw DeviceError.failed("Generated Xcode project not found in \(root.path).")
                     }

@@ -16,8 +16,13 @@ final class BeamNetworkMonitor {
     private(set) var isConnected: Bool = false
     private(set) var hasPeerToPeerRadio: Bool = false
 
-    @ObservationIgnored private var monitor: NWPathMonitor?
+    @ObservationIgnored nonisolated(unsafe) private var monitor: NWPathMonitor?
     @ObservationIgnored private let queue = DispatchQueue(label: "org.nx18.beam.netmonitor", qos: .utility)
+
+    deinit {
+        monitor?.cancel()
+        monitor = nil
+    }
 
     func start() {
         guard monitor == nil else { return }
@@ -190,15 +195,7 @@ struct MultiplayerSettingsSection: View {
                 subtitle: "Scan a room invite QR code to jump right into multiplayer."
             ) { payload in
                 if case .roomJoin(let url) = payload, let invite = BeamMultiplayerInvite.parse(url) {
-                    if invite.mode == .zerotier, let net = invite.zeroTierNetworkID, !settings.isZeroTierNetworkIDValid {
-                        settings.zeroTierNetworkID = net
-                    }
-                    if let match = library.games.first(where: { $0.identity?.titleId.uppercased() == invite.titleID }) {
-                        library.openPage(match.id)
-                        if library.macApp(match.id) != nil {
-                            library.play(match.id, multiplayerOverride: invite.launchOverride)
-                        }
-                    }
+                    library.joinMultiplayerInvite(invite)
                 }
             }
         }
@@ -236,7 +233,7 @@ struct MultiplayerSettingsSection: View {
             let generated = await BeamSettings.generateZeroTierNodeID(checkoutFolder: checkout)
             nodeID = generated
             if generated == nil {
-                nodeIDError = "Could not build or run nx18-zt-id. Verify libzt is available under LIBZT_DIR or /Volumes/LaCie/tools/libzt."
+                nodeIDError = "Could not build or run nx18-zt-id. Verify libzt is available under LIBZT_DIR or NX18_TOOLS_DIR/libzt."
             }
             isGeneratingNodeID = false
         }

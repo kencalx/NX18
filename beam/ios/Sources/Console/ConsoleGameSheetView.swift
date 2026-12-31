@@ -961,6 +961,7 @@ struct ConsoleGameSheetView: View {
                         }
                         .buttonStyle(.bordered)
                         .tint(iCloudConflict ? IOSWidgetTheme.coral : IOSWidgetTheme.cyan)
+                        .beamControllerFocus(padActive && tab == .cart && focusedRowIdx == 0, cornerRadius: 8)
                     }
                 }
 
@@ -1008,6 +1009,7 @@ struct ConsoleGameSheetView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14)
             .background(RoundedRectangle(cornerRadius: 14).fill(.ultraThinMaterial))
+            .beamControllerFocus(padActive && tab == .cart && focusedRowIdx == 1, cornerRadius: 14)
 
             if currentGame.installKind == .cartridge, let gameDir = currentGame.directoryURL {
                 let psoURL = gameDir.appending(path: "pso_user.tsv")
@@ -1089,6 +1091,7 @@ struct ConsoleGameSheetView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(IOSWidgetTheme.switchRed)
+                        .beamControllerFocus(padActive && tab == .cart && focusedRowIdx == 2, cornerRadius: 8)
                     }
 
                     Button {
@@ -1469,7 +1472,23 @@ struct ConsoleGameSheetView: View {
         }
     }
 
+    private var hasChildModalOpen: Bool {
+        showDeleteConfirm || showCheatImporter || showNX18FolderPicker
+            || showExportShareSheet || showRelocatePicker || showMoveExternalPicker
+            || showAppendUpdatePicker || showAppendDLCPicker || showAddModFolderPicker
+            || showDiagShareSheet || showPSOSeedImporter
+    }
+
     private func handlePad(_ action: BeamPadAction) {
+        if hasChildModalOpen {
+            if action == .cancel {
+                if showDeleteConfirm { showDeleteConfirm = false }
+                else if showNX18FolderPicker { showNX18FolderPicker = false }
+                else if showExportShareSheet { showExportShareSheet = false }
+                else if showDiagShareSheet { showDiagShareSheet = false }
+            }
+            return
+        }
         let tabs = GameSheetTab.allCases
         switch action {
         case .cancel:

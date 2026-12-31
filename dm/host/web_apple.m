@@ -107,7 +107,7 @@ static NSString *const SHIM = @R"JS(
   // Its focus and blur events too: WebKit sends none in a page whose view is not focused (the iPhone's web view never takes the keyboard), and guides do their work in onfocus
   // (the console's cursor is the focus: an item's picture, video and text show when it is focused). A focus change no event reported gets them here, at once after focus() or
   // blur() and once a frame for any other change (tick); when WebKit sent them, nothing is sent twice. As the launcher's guide viewer does (LauncherGuideFiles.swift)
-  var heard = {f: null, b: null}, seen = document.activeElement;
+  var heard = {f: null, b: null}, focusSeen = document.activeElement;
   document.addEventListener('focus', function (e) { heard.f = e.target; if (heard.b === e.target) heard.b = null; }, true);
   document.addEventListener('blur', function (e) { heard.b = e.target; if (heard.f === e.target) heard.f = null; }, true);
   var plain = function (el) { return !el || el === document.body || el === document.documentElement || !el.dispatchEvent; };
@@ -115,9 +115,9 @@ static NSString *const SHIM = @R"JS(
     try { el.dispatchEvent(new FocusEvent(type, {bubbles: type === 'focusin' || type === 'focusout', relatedTarget: rel || null})); } catch (e) { console.error(e && e.message); }
   };
   var settle = function () {
-    var old = seen, now = document.activeElement;
+    var old = focusSeen, now = document.activeElement;
     if (now === old) return;
-    seen = now;
+    focusSeen = now;
     if (!plain(old) && heard.b !== old) { fire(old, 'blur', now); fire(old, 'focusout', now); }
     if (!plain(now) && heard.f !== now && document.activeElement === now) { fire(now, 'focus', old); if (document.activeElement === now) fire(now, 'focusin', old); }
   };

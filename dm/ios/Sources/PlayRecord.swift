@@ -122,20 +122,21 @@ final class PlayRecord {
     // The game's start (and each return to the front): a new session
     func begin(preset: String, autoScaling: Bool, now: Date = Date()) {
         if current != nil { return }
+        warned.removeAll()
         current = PlaySession(start: now, end: now, minutes: 0, preset: preset, autoScaling: autoScaling, thermal: ProcessInfo.processInfo.thermalState.rawValue)
         lastLevel = nil; lastAt = nil; unplugged = false   // the time away (lock screen, another app) is not battery play: the first sample only starts the count
         sampleBattery(now)
         #if canImport(UIKit)
         if observers.isEmpty {
             let c = NotificationCenter.default
-            observers.append(c.addObserver(forName: UIDevice.batteryLevelDidChangeNotification, object: nil, queue: .main) { _ in MainActor.assumeIsolated { PlayRecord.shared.sampleBattery(Date()) } })
-            observers.append(c.addObserver(forName: UIDevice.batteryStateDidChangeNotification, object: nil, queue: .main) { _ in MainActor.assumeIsolated { PlayRecord.shared.sampleBattery(Date()) } })
-            observers.append(c.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { _ in
-                MainActor.assumeIsolated { if var s = PlayRecord.shared.current { s.thermal = Swift.max(s.thermal, ProcessInfo.processInfo.thermalState.rawValue); PlayRecord.shared.current = s } }
+            observers.append(c.addObserver(forName: UIDevice.batteryLevelDidChangeNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.sampleBattery(Date()) } })
+            observers.append(c.addObserver(forName: UIDevice.batteryStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.sampleBattery(Date()) } })
+            observers.append(c.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { guard let self, var s = self.current else { return }; s.thermal = Swift.max(s.thermal, ProcessInfo.processInfo.thermalState.rawValue); self.current = s }
             })
         }
         #endif
-        let t = Timer(timeInterval: 300, repeats: true) { _ in MainActor.assumeIsolated { PlayRecord.shared.checkpoint() } }
+        let t = Timer(timeInterval: 300, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.checkpoint() } }
         t.tolerance = 60; RunLoop.main.add(t, forMode: .common); timer = t
     }
     // To the background, or the app's end: the session ends and is written

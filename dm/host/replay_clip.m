@@ -12,6 +12,8 @@
 
 #include "replay_clip.h"
 #include "dm_line.h"
+#include "dm_spin.h"
+#include <os/lock.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -28,7 +30,6 @@ __asm__(".linker_option \"-framework\", \"CoreMedia\"");
 __asm__(".linker_option \"-framework\", \"CoreVideo\"");
 __asm__(".linker_option \"-framework\", \"Metal\"");
 
-__attribute__((weak)) int dm_thermal_fast(void) { return 0; }
 __attribute__((weak)) int dm_low_power_now(void) { return 0; }
 __attribute__((weak)) int front_env_copy(const char *name, char *out, size_t cap) {
     (void)name; (void)out; (void)cap;
@@ -79,6 +80,7 @@ DM_LINE(_Atomic uint64_t, g_rc_last_submit_ns, 0);
 #define g_rc_last_submit_ns (g_rc_last_submit_ns_line_.g_rc_last_submit_ns)
 DM_LINE(_Atomic uint64_t, g_rc_aud_write, 0);
 #define g_rc_aud_write (g_rc_aud_write_line_.g_rc_aud_write)
+static os_unfair_lock g_rc_aud_tap_lk = OS_UNFAIR_LOCK_INIT;
 DM_LINE(_Atomic rc_s16_ptr_t, g_rc_aud_ring, NULL);
 #define g_rc_aud_ring (g_rc_aud_ring_line_.g_rc_aud_ring)
 DM_LINE(_Atomic uint32_t, g_rc_aud_init, 0);
@@ -316,11 +318,12 @@ static inline void rc_fold_6to2_chunk(int16_t *dst, const int16_t *src, uint32_t
     }
 }
 
-// Realtime audio tap: zero malloc, zero locks, zero ObjC.
+// Realtime audio tap: zero malloc, zero ObjC; os_unfair_lock serializes concurrent multi-AudioOut taps.
 void dm_replay_clip_tap_audio(const int16_t *pcm, uint32_t frames, uint32_t channels) {
     if (atomic_load_explicit(&g_rc_pwr_paused, memory_order_relaxed) != 0) return;
     int16_t *ring = atomic_load_explicit(&g_rc_aud_ring, memory_order_acquire);
     if (!ring || !pcm || frames == 0 || channels == 0) return;
+    os_unfair_lock_lock(&g_rc_aud_tap_lk);
     uint64_t w = atomic_load_explicit(&g_rc_aud_write, memory_order_relaxed);
     if (frames > RC_AUD_FRAMES) {
         uint32_t drop = frames - RC_AUD_FRAMES;
@@ -364,6 +367,7 @@ void dm_replay_clip_tap_audio(const int16_t *pcm, uint32_t frames, uint32_t chan
         }
     }
     atomic_store_explicit(&g_rc_aud_write, w + frames, memory_order_release);
+    os_unfair_lock_unlock(&g_rc_aud_tap_lk);
 }
 
 static void rc_ring_pop_head_locked(void) {
@@ -882,41 +886,76 @@ bool dm_replay_clip_save(const char *out_mp4_path, void (*done)(void *ctx, const
                         [writer startSessionAtSourceTime:kCMTimeZero];
                         dispatch_group_t grp = dispatch_group_create();
                         dispatch_queue_t mux_q = dispatch_queue_create("nx18.replay.mux", DISPATCH_QUEUE_SERIAL);
+                        BOOL hasAudio = (aIn != nil && pcmFmt != NULL);
 
                         dispatch_group_enter(grp);
+                        if (hasAudio) dispatch_group_enter(grp);
+
                         __block NSUInteger vi = 0;
+                        __block uint32_t af = 0;
+                        __block BOOL vDone = NO;
+                        __block BOOL aDone = !hasAudio;
+                        __block BOOL muxFailed = NO;
+
+                        void (^finishVideo)(void) = ^{
+                            if (vDone) return;
+                            vDone = YES;
+                            if (writer.status == AVAssetWriterStatusWriting) [vIn markAsFinished];
+                            dispatch_group_leave(grp);
+                        };
+                        void (^finishAudio)(void) = ^{
+                            if (aDone) return;
+                            aDone = YES;
+                            if (aIn && writer.status == AVAssetWriterStatusWriting) [aIn markAsFinished];
+                            dispatch_group_leave(grp);
+                        };
+
                         [vIn requestMediaDataWhenReadyOnQueue:mux_q usingBlock:^{
-                            while (vIn.readyForMoreMediaData && vi < vSamples.count) {
+                            if (vDone) return;
+                            if (writer.status != AVAssetWriterStatusWriting) muxFailed = YES;
+                            while (!muxFailed && vIn.readyForMoreMediaData && vi < vSamples.count) {
                                 CMSampleBufferRef raw = (__bridge CMSampleBufferRef)vSamples[vi++];
                                 CMSampleBufferRef rebased = rc_rebase_sbuf(raw, base_pts_ns);
                                 if (rebased) {
-                                    [vIn appendSampleBuffer:rebased];
+                                    BOOL appended = [vIn appendSampleBuffer:rebased];
                                     CFRelease(rebased);
+                                    if (!appended || writer.status != AVAssetWriterStatusWriting) {
+                                        muxFailed = YES;
+                                        break;
+                                    }
                                 }
                             }
-                            if (vi >= vSamples.count) {
-                                [vIn markAsFinished];
-                                dispatch_group_leave(grp);
+                            if (muxFailed) {
+                                finishVideo();
+                                finishAudio();
+                            } else if (vi >= vSamples.count) {
+                                finishVideo();
                             }
                         }];
 
-                        if (aIn && pcmFmt) {
-                            dispatch_group_enter(grp);
-                            __block uint32_t af = 0;
+                        if (hasAudio) {
                             [aIn requestMediaDataWhenReadyOnQueue:mux_q usingBlock:^{
-                                while (aIn.readyForMoreMediaData && af < aud_frames) {
+                                if (aDone) return;
+                                if (writer.status != AVAssetWriterStatusWriting) muxFailed = YES;
+                                while (!muxFailed && aIn.readyForMoreMediaData && af < aud_frames) {
                                     uint32_t chunk = aud_frames - af;
                                     if (chunk > 1024) chunk = 1024;
                                     CMSampleBufferRef sb = rc_make_pcm_sbuf(aud_pcm + (size_t)af * 2u, chunk, af, pcmFmt);
                                     if (sb) {
-                                        [aIn appendSampleBuffer:sb];
+                                        BOOL appended = [aIn appendSampleBuffer:sb];
                                         CFRelease(sb);
+                                        if (!appended || writer.status != AVAssetWriterStatusWriting) {
+                                            muxFailed = YES;
+                                            break;
+                                        }
                                     }
                                     af += chunk;
                                 }
-                                if (af >= aud_frames) {
-                                    [aIn markAsFinished];
-                                    dispatch_group_leave(grp);
+                                if (muxFailed) {
+                                    finishAudio();
+                                    finishVideo();
+                                } else if (af >= aud_frames) {
+                                    finishAudio();
                                 }
                             }];
                         }
@@ -927,7 +966,7 @@ bool dm_replay_clip_save(const char *out_mp4_path, void (*done)(void *ctx, const
                             dispatch_semaphore_signal(fin);
                         }];
                         dispatch_semaphore_wait(fin, DISPATCH_TIME_FOREVER);
-                        if (writer.status == AVAssetWriterStatusCompleted) {
+                        if (!muxFailed && writer.status == AVAssetWriterStatusCompleted) {
                             if (rename(partPath.fileSystemRepresentation, outPath.fileSystemRepresentation) == 0) {
                                 ok = 1;
                             } else {

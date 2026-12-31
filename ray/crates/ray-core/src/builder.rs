@@ -17,7 +17,7 @@ use nx18_ios_core::nx_archive::{
 };
 use nx18_ios_core::romfs_img::{RomfsImage, ALIGN, HEAD_SIZE, MAGIC1};
 use nx18_ios_core::nx_format::{
-    self, ConvertToNxResult, ConvertToNxSpec, EnrichNxResult, EnrichNxSpec, NxInspection,
+    self, ConvertToNxResult, ConvertToNxSpec, EnrichNxResult, EnrichNxSpec,
     NxPlayableManifest, NxPlayableVersionInfo, ScannedPackageEntry, ScannedSwitchPackages,
 };
 use serde::{Deserialize, Serialize};
@@ -37,10 +37,6 @@ pub fn bundled_profiles() -> Option<&'static BundledProfiles> {
     BUNDLED_PROFILES
         .get_or_init(|| serde_json::from_str::<BundledProfiles>(EMBEDDED_PROFILES_JSON).ok())
         .as_ref()
-}
-
-pub fn bundled_profile_count() -> usize {
-    bundled_profiles().map(|b| b.games.len()).unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,22 +134,6 @@ pub fn sanitize_filename(name: &str) -> String {
         "NX18_Game".to_string()
     } else {
         trimmed.chars().take(120).collect()
-    }
-}
-
-pub fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.2} GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.1} MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.1} KiB", b / KIB)
-    } else {
-        format!("{bytes} B")
     }
 }
 
@@ -685,28 +665,31 @@ fn sort_updates_by_cnmt_version(
     keyed.into_iter().map(|(_, p)| p).collect()
 }
 
-fn write_dmromfs1_from_host_files(
-    files: &[(String, PathBuf, u64)],
+fn write_dmromfs1_streaming<T, F>(
+    items: &[T],
     out_path: &Path,
-) -> Result<()> {
+    mut write_item: F,
+) -> Result<()>
+where
+    F: FnMut(&T, &mut std::io::BufWriter<fs::File>) -> Result<(String, u64)>,
+{
     use std::io::{BufWriter, Seek, SeekFrom, Write};
     let f = fs::File::create(out_path).with_context(|| format!("create {}", out_path.display()))?;
     let mut w = BufWriter::with_capacity(4 << 20, f);
     w.write_all(&[0u8; HEAD_SIZE])?;
     let mut pos: u64 = HEAD_SIZE as u64;
     let pad_zeros = [0u8; ALIGN];
-    let mut entries: Vec<(String, u64, u64, u8)> = Vec::with_capacity(files.len());
-    for (rel, path, _) in files {
+    let mut entries: Vec<(String, u64, u64, u8)> = Vec::with_capacity(items.len());
+    for item in items {
         let pad = ((ALIGN as u64) - (pos & (ALIGN as u64 - 1))) & (ALIGN as u64 - 1);
         if pad > 0 {
             w.write_all(&pad_zeros[..pad as usize])?;
             pos += pad;
         }
         let file_off = pos;
-        let mut src = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-        let written = std::io::copy(&mut src, &mut w)?;
+        let (rel, written) = write_item(item, &mut w)?;
         pos += written;
-        entries.push((rel.clone(), file_off, written, 0u8));
+        entries.push((rel, file_off, written, 0u8));
     }
     let pad = ((ALIGN as u64) - (pos & (ALIGN as u64 - 1))) & (ALIGN as u64 - 1);
     if pad > 0 {
@@ -729,51 +712,30 @@ fn write_dmromfs1_from_host_files(
     Ok(())
 }
 
+fn write_dmromfs1_from_host_files(
+    files: &[(String, PathBuf, u64)],
+    out_path: &Path,
+) -> Result<()> {
+    write_dmromfs1_streaming(files, out_path, |(rel, path, _), w| {
+        let mut src = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let written = std::io::copy(&mut src, w)?;
+        Ok((rel.clone(), written))
+    })
+}
+
 fn write_dmromfs1_from_nup_files(
     nup: &NupReader,
     files: &[(String, usize)],
     out_path: &Path,
 ) -> Result<()> {
-    use std::io::{BufWriter, Seek, SeekFrom, Write};
-    let f = fs::File::create(out_path).with_context(|| format!("create {}", out_path.display()))?;
-    let mut w = BufWriter::with_capacity(4 << 20, f);
-    w.write_all(&[0u8; HEAD_SIZE])?;
-    let mut pos: u64 = HEAD_SIZE as u64;
-    let pad_zeros = [0u8; ALIGN];
-    let mut entries: Vec<(String, u64, u64, u8)> = Vec::with_capacity(files.len());
-    for (rel, fid) in files {
-        let pad = ((ALIGN as u64) - (pos & (ALIGN as u64 - 1))) & (ALIGN as u64 - 1);
-        if pad > 0 {
-            w.write_all(&pad_zeros[..pad as usize])?;
-            pos += pad;
-        }
-        let file_off = pos;
+    use std::io::Write;
+    write_dmromfs1_streaming(files, out_path, |(rel, fid), w| {
         let written = nup.stream_file(*fid, |chunk| {
             w.write_all(chunk)?;
             Ok(())
         })?;
-        pos += written;
-        entries.push((rel.clone(), file_off, written, 0u8));
-    }
-    let pad = ((ALIGN as u64) - (pos & (ALIGN as u64 - 1))) & (ALIGN as u64 - 1);
-    if pad > 0 {
-        w.write_all(&pad_zeros[..pad as usize])?;
-        pos += pad;
-    }
-    let idx_off = pos;
-    let (count, idx_bytes) = RomfsImage::encode_tree_index(&entries)?;
-    w.write_all(&idx_bytes)?;
-    w.flush()?;
-    let mut inner = w.into_inner()?;
-    inner.seek(SeekFrom::Start(0))?;
-    let mut head = [0u8; HEAD_SIZE];
-    head[0..8].copy_from_slice(MAGIC1);
-    head[8..16].copy_from_slice(&idx_off.to_le_bytes());
-    head[16..24].copy_from_slice(&(idx_bytes.len() as u64).to_le_bytes());
-    head[24..32].copy_from_slice(&count.to_le_bytes());
-    inner.write_all(&head)?;
-    inner.flush()?;
-    Ok(())
+        Ok((rel.clone(), written))
+    })
 }
 
 fn extract_exefs_from_nup_or_dump(
@@ -1437,10 +1399,6 @@ where
         rewritten_nros,
         has_profile,
     })
-}
-
-pub fn inspect_cart(nx_path: &Path, full_verify: bool) -> Result<NxInspection> {
-    nx_format::inspect_nx_archive_ex(nx_path, full_verify)
 }
 
 pub fn enrich_cart<F>(

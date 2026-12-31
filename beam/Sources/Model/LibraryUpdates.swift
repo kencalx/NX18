@@ -13,8 +13,12 @@ extension Library {
     func checkForUpdateIfDue(now: Date = .now) async {
         guard settings.updateChecks else { return }
         if let last = settings.lastUpdateCheck, now.timeIntervalSince(last) < BeamUpdate.day { return }
-        settings.lastUpdateCheck = now
-        updateAvailable = try? await BeamUpdate.check(current: BeamUpdate.currentVersion)
+        do {
+            updateAvailable = try await BeamUpdate.check(current: BeamUpdate.currentVersion)
+            settings.lastUpdateCheck = now
+        } catch {
+            // Leave lastUpdateCheck unstamped on transient/offline failure so next launch retries.
+        }
     }
 
     /// Beam can put the update in itself: it is signed with the Developer ID (so it can check the new one), it sits where it can write, and the release has its DMG

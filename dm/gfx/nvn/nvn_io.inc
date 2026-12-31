@@ -75,6 +75,8 @@ static uint64_t g_tex_ane_slab_off;
 static int g_tex_ane_slab_io_slot = -1;
 static tex_ane_slab_ent_t g_tex_ane_slab_ents[TEX_ANE_SLAB_MAX_ENTS];
 static uint32_t g_tex_ane_slab_n;
+static _Atomic int g_tex_ane_slab_active;
+static _Atomic uint32_t g_tex_ane_slab_cnt;
 
 static int mtl_io_ensure_queue_locked(void) {
     if (g_mtl_io_q && g_mtl_io_ev) return 1;
@@ -137,7 +139,8 @@ static int mtl_io_open_file_ex(const char *path, const void *img_key, uint64_t m
             break;
         }
     }
-    if (slot < 0) slot = free_slot >= 0 ? free_slot : 0;
+    static uint32_t g_mtl_io_evict_rr;
+    if (slot < 0) slot = free_slot >= 0 ? free_slot : (1 + (int)(g_mtl_io_evict_rr++ % (MTL_IO_FILES_MAX - 1)));
     mtl_io_file_slot_t *s = &g_mtl_io_files[slot];
     free(s->path);
     s->path = dup;
@@ -233,7 +236,8 @@ void dm_mtl_io_register_romfs(const char *path, const void *img_key, uint64_t da
         if (!g_mtl_io_files[i].path) { if (slot < 0) slot = i; continue; }
         if (g_mtl_io_files[i].img_key == img_key || !strcmp(g_mtl_io_files[i].path, path)) { slot = i; break; }
     }
-    if (slot < 0) slot = 0;
+    static uint32_t g_mtl_io_reg_rr;
+    if (slot < 0) slot = 1 + (int)(g_mtl_io_reg_rr++ % (MTL_IO_FILES_MAX - 1));
     char *dup = strdup(path);
     if (dup) {
         free(g_mtl_io_files[slot].path);
@@ -342,6 +346,8 @@ static void tex_ane_slab_set_path(const char *path) {
     g_tex_ane_slab_off = 0;
     g_tex_ane_slab_io_slot = -1;
     g_tex_ane_slab_n = 0;
+    atomic_store_explicit(&g_tex_ane_slab_cnt, 0u, memory_order_release);
+    atomic_store_explicit(&g_tex_ane_slab_active, g_tex_ane_slab_path != NULL ? 1 : 0, memory_order_release);
     os_unfair_lock_unlock(&g_tex_ane_slab_lk);
 }
 
@@ -396,6 +402,7 @@ static int tex_ane_slab_put(uint64_t hash, uint32_t w, uint32_t h, const void *r
     }
     g_tex_ane_slab_off = off + aligned;
     g_tex_ane_slab_ents[g_tex_ane_slab_n++] = (tex_ane_slab_ent_t){ hash, w, h, off, (uint32_t)bytes };
+    atomic_store_explicit(&g_tex_ane_slab_cnt, g_tex_ane_slab_n, memory_order_release);
     g_tex_ane_slab_io_slot = -1;   // reopen MTLIOFileHandle to refresh max_off on next load
     os_unfair_lock_unlock(&g_tex_ane_slab_lk);
     return 1;

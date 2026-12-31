@@ -343,6 +343,7 @@ static void vit_tick(void) {
 static void vit_peek_fire(void);
 static void vit_arm_peek_timer(void) {
     [g_peek_timer invalidate]; g_peek_timer = nil;
+    if (UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsSwitchControlRunning()) return;
     if ((g_peek_on || g_peek_temp) && !g_menu && g_fg && !g_bench.active && vit_eff_level() > 0) {
         g_peek_timer = [NSTimer timerWithTimeInterval:k_vitals_peek_s repeats:NO block:^(NSTimer *t) { (void)t; vit_peek_fire(); }];
         g_peek_timer.tolerance = 0.15;
@@ -352,7 +353,6 @@ static void vit_arm_peek_timer(void) {
 static void vit_peek_fire(void) {
     g_peek_timer = nil;
     if (g_menu || g_bench.active || UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsSwitchControlRunning()) {
-        vit_arm_peek_timer();
         return;
     }
     uint64_t gen = ++g_peek_gen;
@@ -419,6 +419,9 @@ UIView *dm_vitals_view(void) {
         [NSNotificationCenter.defaultCenter addObserverForName:nm object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; g_fmt = nil; g_time_min = -1; }];
     [NSNotificationCenter.defaultCenter addObserverForName:UIContentSizeCategoryDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
         (void)n; vit_texts_reset(); vit_place(); }];
+    for (NSNotificationName nm in @[UIAccessibilityVoiceOverStatusDidChangeNotification, UIAccessibilitySwitchControlStatusDidChangeNotification])
+        [NSNotificationCenter.defaultCenter addObserverForName:nm object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            (void)n; vit_arm_peek_timer(); }];
     return g_view;
 }
 void dm_vitals_set_level(int level) {
@@ -468,7 +471,10 @@ void dm_vitals_peek(int force_if_off) {
     else if (force_if_off) g_peek_temp = 1;
     vit_texts_reset();
     vit_sync();
-    if (vit_eff_level() > 0 && !g_menu) { vit_device(); vit_read(); vit_place(); }
+    if (vit_eff_level() > 0 && !g_menu) {
+        if (g_view.superview) { [g_view.superview setNeedsLayout]; [g_view.superview layoutIfNeeded]; }
+        vit_device(); vit_read(); vit_place();
+    }
 }
 void dm_vitals_hide_peek(void) {
     if (g_bench.active || UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsSwitchControlRunning()) return;

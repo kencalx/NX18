@@ -1,6 +1,6 @@
 // Pure-Swift Beam Stream v1 wire protocol matching dm/host/dm_stream_proto.h byte-for-byte.
-// Includes RFC 8439 ChaCha20-Poly1305 AEAD, exact 20-round ChaCha20 GameShare slot key PRF,
-// 2048-packet sliding replay window, single-packet XOR FEC recovery, and frame reassembly.
+// Includes RFC 8439 ChaCha20-Poly1305 AEAD, 2048-packet sliding replay window,
+// single-packet XOR + Reed-Solomon FEC recovery, and frame reassembly.
 import CoreMedia
 import CryptoKit
 import Foundation
@@ -12,17 +12,12 @@ enum TVStreamConst {
     static let tagLen = 16
     static let keyLen = 32
     static let maxFrag = 1150
-    static let maxPacket = 1400
     static let maxTouches = 4
     static let maxParamSets = 16
     static let replayWords = 32 // 2048-packet sliding replay window
 
     static let dirH2C: UInt32 = 0x0043_3248 // "H2C\0"
     static let dirC2H: UInt32 = 0x0048_3243 // "C2H\0"
-
-    // GameShare slot key derivation constants matching dm_stream_proto.h
-    static let gameShareCounterBase: UInt32 = 0x4753_4830 // "GSH0"
-    static let gameShareNonceBytes: [UInt8] = Array("NX18GAMESHAR".utf8) // 12 bytes
 
     // Host -> Client packet types
     static let pktVideoFrag: UInt8 = 0x01
@@ -38,7 +33,6 @@ enum TVStreamConst {
     static let pktFeedback: UInt8 = 0x11
     static let pktHello: UInt8 = 0x12
     static let pktBye: UInt8 = 0x13
-    static let pktPunchReq: UInt8 = 0x14
 
     static let helloCapRSFEC: UInt8 = 0x01
     static let helloCapECN: UInt8 = 0x02
@@ -55,7 +49,6 @@ enum TVStreamConst {
     static let flagKeyframe: UInt16 = 1 << 0
     static let flagHDR10: UInt16 = 1 << 1
     static let flag10Bit: UInt16 = 1 << 2
-    static let flagEndOfFrame: UInt16 = 1 << 3
     static let flagAudioPCM: UInt16 = 1 << 4
 
     // Feedback flags
@@ -351,74 +344,9 @@ struct TVStreamReplayWindow: Sendable {
     }
 }
 
-// MARK: - GameShare Slot Key Derivation (Exact 20-Round ChaCha20 Block PRF)
+// MARK: - Wire Codec
 
 enum TVStreamWire {
-    private static func rotl(_ v: UInt32, _ n: Int) -> UInt32 {
-        (v << n) | (v >> (32 - n))
-    }
-
-    private static func readU32LE(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
-        UInt32(bytes[offset])
-            | (UInt32(bytes[offset + 1]) << 8)
-            | (UInt32(bytes[offset + 2]) << 16)
-            | (UInt32(bytes[offset + 3]) << 24)
-    }
-
-    private static func writeU32LE(_ v: UInt32, into out: inout [UInt8], at offset: Int) {
-        out[offset + 0] = UInt8(v & 0xFF)
-        out[offset + 1] = UInt8((v >> 8) & 0xFF)
-        out[offset + 2] = UInt8((v >> 16) & 0xFF)
-        out[offset + 3] = UInt8((v >> 24) & 0xFF)
-    }
-
-    private static func quarterRound(_ w: inout [UInt32], _ a: Int, _ b: Int, _ c: Int, _ d: Int) {
-        w[a] = w[a] &+ w[b]; w[d] ^= w[a]; w[d] = rotl(w[d], 16)
-        w[c] = w[c] &+ w[d]; w[b] ^= w[c]; w[b] = rotl(w[b], 12)
-        w[a] = w[a] &+ w[b]; w[d] ^= w[a]; w[d] = rotl(w[d], 8)
-        w[c] = w[c] &+ w[d]; w[b] ^= w[c]; w[b] = rotl(w[b], 7)
-    }
-
-    /// Exact RFC 8439 / dm_stream_proto.h 20-round ChaCha20 block function.
-    private static func chacha20Block(key: [UInt8], counter: UInt32, nonce: [UInt8]) -> [UInt8] {
-        let st: [UInt32] = [
-            0x6170_7865, 0x3320_646E, 0x7962_2D32, 0x6B20_6574,
-            readU32LE(key, 0),  readU32LE(key, 4),  readU32LE(key, 8),  readU32LE(key, 12),
-            readU32LE(key, 16), readU32LE(key, 20), readU32LE(key, 24), readU32LE(key, 28),
-            counter,
-            readU32LE(nonce, 0), readU32LE(nonce, 4), readU32LE(nonce, 8),
-        ]
-        var w = st
-        for _ in 0..<10 {
-            quarterRound(&w, 0, 4, 8,  12)
-            quarterRound(&w, 1, 5, 9,  13)
-            quarterRound(&w, 2, 6, 10, 14)
-            quarterRound(&w, 3, 7, 11, 15)
-            quarterRound(&w, 0, 5, 10, 15)
-            quarterRound(&w, 1, 6, 11, 12)
-            quarterRound(&w, 2, 7, 8,  13)
-            quarterRound(&w, 3, 4, 9,  14)
-        }
-        var out = [UInt8](repeating: 0, count: 64)
-        for i in 0..<16 {
-            writeU32LE(w[i] &+ st[i], into: &out, at: i * 4)
-        }
-        return out
-    }
-
-    /// Derives a per-slot 32-byte GameShare guest key matching dm_stream_proto.h:
-    /// counter = 0x47534830 + UInt32(slot), 12-byte nonce = "NX18GAMESHAR".
-    static func deriveGameShareSlotKey(masterKey: Data, slot: UInt8) -> Data {
-        guard masterKey.count == TVStreamConst.keyLen else { return Data() }
-        let keyBytes = [UInt8](masterKey)
-        let block = chacha20Block(
-            key: keyBytes,
-            counter: TVStreamConst.gameShareCounterBase &+ UInt32(slot),
-            nonce: TVStreamConst.gameShareNonceBytes
-        )
-        return Data(block.prefix(TVStreamConst.keyLen))
-    }
-
     static func parseHexData(_ hex: String) -> Data? {
         let clean = hex.trimmingCharacters(in: .whitespacesAndNewlines)
         guard clean.count == 64 else { return nil }
@@ -770,6 +698,7 @@ final class TVStreamFrameAssembler: @unchecked Sendable {
             pf.completedPayload = buildPayload(pf)
             pf.frags.removeAll(keepingCapacity: false)
             pf.fecPackets.removeAll(keepingCapacity: false)
+            pf.rsGroups.removeAll(keepingCapacity: false)
         }
         pending[frag.frameID] = pf
         let (frames, req) = drainReadyFrames()
@@ -929,13 +858,6 @@ final class TVStreamFrameAssembler: @unchecked Sendable {
         }
         return out
     }
-
-    func reset() {
-        pending.removeAll()
-        lastCompletedID = 0
-        awaitingKeyframe = true
-        expectedFrameID = 0
-    }
 }
 
 // MARK: - CMVideoFormatDescription & CMSampleBuffer Builder
@@ -947,7 +869,6 @@ final class TVStreamSampleBufferBuilder: @unchecked Sendable {
     var currentFormatDescription: CMVideoFormatDescription? { formatDesc }
     var is10Bit: Bool { currentConfig.map { ($0.flags & UInt8(TVStreamConst.flag10Bit)) != 0 } ?? false }
     var isHDR10: Bool { currentConfig.map { ($0.flags & UInt8(TVStreamConst.flagHDR10)) != 0 } ?? false }
-    var targetFPS: Int { Int(currentConfig?.fps ?? 60) }
 
     func updateConfig(_ cfg: TVStreamVideoConfig) {
         if let cur = currentConfig,
@@ -961,7 +882,7 @@ final class TVStreamSampleBufferBuilder: @unchecked Sendable {
         }
         currentConfig = cfg
         formatDesc = nil
-        guard !cfg.parameterSets.isEmpty else { return }
+        guard !cfg.parameterSets.isEmpty || cfg.codec == TVStreamConst.codecAV1 else { return }
 
         let sizes = cfg.parameterSets.map(\.count)
         let arrData = cfg.parameterSets
@@ -997,6 +918,24 @@ final class TVStreamSampleBufferBuilder: @unchecked Sendable {
                         parameterSetPointers: &acc,
                         parameterSetSizes: sizes,
                         nalUnitHeaderLength: 4,
+                        formatDescriptionOut: &fd
+                    )
+                } else if cfg.codec == TVStreamConst.codecAV1 {
+                    var extDict: [CFString: Any] = [:]
+                    if isHDR {
+                        extDict[kCMFormatDescriptionExtension_ColorPrimaries] = kCMFormatDescriptionColorPrimaries_ITU_R_2020
+                        extDict[kCMFormatDescriptionExtension_TransferFunction] = kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ
+                        extDict[kCMFormatDescriptionExtension_YCbCrMatrix] = kCMFormatDescriptionYCbCrMatrix_ITU_R_2020
+                    }
+                    if let av1C = arrData.first, !av1C.isEmpty {
+                        extDict[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] = ["av1C": av1C] as CFDictionary
+                    }
+                    st = CMVideoFormatDescriptionCreate(
+                        allocator: kCFAllocatorDefault,
+                        codecType: kCMVideoCodecType_AV1,
+                        width: Int32(cfg.width),
+                        height: Int32(cfg.height),
+                        extensions: extDict.isEmpty ? nil : (extDict as CFDictionary),
                         formatDescriptionOut: &fd
                     )
                 } else {

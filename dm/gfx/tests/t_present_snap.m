@@ -42,10 +42,12 @@ static void pixels(id<MTLTexture> t, int value) {
     int bad = 0; for (int i = 0; i < 256; i++) bad += ((uint8_t *)out.contents)[i] != value;
     CHECK("snapshot has the expected pixels", bad == 0);
 }
-static _Atomic uint64_t gate_note;
+static dispatch_semaphore_t gate_sem;
 static void gate_encoder(void) {
-    pthread_mutex_lock(&g_note_mu);
-    rec_t *r = rec_put(RO_NOTE, 0); r->a[0] = (uint64_t)(uintptr_t)&gate_note; r->a[1] = 1; rec_publish();
+    gate_sem = dispatch_semaphore_create(0);
+    dispatch_semaphore_t s = gate_sem;
+    rec_queue_block(^{ dispatch_semaphore_wait(s, DISPATCH_TIME_FOREVER); });
+    rec_publish();
 }
 static dispatch_semaphore_t suspend_started, suspend_done;
 static void *suspend_thread(void *arg) {
@@ -68,7 +70,7 @@ static void suspend_case(void) {
     dispatch_semaphore_wait(suspend_started, DISPATCH_TIME_FOREVER);
     int returned = dispatch_semaphore_wait(suspend_done, dispatch_time(DISPATCH_TIME_NOW, 100000000)) == 0;
     CHECK("suspend waits for the queued snapshot commit", !returned);
-    pthread_mutex_unlock(&g_note_mu); snap_commit_wait(g_snap_v);
+    dispatch_semaphore_signal(gate_sem); snap_commit_wait(g_snap_v);
     if (!returned) returned = dispatch_semaphore_wait(suspend_done, dispatch_time(DISPATCH_TIME_NOW, 100000000)) == 0;
     CHECK("suspend also waits for snapshot GPU completion", !returned);
     gpu_gate.signaledValue = 1;

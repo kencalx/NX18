@@ -11,12 +11,13 @@ import concurrent.futures
 import glob
 import hashlib
 import os
+import re
 import shlex
 import subprocess
 import sys
 from pathlib import Path
 
-IOS_MIN = "27.2"
+DEFAULT_IOS_MIN = "27.2"
 IOS_CPU = "apple-m3"  # LSE atomics; runs on all supported Metal 4 iPads (M3/M4+) and iPhones (A20+)
 
 WARN_FLAGS = [
@@ -28,6 +29,66 @@ WARN_FLAGS = [
     "-Werror=int-conversion",
     "-Werror=incompatible-function-pointer-types",
 ]
+
+
+def read_ios_min(dm_dir: Path) -> str:
+    yml = dm_dir / "ios" / "project.yml"
+    if yml.is_file():
+        m = re.search(r'^\s*iOS:\s*"([^"]+)"', yml.read_text(encoding="utf-8"), re.M)
+        if m:
+            return m.group(1)
+    return DEFAULT_IOS_MIN
+
+
+def parse_host_makefile(host_dir: Path) -> tuple[list[str], set[str]]:
+    """Derive host source names and LTO_SKIP files from dm/host/Makefile (excluding *_mac.*)."""
+    mk = host_dir / "Makefile"
+    explicit: list[str] = []
+    lto_skip: set[str] = {"hle_bigstack.c"}
+    if mk.is_file():
+        txt = mk.read_text(encoding="utf-8")
+        m_src = re.search(r"^SRC\s*=\s*(.+)$", txt, re.M)
+        if m_src:
+            rhs = re.sub(r"\$\([^)]*\)", "", m_src.group(1))
+            for tok in rhs.split():
+                if tok.endswith((".c", ".m", ".S")) and not Path(tok).stem.endswith("_mac"):
+                    if tok not in explicit:
+                        explicit.append(tok)
+        m_lto = re.search(r"^LTO_SKIP\s*=\s*(.+)$", txt, re.M)
+        if m_lto:
+            lto_skip = {tok for tok in m_lto.group(1).split() if tok}
+    if not explicit:
+        explicit = [
+            "main.c",
+            "loader.c",
+            "hle.c",
+            "crash.c",
+            "stall.c",
+            "probe.c",
+            "thread.c",
+            "frame_wg.c",
+            "save_sync.c",
+            "pgo.c",
+            "runtime_profile.c",
+            "memstat.m",
+            "state_report.m",
+            "haptics_apple.m",
+            "pad_switch2_apple.m",
+            "net_apple.m",
+            "replay_clip.m",
+            "dm_stream.m",
+            "dm_ioreport.c",
+            "dm_cssc.c",
+            "web_apple.m",
+            "entry.S",
+        ]
+    hle_files = sorted(
+        Path(p).name
+        for p in glob.glob(str(host_dir / "hle_*.c"))
+        if not Path(p).stem.endswith("_mac")
+    )
+    ordered = list(dict.fromkeys([*explicit, *hle_files]))
+    return ordered, lto_skip
 
 
 def run_capture(cmd):
@@ -99,6 +160,8 @@ def main():
     swiftc = run_capture(["xcrun", "--sdk", "iphoneos", "-f", "swiftc"])
     libtool = run_capture(["xcrun", "--sdk", "iphoneos", "-f", "libtool"])
     sdk_ver = run_capture(["xcrun", "--sdk", "iphoneos", "--show-sdk-build-version"])
+    ios_min = read_ios_min(dm_dir)
+    use_lto = os.environ.get("NX18_LTO", "0") not in ("0", "", "false", "False")
 
     # 1. Generate dynamic game_profile.h (DM_GAME_DYNAMIC=1)
     profile_h = gen_dir / "game_profile.h"
@@ -117,7 +180,7 @@ def main():
             "--sdk",
             "iphoneos",
             "--min",
-            IOS_MIN,
+            ios_min,
             str(msl_h),
             *msl_files,
         ],
@@ -131,7 +194,7 @@ def main():
         marker_c.write_text(marker_src, encoding="utf-8")
 
     # 4. Collect C / ObjC / Assembly compile jobs
-    common_target = ["-isysroot", sdk, "-target", f"arm64-apple-ios{IOS_MIN}", f"-mcpu={IOS_CPU}"]
+    common_target = ["-isysroot", sdk, "-target", f"arm64-apple-ios{ios_min}", f"-mcpu={IOS_CPU}"]
     host_incs = [
         f"-I{gen_dir}",
         f"-I{host_dir}",
@@ -162,30 +225,9 @@ def main():
         obj = obj_dir / f"{flat}.o"
         jobs.append((src, obj, flags))
 
-    # Host C / ObjC / Assembly (mirrors dm/host/Makefile excluding *_mac.*)
-    explicit_host = [
-        "main.c",
-        "loader.c",
-        "hle.c",
-        "crash.c",
-        "stall.c",
-        "probe.c",
-        "thread.c",
-        "frame_wg.c",
-        "save_sync.c",
-        "pgo.c",
-        "runtime_profile.c",
-        "memstat.m",
-        "state_report.m",
-        "haptics_apple.m",
-        "pad_switch2_apple.m",
-        "net_apple.m",
-        "replay_clip.m",
-        "web_apple.m",
-        "entry.S",
-    ]
-    hle_files = sorted(Path(p).name for p in glob.glob(str(host_dir / "hle_*.c")))
-    for name in explicit_host + hle_files:
+    # Host C / ObjC / Assembly (derived directly from dm/host/Makefile excluding *_mac.*)
+    host_sources, lto_skip = parse_host_makefile(host_dir)
+    for name in host_sources:
         if Path(name).stem.endswith("_mac"):
             continue
         src = host_dir / name
@@ -194,6 +236,10 @@ def main():
         fl = [*common_target, "-O2", "-g", *WARN_FLAGS, *host_incs, *host_defs]
         if src.suffix in (".c", ".m"):
             fl.extend(["-std=gnu11", "-fobjc-arc"])
+            if name in lto_skip:
+                fl.append("-fno-lto")
+            elif use_lto:
+                fl.append("-flto=thin")
         if name == "main.c":
             fl.append("-Dmain=dm_main")
         add_job(src, f"host/{name}", fl)
@@ -214,6 +260,8 @@ def main():
         fl = [*common_target, "-O2", "-g", *WARN_FLAGS, *host_incs, *host_defs]
         if src.suffix in (".c", ".m"):
             fl.extend(["-std=gnu11", "-fobjc-arc"])
+            if use_lto:
+                fl.append("-flto=thin")
         add_job(src, f"gfx/{src.relative_to(gfx_dir)}", fl)
 
     # iOS front-end ObjC sources (excluding main.m, which BeamIOSMain.m replaces)
@@ -278,7 +326,7 @@ def main():
             "-sdk",
             sdk,
             "-target",
-            f"arm64-apple-ios{IOS_MIN}",
+            f"arm64-apple-ios{ios_min}",
             "-module-name",
             "DmIOSHostUI",
             "-module-cache-path",

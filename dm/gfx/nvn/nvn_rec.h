@@ -215,10 +215,7 @@ static inline id rec_id(uint64_t v) { return (__bridge id)(void *)(uintptr_t)v; 
 static inline uint64_t rec_f(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static inline float rec_fv(uint64_t v) { uint32_t u = (uint32_t)v; float f; memcpy(&f, &u, 4); return f; }
 
-// Kept for nvn_mtl.m gpu_gone_release and legacy gfx tests; RO_NOTE and rec_note_wait_* are lock-free (WFET + os_sync_wait_on_address)
-DM_LINE(pthread_mutex_t, g_note_mu, PTHREAD_MUTEX_INITIALIZER);
-#define g_note_mu (g_note_mu_line_.g_note_mu)
-static pthread_cond_t g_note_cv = PTHREAD_COND_INITIALIZER;
+// RO_NOTE and rec_note_wait_* are lock-free (WFET + os_sync_wait_on_address)
 enum { REC_NOTE_SPIN = 4096, REC_NOTE_SPIN_NS = 4000, REC_NOTE_SLICE_NS = 50000000ull };
 static inline uint64_t rec_note_spin_ns(void) { return dm_gov_spin_scale_ns(REC_NOTE_SPIN_NS, dm_thermal_fast()); }
 DM_LINE(_Atomic uint32_t, g_note_waiting);                      // waiters asleep or entering os_sync_wait_on_address on a RO_NOTE word

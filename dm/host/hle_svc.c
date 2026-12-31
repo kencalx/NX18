@@ -12,7 +12,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <unistd.h>
 #include <sched.h>
 #include <time.h>
 #include <stdatomic.h>
@@ -1391,10 +1390,10 @@ static int guest_release(uintptr_t lo, uintptr_t hi, int alias) {
 // Weak SME2 sparse-zero hooks (overridden by strong definitions in dm_copy.c / dm_copy_ssve.S when linked; no-op fallbacks keep Mach-O linking cleanly).
 extern int dm_sme2_try_enter(void) __attribute__((weak));
 extern void dm_sme2_leave(void) __attribute__((weak));
-extern void dm_ssve_zero_sparse(void *p, size_t n) __attribute__((weak));
+extern size_t dm_ssve_zero_sparse(void *p, size_t n) __attribute__((weak));
 __attribute__((weak)) int dm_sme2_try_enter(void) { return 0; }
 __attribute__((weak)) void dm_sme2_leave(void) {}
-__attribute__((weak)) void dm_ssve_zero_sparse(void *p, size_t n) { (void)p; (void)n; }
+__attribute__((weak)) size_t dm_ssve_zero_sparse(void *p, size_t n) { (void)p; (void)n; return 0; }
 
 // Zero the 4 KB pages [a, a + n) over the files: one that reads 0 already is left as it is, since reading a hole maps a clean zero page and dirties nothing, where the memset would dirty it and the
 // kernel then write zeros back, as it would for all of a range the game mapped and unmapped without touching it
@@ -1402,7 +1401,7 @@ static void guest_zero(uint8_t *a, uint64_t n) {
 #if defined(__aarch64__)
     if (n >= 16384u && (((uintptr_t)a | (uintptr_t)n) & 4095u) == 0 &&
         dm_sme2_try_enter && dm_sme2_leave && dm_ssve_zero_sparse && dm_sme2_try_enter()) {
-        dm_ssve_zero_sparse(a, (size_t)n);
+        (void)dm_ssve_zero_sparse(a, (size_t)n);
         dm_sme2_leave();
         return;
     }

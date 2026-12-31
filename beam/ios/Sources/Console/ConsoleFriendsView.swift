@@ -123,14 +123,19 @@ struct ConsoleFriendsView: View {
     }
 
     private func handlePad(_ action: BeamPadAction) {
+        if showMyQR || showQRScanner || showRelaySheet || selectedFriend != nil {
+            if action == .cancel {
+                if showMyQR { showMyQR = false }
+                else if showQRScanner { showQRScanner = false }
+                else if showRelaySheet { showRelaySheet = false }
+                else if selectedFriend != nil { selectedFriend = nil }
+            }
+            return
+        }
         let accepted = social.acceptedFriends
         switch action {
         case .cancel:
-            if showMyQR { showMyQR = false }
-            else if showQRScanner { showQRScanner = false }
-            else if showRelaySheet { showRelaySheet = false }
-            else if selectedFriend != nil { selectedFriend = nil }
-            else { dismiss() }
+            dismiss()
         case .up, .left:
             guard !accepted.isEmpty else { return }
             padActive = true

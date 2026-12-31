@@ -471,12 +471,25 @@ enum ConsoleSocialFriendLink {
 
 struct ConsoleSocialStateSnapshot: Codable, Sendable, Equatable {
     static let maxSeenEnvelopeIDs = 2048
+    static let maxTombstones = 2048
 
     var friends: [ConsoleFriendRecord] = []
     var messages: [ConsoleSocialMessage] = []
     var updatedAt: Date = .distantPast
     var lastInboxSinceMs: Int64? = nil
     var seenEnvelopeIDs: [UUID] = []
+    var deletedFriends: [String: Int64]? = nil
+    var deletedMessages: [String: Int64]? = nil
+
+    static func epochMs(_ date: Date) -> Int64 {
+        Int64((date.timeIntervalSince1970 * 1000.0).rounded())
+    }
+
+    private static func trimTombstones(_ map: [String: Int64]) -> [String: Int64] {
+        guard map.count > maxTombstones else { return map }
+        let kept = map.sorted { $0.value > $1.value }.prefix(maxTombstones)
+        return Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+    }
 
     static func trimMessagesPerConversation(_ messages: [ConsoleSocialMessage], limit: Int = ConsoleSocialMessage.maxMessagesPerConversation) -> [ConsoleSocialMessage] {
         guard limit > 0, !messages.isEmpty else { return [] }
@@ -498,10 +511,31 @@ struct ConsoleSocialStateSnapshot: Codable, Sendable, Equatable {
     }
 
     static func merge(local: ConsoleSocialStateSnapshot, remote: ConsoleSocialStateSnapshot) -> ConsoleSocialStateSnapshot {
+        var mergedDeletedFriends: [String: Int64] = [:]
+        for (k, v) in local.deletedFriends ?? [:] {
+            let key = k.uppercased()
+            mergedDeletedFriends[key] = max(mergedDeletedFriends[key] ?? Int64.min, v)
+        }
+        for (k, v) in remote.deletedFriends ?? [:] {
+            let key = k.uppercased()
+            mergedDeletedFriends[key] = max(mergedDeletedFriends[key] ?? Int64.min, v)
+        }
+
+        var mergedDeletedMessages: [String: Int64] = [:]
+        for (k, v) in local.deletedMessages ?? [:] {
+            let key = k.uppercased()
+            mergedDeletedMessages[key] = max(mergedDeletedMessages[key] ?? Int64.min, v)
+        }
+        for (k, v) in remote.deletedMessages ?? [:] {
+            let key = k.uppercased()
+            mergedDeletedMessages[key] = max(mergedDeletedMessages[key] ?? Int64.min, v)
+        }
+
         var friendMap: [String: ConsoleFriendRecord] = [:]
-        for f in local.friends { friendMap[f.friendCode] = f }
+        for f in local.friends { friendMap[f.friendCode.uppercased()] = f }
         for r in remote.friends {
-            if let existing = friendMap[r.friendCode] {
+            let code = r.friendCode.uppercased()
+            if let existing = friendMap[code] {
                 var winner = r.updatedAt > existing.updatedAt ? r : existing
                 if existing.state == .blocked && r.state != .blocked && existing.updatedAt >= r.updatedAt {
                     winner.state = .blocked
@@ -512,11 +546,23 @@ struct ConsoleSocialStateSnapshot: Codable, Sendable, Equatable {
                 if winner.signingPublicKeyBase64.isEmpty { winner.signingPublicKeyBase64 = existing.signingPublicKeyBase64 }
                 if winner.agreementPublicKeyBase64.isEmpty { winner.agreementPublicKeyBase64 = existing.agreementPublicKeyBase64 }
                 if winner.playActivity == nil { winner.playActivity = existing.playActivity }
-                friendMap[r.friendCode] = winner
+                friendMap[code] = winner
             } else {
-                friendMap[r.friendCode] = r
+                friendMap[code] = r
             }
         }
+
+        for (code, rec) in Array(friendMap) {
+            if let delMs = mergedDeletedFriends[code] {
+                if delMs >= epochMs(rec.updatedAt) {
+                    friendMap.removeValue(forKey: code)
+                } else {
+                    // Friend was explicitly re-added with a strictly newer timestamp: clear stale tombstone.
+                    mergedDeletedFriends.removeValue(forKey: code)
+                }
+            }
+        }
+
         var msgMap: [UUID: ConsoleSocialMessage] = [:]
         for m in local.messages { msgMap[m.id] = m }
         for m in remote.messages {
@@ -528,6 +574,18 @@ struct ConsoleSocialStateSnapshot: Codable, Sendable, Equatable {
                 msgMap[m.id] = m
             }
         }
+
+        for (id, msg) in Array(msgMap) {
+            let msgMs = epochMs(msg.createdAt)
+            if let delMsgMs = mergedDeletedMessages[id.uuidString.uppercased()], delMsgMs >= msgMs {
+                msgMap.removeValue(forKey: id)
+                continue
+            }
+            if let delFriendMs = mergedDeletedFriends[msg.conversationID.uppercased()], delFriendMs >= msgMs {
+                msgMap.removeValue(forKey: id)
+            }
+        }
+
         var mergedSeen: [UUID] = []
         var seenSet = Set<UUID>()
         for id in local.seenEnvelopeIDs + remote.seenEnvelopeIDs where seenSet.insert(id).inserted {
@@ -537,19 +595,23 @@ struct ConsoleSocialStateSnapshot: Codable, Sendable, Equatable {
             mergedSeen = Array(mergedSeen.suffix(maxSeenEnvelopeIDs))
         }
         let mergedCursor = max(local.lastInboxSinceMs ?? 0, remote.lastInboxSinceMs ?? 0)
+        let trimmedDelFriends = trimTombstones(mergedDeletedFriends)
+        let trimmedDelMessages = trimTombstones(mergedDeletedMessages)
         return ConsoleSocialStateSnapshot(
             friends: friendMap.values.sorted { $0.friendCode < $1.friendCode },
             messages: trimMessagesPerConversation(Array(msgMap.values)),
             updatedAt: max(local.updatedAt, remote.updatedAt),
             lastInboxSinceMs: mergedCursor > 0 ? mergedCursor : nil,
-            seenEnvelopeIDs: mergedSeen
+            seenEnvelopeIDs: mergedSeen,
+            deletedFriends: trimmedDelFriends.isEmpty ? nil : trimmedDelFriends,
+            deletedMessages: trimmedDelMessages.isEmpty ? nil : trimmedDelMessages
         )
     }
 }
 
 extension ConsoleSocialStateSnapshot {
     private enum CodingKeys: String, CodingKey {
-        case friends, messages, updatedAt, lastInboxSinceMs, seenEnvelopeIDs
+        case friends, messages, updatedAt, lastInboxSinceMs, seenEnvelopeIDs, deletedFriends, deletedMessages
     }
 
     init(from decoder: Decoder) throws {
@@ -559,6 +621,8 @@ extension ConsoleSocialStateSnapshot {
         self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
         self.lastInboxSinceMs = try c.decodeIfPresent(Int64.self, forKey: .lastInboxSinceMs)
         self.seenEnvelopeIDs = try c.decodeIfPresent([UUID].self, forKey: .seenEnvelopeIDs) ?? []
+        self.deletedFriends = try c.decodeIfPresent([String: Int64].self, forKey: .deletedFriends)
+        self.deletedMessages = try c.decodeIfPresent([String: Int64].self, forKey: .deletedMessages)
     }
 }
 

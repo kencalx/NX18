@@ -540,7 +540,9 @@ HLE_FORCE("_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE", "close 
     // Join the render thread first (it checks open every round and at most every 10 ms while waiting for the output): it may be inside exec(), which uses the renderer the SDK is about to free.
     // A fixed 20 ms sleep used to stand in for this, and a renderer reopened inside that window ran a second thread over the first one's blocks
     ar_t *a = NULL;
+    pthread_mutex_lock(&g_ar_mu);
     for (int i = 0; i < AR_MAX && !a; i++) if (g_ar[i].handle[0] == obj) a = &g_ar[i];
+    pthread_mutex_unlock(&g_ar_mu);
     if (a && a->render_tt) {   // open cleared under cq_mu: the render thread's pacing wait and an update's wait for queue space both see it
         pthread_mutex_lock(&a->cq_mu);
         atomic_store(&a->open, 0);
@@ -1423,8 +1425,14 @@ HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm", "renderer
         uint64_t c = atomic_fetch_add(&a->catchups, 1) + 1;
         if (c <= 3) LOG("audren: renderer %d: no frame rendered before update %llu, rendering a catch-up frame first (%llu so far)", ar_index(a), (unsigned long long)u, (unsigned long long)c);
         if (a->cq_tail - a->cq_head >= CQ) {   // queue full: wait for the render thread to play one (every 5 ms), so catch-up frames keep real time; at most 50 ms (an output that stopped)
-            struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 50000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
-            while (atomic_load(&a->open) && a->cq_tail - a->cq_head >= CQ && !pthread_cond_timedwait(&a->cq_cv, &a->cq_mu, &dl)) {}
+            uint64_t end_ns = now_ns() + 50000000ull;
+            while (atomic_load(&a->open) && a->cq_tail - a->cq_head >= CQ) {
+                uint64_t cur = now_ns();
+                if (cur >= end_ns) break;
+                uint64_t rem = end_ns - cur;
+                struct timespec rel = { (time_t)(rem / 1000000000ull), (long)(rem % 1000000000ull) };
+                if (pthread_cond_timedwait_relative_np(&a->cq_cv, &a->cq_mu, &rel) == ETIMEDOUT) break;
+            }
             // the wait released cq_mu: the render thread may have played the queue out and begun a fresh render, or another update rendered a catch-up; either ends first
             while (cqf && (a->fresh || a->busy)) pthread_cond_wait(&a->cq_cv, &a->cq_mu);
         }

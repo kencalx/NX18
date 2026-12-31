@@ -190,16 +190,32 @@ struct PlayBeamRecentGameIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        guard let uuid = UUID(uuidString: game.id),
-              let library = BeamDelegate.shared?.library,
-              library.games.contains(where: { $0.id == uuid }) else {
+        guard let uuid = UUID(uuidString: game.id) else {
             throw BeamShortcutError.gameNotFound
         }
-        let action = library.macApp(uuid) != nil ? "play" : "open"
-        if let url = URL(string: "nx18beam://\(action)/\(uuid.uuidString)") {
-            BeamDelegate.shared?.routeURL(url)
+        if let library = BeamDelegate.shared?.library {
+            guard library.games.contains(where: { $0.id == uuid }) else {
+                throw BeamShortcutError.gameNotFound
+            }
+            let action = library.macApp(uuid) != nil ? "play" : "open"
+            if let url = URL(string: "nx18beam://\(action)/\(uuid.uuidString)") {
+                BeamDelegate.shared?.routeURL(url)
+            }
+            return .result()
         }
-        return .result()
+        // Cold launch before LibraryView.onAppear sets BeamDelegate.library: queue URL via widget snapshot or direct play/open.
+        let queuedURL: URL?
+        if let snapGame = BeamWidgetStore.read()?.games.first(where: { $0.id.caseInsensitiveCompare(uuid.uuidString) == .orderedSame }),
+           let deep = snapGame.deepLinkURL {
+            queuedURL = deep
+        } else {
+            queuedURL = URL(string: "nx18beam://play/\(uuid.uuidString)")
+        }
+        if let queuedURL {
+            BeamDelegate.shared?.routeURL(queuedURL)
+            return .result()
+        }
+        throw BeamShortcutError.gameNotFound
     }
 }
 

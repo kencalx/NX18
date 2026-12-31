@@ -208,6 +208,14 @@ static const char *envdir(const char *var, const char *rel, char *buf, size_t n)
     snprintf(buf, n, "%s%s/%s", getenv("DM_ROOT") ?: getenv("HOME"), getenv("DM_ROOT") ? "" : "/dm-work", rel); return buf;
 }
 
+const char *dm_system_dir(char *buf, size_t n) {
+    const char *e = getenv("DM_SYSTEM_DIR");
+    if (e) return e;
+    const char *r = getenv("DM_ROOT"), *h = getenv("HOME");
+    snprintf(buf, n, "%s%s/run/platform/system", r && *r ? r : h && *h ? h : "/tmp", r && *r ? "" : "/dm-work");
+    return buf;
+}
+
 // Steps that end in a failed write: test injection DM_TEST_FS_FAILAT=<point>[:<count>][,...] -- in a save transaction, mountclone (clone the work directory at mount),
 // reclone (reclone after a refused commit), guestname (write the guest name after a rename), renameback (rename rollback) fail with ENOSPC for the first <count> times (default 1),
 // to check "no exit, committed version unchanged, next commit works" (tests/t_fs.c 6). Without the variable it costs one getenv
@@ -930,7 +938,15 @@ static void game_cvar_mount(const char *name) {
     for (char *c = path + strlen(root) + 1; (c = strchr(c, '/')); c++) { *c = 0; mkdir(path, 0755); *c = '/'; }   // the file's folders
     char part[1210]; snprintf(part, sizeof part, "%s.part", path);
     int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0 || write(fd, out, (size_t)n) != (ssize_t)n || close(fd) || rename(part, path)) { LOG("[RED] fs rom:%s: cannot write the cvar overlay (errno %d); the game reads its own cvars", file, errno); if (fd >= 0) unlink(part); return; }
+    int werr = 0;
+    if (fd < 0) werr = errno;
+    else {
+        if (write(fd, out, (size_t)n) != (ssize_t)n) werr = errno;
+        if (close(fd) && !werr) werr = errno;
+        if (!werr && rename(part, path)) werr = errno;
+        if (werr) unlink(part);
+    }
+    if (werr) { LOG("[RED] fs rom:%s: cannot write the cvar overlay (errno %d); the game reads its own cvars", file, werr); return; }
     char ov[sizeof g_mnt[0].overlay];
     if (snprintf(ov, sizeof ov, "%s%s%s", root, g_mnt[i].overlay[0] ? ":" : "", g_mnt[i].overlay) >= (int)sizeof ov) { LOG("[RED] fs rom:%s: overlay roots too long; the game reads its own cvars", file); return; }
     strlcpy(g_mnt[i].overlay, ov, sizeof g_mnt[i].overlay); strlcpy(g_cvar_root, root, sizeof g_cvar_root);

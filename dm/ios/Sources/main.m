@@ -152,8 +152,8 @@ static NSString *romfs_locate(NSString *prog) {   // prog: a game of several pro
     NSString *documentFolder = [doc stringByAppendingPathComponent:@"romfs"];
     if ([fm fileExistsAtPath:[documentFolder stringByAppendingPathComponent:@(DM_GAME_ROMFS_MARKER)]]) return documentFolder;
     if (slim ? romfs_image_complete(bundledImage) : bundledComplete) return bundledImage;
-    for (NSString *d in @[[doc stringByAppendingPathComponent:@"romfs"], [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"romfs"]])
-        if ([fm fileExistsAtPath:[d stringByAppendingPathComponent:@(DM_GAME_ROMFS_MARKER)]]) return d;   // only a directory containing the game profile's romfs_marker path counts (Mario: System/Resource, the resource size table)
+    NSString *bundledFolder = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"romfs"];
+    if ([fm fileExistsAtPath:[bundledFolder stringByAppendingPathComponent:@(DM_GAME_ROMFS_MARKER)]]) return bundledFolder;   // only a directory containing the game profile's romfs_marker path counts (Mario: System/Resource, the resource size table)
     return nil;
 }
 

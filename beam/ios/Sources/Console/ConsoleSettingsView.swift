@@ -221,7 +221,7 @@ struct ConsoleSettingsView: View {
             ]
         case .multiplayerLAN:
             return [
-                ("beamsync", "Beam Sync: \(beamLink.isSyncEnabled ? "On" : "Off")", "bolt.horizontal.fill", { beamLink.isSyncEnabled.toggle() }),
+                ("beamsync", "Beam Sync: \(beamLink.isSyncEnabled ? "On" : "Off")", "bolt.horizontal.fill", { beamLink.setSyncEnabled(!beamLink.isSyncEnabled) }),
                 ("pairqr", "Pair Mac QR", "qrcode.viewfinder", { onOpenBeamLinkQR?() }),
                 ("refreshmac", "Refresh Mac", "arrow.clockwise", {
                     if beamLink.isPaired { Task { await beamLink.fetchRemoteGames() } }
@@ -258,14 +258,29 @@ struct ConsoleSettingsView: View {
         }
     }
 
+    private var hasChildModalOpen: Bool {
+        showHelpSheet || showDiagnosticsForGame != nil || showP12PasswordSheet
+            || showVaultPicker || showResignShareSheet || offloadTargetGame != nil
+            || profileFlow.photoPicking || profileFlow.crop != nil
+            || profileFlow.nameEditing || profileFlow.folderPicking || profileFlow.question != nil
+    }
+
     private func handlePad(_ action: BeamPadAction) {
+        if hasChildModalOpen {
+            if action == .cancel {
+                if showHelpSheet { showHelpSheet = false }
+                else if showDiagnosticsForGame != nil { showDiagnosticsForGame = nil }
+                else if showP12PasswordSheet { showP12PasswordSheet = false }
+                else if showResignShareSheet { showResignShareSheet = false }
+                else if offloadTargetGame != nil { offloadTargetGame = nil }
+            }
+            return
+        }
         let cats = ConsoleSettingsCategory.allCases
         let actions = categoryControllerActions
         switch action {
         case .cancel:
-            if showHelpSheet { showHelpSheet = false }
-            else if showDiagnosticsForGame != nil { showDiagnosticsForGame = nil }
-            else { dismiss() }
+            dismiss()
         case .shoulderLeft:
             padActive = true
             let next = (focusedCatIdx - 1 + cats.count) % cats.count

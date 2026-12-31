@@ -716,6 +716,39 @@ private enum BeamLinkRemoteSecrets {
         Library.defaultFolder.appending(path: "beam_link_remote_secret.hex")
     }
 
+    private nonisolated static func writeRestrictedFallback(_ data: Data, to url: URL) {
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tmp = dir.appending(path: ".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
+        let fd = Darwin.open(tmp.path, O_CREAT | O_WRONLY | O_TRUNC, mode_t(0o600))
+        guard fd >= 0 else { return }
+        var ok = true
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var off = 0
+            while off < data.count {
+                let n = Darwin.write(fd, base.advanced(by: off), data.count - off)
+                if n > 0 {
+                    off += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    ok = false
+                    break
+                }
+            }
+        }
+        _ = Darwin.fchmod(fd, mode_t(0o600))
+        Darwin.close(fd)
+        if ok {
+            if Darwin.rename(tmp.path, url.path) != 0 {
+                try? FileManager.default.removeItem(at: tmp)
+            }
+        } else {
+            try? FileManager.default.removeItem(at: tmp)
+        }
+    }
+
     nonisolated static func loadOrCreateCloudSecret() -> String {
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
             return generateHexSecret()
@@ -732,6 +765,10 @@ private enum BeamLinkRemoteSecrets {
            let data = result as? Data,
            let str = String(data: data, encoding: .utf8),
            str.count >= 32 {
+            // Mirror Keychain secret to 0600 fallback so ad-hoc rebuilds retain continuity.
+            if !FileManager.default.fileExists(atPath: fallbackFileURL.path) {
+                writeRestrictedFallback(data, to: fallbackFileURL)
+            }
             return str
         }
         if let fallback = try? String(contentsOf: fallbackFileURL, encoding: .utf8)
@@ -742,6 +779,8 @@ private enum BeamLinkRemoteSecrets {
 
         let created = generateHexSecret()
         let encoded = Data(created.utf8)
+        // Always mirror to 0600 fallback file alongside Keychain so ad-hoc rebuilds preserve secret.
+        writeRestrictedFallback(encoded, to: fallbackFileURL)
         let delQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
@@ -751,11 +790,7 @@ private enum BeamLinkRemoteSecrets {
         var addQuery = delQuery
         addQuery[kSecValueData as String] = encoded
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        if SecItemAdd(addQuery as CFDictionary, nil) != errSecSuccess {
-            try? FileManager.default.createDirectory(at: fallbackFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? encoded.write(to: fallbackFileURL, options: .atomic)
-            _ = Darwin.chmod(fallbackFileURL.path, 0o600)
-        }
+        _ = SecItemAdd(addQuery as CFDictionary, nil)
         return created
     }
 
@@ -786,6 +821,10 @@ private enum BeamLinkRemoteSecrets {
         if SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
            let raw = result as? Data,
            let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: raw) {
+            // Mirror Ed25519 key to 0600 fallback so ad-hoc rebuilds retain relay host_owner identity.
+            if !FileManager.default.fileExists(atPath: signingKeyFallbackFileURL.path) {
+                writeRestrictedFallback(raw, to: signingKeyFallbackFileURL)
+            }
             return key
         }
         if let raw = try? Data(contentsOf: signingKeyFallbackFileURL),
@@ -795,6 +834,8 @@ private enum BeamLinkRemoteSecrets {
 
         let created = Curve25519.Signing.PrivateKey()
         let raw = created.rawRepresentation
+        // Always mirror to 0600 fallback file alongside Keychain so ad-hoc rebuilds retain host_owner.
+        writeRestrictedFallback(raw, to: signingKeyFallbackFileURL)
         let delQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
@@ -804,11 +845,7 @@ private enum BeamLinkRemoteSecrets {
         var addQuery = delQuery
         addQuery[kSecValueData as String] = raw
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        if SecItemAdd(addQuery as CFDictionary, nil) != errSecSuccess {
-            try? FileManager.default.createDirectory(at: signingKeyFallbackFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? raw.write(to: signingKeyFallbackFileURL, options: .atomic)
-            _ = Darwin.chmod(signingKeyFallbackFileURL.path, 0o600)
-        }
+        _ = SecItemAdd(addQuery as CFDictionary, nil)
         return created
     }
 
@@ -870,6 +907,8 @@ final class BeamLinkRelayHostAgent: @unchecked Sendable {
         let writeQueue: DispatchQueue
         private let closeLock = NSLock()
         private var closed = false
+        private var readSource: DispatchSourceRead?
+        private var readSuspended = false
 
         init(connID: UInt32, fd: Int32) {
             self.connID = connID
@@ -877,15 +916,49 @@ final class BeamLinkRelayHostAgent: @unchecked Sendable {
             self.writeQueue = DispatchQueue(label: "org.nx18.beam.link.relay.mux.\(connID)", qos: .userInitiated)
         }
 
-        func closeIfNeeded() {
-            let should = closeLock.withLock { () -> Bool in
+        func attachReadSource(_ source: DispatchSourceRead) -> Bool {
+            closeLock.withLock {
                 guard !closed else { return false }
-                closed = true
+                readSource = source
+                readSuspended = false
                 return true
             }
-            if should {
+        }
+
+        func suspendRead() {
+            closeLock.withLock {
+                guard !closed, !readSuspended, let src = readSource else { return }
+                readSuspended = true
+                src.suspend()
+            }
+        }
+
+        func resumeRead() {
+            closeLock.withLock {
+                guard !closed, readSuspended, let src = readSource else { return }
+                readSuspended = false
+                src.resume()
+            }
+        }
+
+        func closeIfNeeded() {
+            let (shouldClose, srcToCancel, needsResume) = closeLock.withLock { () -> (Bool, DispatchSourceRead?, Bool) in
+                guard !closed else { return (false, nil, false) }
+                closed = true
+                let src = readSource
+                readSource = nil
+                let wasSuspended = readSuspended
+                readSuspended = false
+                return (true, src, wasSuspended)
+            }
+            if shouldClose {
                 _ = Darwin.shutdown(fd, SHUT_RDWR)
-                Darwin.close(fd)
+                if let src = srcToCancel {
+                    if needsResume { src.resume() }
+                    src.cancel()
+                } else {
+                    Darwin.close(fd)
+                }
             }
         }
     }
@@ -1105,10 +1178,17 @@ final class BeamLinkRelayHostAgent: @unchecked Sendable {
                 }
             }
         case BeamLinkRelayMux.opClose:
-            let stream = lock.withLock { streams.removeValue(forKey: decoded.connID) }
+            let stream = lock.withLock { streams[decoded.connID] }
             guard let stream else { return }
+            _ = Darwin.shutdown(stream.fd, SHUT_RDWR)
+            _ = lock.withLock { () -> MuxStream? in
+                if streams[decoded.connID] === stream {
+                    return streams.removeValue(forKey: decoded.connID)
+                }
+                return nil
+            }
             stream.writeQueue.async {
-                _ = Darwin.shutdown(stream.fd, SHUT_WR)
+                stream.closeIfNeeded()
             }
         default:
             break
@@ -1148,43 +1228,52 @@ final class BeamLinkRelayHostAgent: @unchecked Sendable {
             ioQueue: ioQueue
         )
 
-        // Pump encrypted response bytes from sv[0] back to the relay WebSocket with natural kernel backpressure.
-        ioQueue.async { [weak self, weak wsTask] in
-            defer {
-                if let self {
-                    _ = self.lock.withLock { () -> MuxStream? in
-                        if self.streams[connID] === stream {
-                            return self.streams.removeValue(forKey: connID)
-                        }
-                        return nil
+        // Pump encrypted response bytes from sv[0] back to the relay WebSocket using a non-blocking
+        // DispatchSourceRead so ioQueue threads are never tied up in DispatchSemaphore.wait().
+        let src = DispatchSource.makeReadSource(fileDescriptor: stream.fd, queue: ioQueue)
+        src.setCancelHandler {
+            Darwin.close(stream.fd)
+        }
+        let finishStream: @Sendable () -> Void = { [weak self, weak wsTask] in
+            if let self {
+                _ = self.lock.withLock { () -> MuxStream? in
+                    if self.streams[connID] === stream {
+                        return self.streams.removeValue(forKey: connID)
                     }
+                    return nil
                 }
-                stream.closeIfNeeded()
-                wsTask?.send(.data(BeamLinkRelayMux.encodeControl(op: BeamLinkRelayMux.opClose, connID: connID))) { _ in }
             }
-
+            stream.closeIfNeeded()
+            wsTask?.send(.data(BeamLinkRelayMux.encodeControl(op: BeamLinkRelayMux.opClose, connID: connID))) { _ in }
+        }
+        src.setEventHandler { [weak wsTask] in
             var buf = [UInt8](repeating: 0, count: 65_556)
-            while true {
-                let n = Darwin.recv(stream.fd, &buf, buf.count, 0)
-                if n > 0 {
-                    guard let wsTask else { return }
-                    let frame = BeamLinkRelayMux.encodeData(connID: connID, payload: Data(buf[0..<n]))
-                    let sem = DispatchSemaphore(value: 0)
-                    final class SendFlag: @unchecked Sendable { var ok = false }
-                    let flag = SendFlag()
-                    wsTask.send(.data(frame)) { err in
-                        flag.ok = (err == nil)
-                        sem.signal()
-                    }
-                    sem.wait()
-                    if !flag.ok { return }
-                } else if n < 0 && errno == EINTR {
-                    continue
-                } else {
+            let n = Darwin.recv(stream.fd, &buf, buf.count, MSG_DONTWAIT)
+            if n > 0 {
+                guard let wsTask else {
+                    finishStream()
                     return
                 }
+                stream.suspendRead()
+                let frame = BeamLinkRelayMux.encodeData(connID: connID, payload: Data(buf[0..<n]))
+                wsTask.send(.data(frame)) { err in
+                    if err != nil {
+                        finishStream()
+                    } else {
+                        stream.resumeRead()
+                    }
+                }
+            } else if n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                return
+            } else {
+                finishStream()
             }
         }
+        guard stream.attachReadSource(src) else {
+            src.cancel()
+            return
+        }
+        src.resume()
     }
 }
 
@@ -1219,6 +1308,7 @@ final class BeamLinkRemoteCoordinator {
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var isPublishingDirectory = false
     @ObservationIgnored private var pendingDirectoryPublish = false
+    @ObservationIgnored private var directorySyncTask: Task<Void, Never>?
     @ObservationIgnored private var localHTTPPort: UInt16 = 0
     @ObservationIgnored private var serviceName: String = "NX 18 Beam"
     @ObservationIgnored private var secretsProvider: (@Sendable () -> [String]) = { [] }
@@ -1268,6 +1358,18 @@ final class BeamLinkRemoteCoordinator {
         self.hostID = hostID ?? BeamLinkRemoteSecrets.loadOrCreateHostID()
         self.cloudSecret = cloudSecret ?? BeamLinkRemoteSecrets.loadOrCreateCloudSecret()
         self.hostSigningKey = signingKey ?? BeamLinkRemoteSecrets.loadOrCreateHostSigningKey()
+    }
+
+    deinit {
+        refreshTask?.cancel()
+        directorySyncTask?.cancel()
+        relayAgent?.stop()
+        if let src = acceptSource {
+            src.cancel()
+        } else if listenFD >= 0 {
+            Darwin.close(listenFD)
+        }
+        activeFDs.shutdownAll()
     }
 
     var publicEndpointString: String? {
@@ -1349,7 +1451,9 @@ final class BeamLinkRemoteCoordinator {
                 Darwin.getsockname(fd, sa, &boundLen)
             }
         }) == 0 else {
+            let errNo = errno
             Darwin.close(fd)
+            natStatus = .unavailable(reason: "Could not inspect remote listener socket (errno \(errNo))")
             return
         }
         let actualPort = UInt16(bigEndian: bound.sin6_port)
@@ -1357,7 +1461,9 @@ final class BeamLinkRemoteCoordinator {
         let flags = fcntl(fd, F_GETFL, 0)
         if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
         guard Darwin.listen(fd, 32) == 0 else {
+            let errNo = errno
             Darwin.close(fd)
+            natStatus = .unavailable(reason: "Could not listen on remote TCP port (errno \(errNo))")
             return
         }
 
@@ -1453,6 +1559,8 @@ final class BeamLinkRemoteCoordinator {
     func stop() {
         refreshTask?.cancel()
         refreshTask = nil
+        directorySyncTask?.cancel()
+        directorySyncTask = nil
 
         if let agent = relayAgent {
             relayAgent = nil
@@ -1569,7 +1677,8 @@ final class BeamLinkRemoteCoordinator {
     }
 
     private func scheduleDirectorySync() {
-        Task { [weak self] in
+        directorySyncTask?.cancel()
+        directorySyncTask = Task { [weak self] in
             await self?.publishDirectoryNow()
         }
     }
@@ -1647,6 +1756,7 @@ final class BeamLinkRemoteCoordinator {
                     record["hostsJSON"] = jsonStr as CKRecordValue
                     record["updatedAt"] = Date() as CKRecordValue
                     _ = try await db.save(record)
+                    guard isRunning, !Task.isCancelled else { return }
                     cloudSyncActive = true
                     lastSyncAt = .now
                 }
@@ -1757,6 +1867,15 @@ final class BeamLinkRemoteCoordinator {
                 return
             }
 
+            // Clear SO_RCVTIMEO on upgraded long-lived /api/v1/stream/tunnel sockets so idle
+            // bidirectional tunnels don't drop after 60 s.
+            if let reqLineEnd = initialBuf.range(of: crlf),
+               let reqLine = String(data: initialBuf[..<reqLineEnd.lowerBound], encoding: .utf8),
+               reqLine.contains("/api/v1/stream/tunnel") {
+                var noTimeout = timeval(tv_sec: 0, tv_usec: 0)
+                _ = setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &noTimeout, socklen_t(MemoryLayout<timeval>.size))
+            }
+
             guard let localFD = connectLoopback(port: localHTTPPort) else {
                 let err = BeamLinkHTTP.errorResponse(status: 503, message: "Local Beam Link server unavailable")
                 _ = session.writePlaintext(fd: clientFD, data: err)
@@ -1796,7 +1915,7 @@ final class BeamLinkRemoteCoordinator {
                     break
                 }
             }
-            _ = Darwin.shutdown(clientFD, SHUT_WR)
+            _ = Darwin.shutdown(clientFD, SHUT_RDWR)
             group.wait()
         }
     }

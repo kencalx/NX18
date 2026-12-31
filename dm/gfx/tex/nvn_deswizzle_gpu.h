@@ -15,12 +15,6 @@ int nvn_deswz_gpu_direct_rid_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4Argume
                                 id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off,
                                 const nvn_texdesc *d, unsigned level, MTLResourceID uint_view_rid,
                                 NSUInteger view_levels, NSUInteger view_layers);
-int nvn_deswz_gpu_direct_b_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table, int *bound,
-                              id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off,
-                              const nvn_texdesc *d, unsigned level, id<MTLTexture> uint_view);
-int nvn_deswz_gpu_direct_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table,
-                            id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off,
-                            const nvn_texdesc *d, unsigned level, id<MTLTexture> uint_view);
 int nvn_deswz_gpu_encode_b_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table, int *bound,
                               id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off,
                               const nvn_texdesc *d, unsigned level, unsigned layer,

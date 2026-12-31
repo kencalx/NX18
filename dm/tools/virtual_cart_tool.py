@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import fnmatch
+import gzip
 import json
 import os
 import re
@@ -224,7 +225,7 @@ def build_runtime_profile_json(profile_dir: Path, title_id: str) -> dict[str, An
         "schema": MANIFEST_SCHEMA,
         "title_id": norm_tid or keys.get("title_id", "").upper(),
         "name": keys.get("name", ""),
-        "graphics_api": keys.get("graphics_api", ""),
+        "graphics_api": "nvn",
         "depth_mode": keys.get("depth_mode", ""),
         "romfs_marker": keys.get("romfs_marker", ""),
         "modules": keys.get("modules", "").split() if keys.get("modules") else [],
@@ -599,6 +600,7 @@ def stage_nx18_tree(
     chain: str,
     default_version: str,
     versions: dict[str, dict[str, Any]],
+    preserve_versions: dict[str, dict[str, Any]] | None = None,
     media_sources: dict[str, Path] | None = None,
     media_dir: Path | None = None,
     cheats_dir: Path | None = None,
@@ -639,6 +641,10 @@ def stage_nx18_tree(
 
         # 3. versions/v<N>/
         manifest_versions: dict[str, dict[str, Any]] = {}
+        if preserve_versions:
+            for prev_tag, prev_entry in sorted(preserve_versions.items()):
+                if prev_tag not in versions and isinstance(prev_entry, dict):
+                    manifest_versions[prev_tag] = dict(prev_entry)
         for ver_tag, spec in sorted(versions.items()):
             ver_out = tmp_dir / "versions" / ver_tag
             ver_out.mkdir(parents=True, exist_ok=True)
@@ -1328,20 +1334,9 @@ def _cmd_build_playable_cart_impl(args: argparse.Namespace, source: Path, out_nx
     ):
         ios_launcher_cand = work_dir / "app" / "launcher_ios.json"
         ios_launcher_cand.parent.mkdir(parents=True, exist_ok=True)
-        gfx_api = "nvn"
-        if profile_dir is not None and (profile_dir / "game.tsv").is_file():
-            try:
-                for _ln in (profile_dir / "game.tsv").read_text(encoding="utf-8", errors="replace").splitlines():
-                    if _ln.startswith("graphics_api\t"):
-                        _val = _ln.split("\t", 1)[1].strip()
-                        if _val:
-                            gfx_api = _val
-                        break
-            except OSError:
-                pass
         ios_settings_env = dict(
             os.environ,
-            GFXAPI=gfx_api,
+            GFXAPI="nvn",
             SETTINGS_PLATFORM="ios",
             DM_LANG="en-US",
         )
@@ -1389,12 +1384,15 @@ def _cmd_build_playable_cart_impl(args: argparse.Namespace, source: Path, out_nx
     nx18_stage_dir = nx18_stage_root / "nx18"
     prev_extract_root = work_dir / "nx18_prev_sigs"
     try:
-        # Preserve existing multi-team signatures for resolved_tag when rebuilding an existing .nx
+        # Preserve existing multi-team signatures for resolved_tag and metadata for any
+        # other versions already stored inside an existing multi-version .nx archive.
         prev_sigs_dir: Path | None = None
         prev_ios_sigs: dict[str, dict[str, Any]] = {}
+        prev_other_versions: dict[str, dict[str, Any]] = {}
         if out_nx.is_file():
             shutil.rmtree(prev_extract_root, ignore_errors=True)
             prev_extract_root.mkdir(parents=True, exist_ok=True)
+            prev_manifest: dict[str, Any] | None = None
             rp = subprocess.run(
                 [str(nx18_fast), "extract-playable", str(out_nx), "--out-dir", str(prev_extract_root), "--version", resolved_tag],
                 capture_output=True,
@@ -1409,12 +1407,26 @@ def _cmd_build_playable_cart_impl(args: argparse.Namespace, source: Path, out_nx
                 cand_man = prev_nx18 / "manifest.json"
                 if cand_man.is_file():
                     try:
-                        pm = json.loads(cand_man.read_text(encoding="utf-8"))
-                        pv = (pm.get("versions") or {}).get(resolved_tag) or {}
-                        if isinstance(pv.get("ios_signatures"), dict):
-                            prev_ios_sigs = dict(pv["ios_signatures"])
+                        prev_manifest = json.loads(cand_man.read_text(encoding="utf-8"))
                     except (OSError, ValueError):
-                        pass
+                        prev_manifest = None
+            if prev_manifest is None:
+                try:
+                    prev_inspect = _inspect_nx(nx18_fast, out_nx)
+                    prev_manifest = _extract_playable_manifest(
+                        nx18_fast, out_nx, prev_inspect, prev_extract_root
+                    )
+                except Exception:
+                    prev_manifest = None
+            if isinstance(prev_manifest, dict):
+                prev_vers = prev_manifest.get("versions")
+                if isinstance(prev_vers, dict):
+                    pv = prev_vers.get(resolved_tag)
+                    if isinstance(pv, dict) and isinstance(pv.get("ios_signatures"), dict):
+                        prev_ios_sigs = dict(pv["ios_signatures"])
+                    for k, v in prev_vers.items():
+                        if k != resolved_tag and isinstance(v, dict):
+                            prev_other_versions[str(k)] = dict(v)
 
         stage_nx18_tree(
             nx18_stage_dir,
@@ -1437,6 +1449,7 @@ def _cmd_build_playable_cart_impl(args: argparse.Namespace, source: Path, out_nx
                     "ios_signatures": prev_ios_sigs,
                 }
             },
+            preserve_versions=prev_other_versions or None,
             media_sources=media_sources,
             cheats_dir=cheats_dir,
         )
@@ -1676,6 +1689,23 @@ def _run_self_heal_mac(args: argparse.Namespace, reporter: Reporter, reason: str
     return 0
 
 
+def _resolve_pso_manifest_for_offline(prof_dir: Path, work_dir: Path) -> Path | None:
+    """Unpack pso_manifest.tsv.gz to a plain .tsv when a profile ships only the gzipped manifest.
+
+    pso_offline.py defaults to pso_manifest.tsv without a .gz fallback, and its compute/mesh
+    readers expect raw UTF-8 text rather than gzip bytes (matching dm/ios/tools/build_ipa.sh).
+    """
+    plain = prof_dir / "pso_manifest.tsv"
+    gz = prof_dir / "pso_manifest.tsv.gz"
+    if plain.is_file() or not gz.is_file():
+        return None
+    unpacked = work_dir / "pso" / "pso_manifest.tsv"
+    unpacked.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(gz, "rb") as src, unpacked.open("wb") as dst:
+        shutil.copyfileobj(src, dst)
+    return unpacked
+
+
 def cmd_load_mac(args: argparse.Namespace) -> int:
     import game as gamemod
     import pack_nx  # pyright: ignore[reportMissingImports]
@@ -1824,10 +1854,12 @@ def cmd_load_mac(args: argparse.Namespace) -> int:
     src_font = Path(os.environ.get("STD_FONT") or "/System/Library/Fonts/Supplemental/Arial Unicode.ttf")
     shared_cache.ensure_fonts(font_dir, src_font, py=sys.executable)
 
-    # Optional offline PSO archive when profile carries pair/manifest tables
+    # Optional offline PSO archive when profile carries pair/manifest tables (.tsv or .tsv.gz)
     pso_dir: Path | None = None
     if (prof_dir / "shader_pairs.tsv").is_file() and (
-        (prof_dir / "pso_manifest.tsv").is_file() or (prof_dir / "pso_pairs.tsv").is_file()
+        (prof_dir / "pso_manifest.tsv").is_file()
+        or (prof_dir / "pso_manifest.tsv.gz").is_file()
+        or (prof_dir / "pso_pairs.tsv").is_file()
     ):
         reporter.progress(2, "Prepare runtime", "offline PSO archive", 0.8)
         try:
@@ -1849,6 +1881,9 @@ def cmd_load_mac(args: argparse.Namespace) -> int:
                 "--platform",
                 "macos",
             ]
+            unpacked_manifest = _resolve_pso_manifest_for_offline(prof_dir, work_dir)
+            if unpacked_manifest is not None:
+                pso_cmd.extend(["--manifest", str(unpacked_manifest)])
             pr = subprocess.run(pso_cmd, env=env, capture_output=True, text=True, errors="replace")
             if pr.returncode == 0 and any(pso_out.glob("*.mtl4a")):
                 pso_dir = pso_out
@@ -1875,7 +1910,7 @@ def cmd_load_mac(args: argparse.Namespace) -> int:
             ],
             env=dict(
                 env,
-                GFXAPI=g.get("graphics_api", "nvn"),
+                GFXAPI="nvn",
                 SETTINGS_PLATFORM="mac",
                 DM_LANG="en-US",
             ),

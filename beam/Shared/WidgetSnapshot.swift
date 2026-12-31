@@ -104,6 +104,10 @@ enum BeamWidgetStore {
         guard let raw = Bundle.main.object(forInfoDictionaryKey: "NX18AppGroup") as? String else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.hasPrefix("."), !trimmed.contains("$(") else { return nil }
+        // Reject unprefixed "org.nx18.beam" produced when DEVELOPMENT_TEAM is empty (no TeamIdentifierPrefix).
+        let hasGroupPrefix = trimmed.hasPrefix("group.")
+        let hasTeamPrefix = trimmed.range(of: #"^[A-Z0-9]{10}\."#, options: .regularExpression) != nil
+        guard hasGroupPrefix || hasTeamPrefix else { return nil }
         return trimmed
     }
 
@@ -122,7 +126,7 @@ enum BeamWidgetStore {
     }
 
     /// Shared storage directory inside the macOS App Group container (accessible to both Beam and sandboxed BeamWidget),
-    /// falling back to Application Support for unsigned/test builds.
+    /// falling back to a consistent Group Containers / Application Support path for unsigned/test builds.
     static func directory() -> URL {
         if let group = appGroupID {
             if let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) {
@@ -130,7 +134,11 @@ enum BeamWidgetStore {
             }
             warnFallbackOnce("containerURL returned nil for '\(group)'")
         } else {
-            warnFallbackOnce("NX18AppGroup missing or unexpanded")
+            // Try standard group.org.nx18.beam if signed with a group container, else fall back cleanly.
+            if let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.org.nx18.beam") {
+                return container.appending(path: folderName, directoryHint: .isDirectory)
+            }
+            warnFallbackOnce("NX18AppGroup missing, unexpanded, or missing TeamIdentifierPrefix")
         }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support", directoryHint: .isDirectory)

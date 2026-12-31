@@ -275,7 +275,7 @@ struct HomeGameInvitePopover: View {
                     .buttonStyle(NX18PressStyle())
                     Spacer()
                 }
-                if showQR, let img = makeQRCode(url.absoluteString) {
+                if showQR, let img = BeamQRCodeRenderer.image(for: url.absoluteString) {
                     Image(nsImage: img)
                         .interpolation(.none)
                         .resizable()
@@ -302,16 +302,31 @@ struct HomeGameInvitePopover: View {
             overrideMode = settings.multiplayerOverride(for: titleID)
         }
     }
+}
 
-    private func makeQRCode(_ string: String) -> NSImage? {
+/// Shared QR code renderer with a single `CIContext` and bounded `NSCache` so SwiftUI redraws never re-encode QRs.
+@MainActor
+enum BeamQRCodeRenderer {
+    private static let context = CIContext()
+    private static let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 32
+        return c
+    }()
+
+    static func image(for string: String) -> NSImage? {
+        let key = string as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit
+        }
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(string.utf8)
         filter.correctionLevel = "M"
         guard let out = filter.outputImage else { return nil }
         let scaled = out.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        let rep = NSCIImageRep(ciImage: scaled)
-        let img = NSImage(size: rep.size)
-        img.addRepresentation(rep)
+        guard let cg = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        let img = NSImage(cgImage: cg, size: NSSize(width: scaled.extent.width, height: scaled.extent.height))
+        cache.setObject(img, forKey: key)
         return img
     }
 }
@@ -385,10 +400,20 @@ struct FriendsView: View {
             consumeRequestedConversation()
         }
         .task {
+            let folder = ProfileSetup.connectedFolder()
             let p = await Task.detached(priority: .utility) {
-                BeamProfile.load(nx18: Album.nx18Folder(chosen: nil))
+                BeamProfile.load(nx18: folder)
             }.value
             myProfile = p
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NX18Profile.changed)) { _ in
+            let folder = ProfileSetup.connectedFolder()
+            Task {
+                let p = await Task.detached(priority: .utility) {
+                    BeamProfile.load(nx18: folder)
+                }.value
+                myProfile = p
+            }
         }
         .onChange(of: selectedCode) { _, code in
             if let code { social.markConversationRead(friendCode: code) }
@@ -463,7 +488,7 @@ struct FriendsView: View {
                             .background(Capsule().fill(Color.green))
                     }
                     .buttonStyle(NX18PressStyle())
-                    Button { voice.leaveCall() } label: {
+                    Button { voice.declineIncomingCall() } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(GateColor.text)
@@ -1088,7 +1113,7 @@ struct FriendsView: View {
             Text("Scan to Add Friend")
                 .nxFont(.headline, weight: .bold)
                 .foregroundStyle(GateColor.text)
-            if let url = social.myFriendLink(), let img = makeQRCode(url.absoluteString) {
+            if let url = social.myFriendLink(), let img = BeamQRCodeRenderer.image(for: url.absoluteString) {
                 Image(nsImage: img)
                     .interpolation(.none)
                     .resizable()
@@ -1254,6 +1279,10 @@ struct FriendsView: View {
         switch payload {
         case .friend(let code, let name, let pk, let ek):
             if let pk, let ek, !pk.isEmpty, !ek.isEmpty {
+                guard SocialCrypto.verifyKeyMatchesFriendCode(signingPublicKeyBase64: pk, friendCode: code),
+                      let ekData = Data(base64Encoded: ek), ekData.count == 32 else {
+                    return
+                }
                 let parsed = ParsedFriendLink(
                     friendCode: code,
                     displayName: name ?? "Player",
@@ -1267,7 +1296,19 @@ struct FriendsView: View {
         case .roomJoin(let url):
             joinInvite(url)
         case .beamLink(let url):
-            NSWorkspace.shared.open(url)
+            let scheme = url.scheme?.lowercased()
+            if scheme == "nx18beam" || scheme == "nx18link" {
+                BeamDelegate.shared?.routeURL(url)
+            } else {
+                let alert = NSAlert()
+                alert.messageText = "Open scanned link in browser?"
+                alert.informativeText = url.absoluteString
+                alert.addButton(withTitle: "Open")
+                alert.addButton(withTitle: "Cancel")
+                if alert.runModal() == .alertFirstButtonReturn {
+                    NSWorkspace.shared.open(url)
+                }
+            }
         case .unknown:
             break
         }
@@ -1298,7 +1339,7 @@ struct FriendsView: View {
             titleID: titleID,
             mode: mode,
             preferApplePeerToPeer: p2p,
-            zeroTierNetworkID: mode == .zerotier ? settings.zeroTierNetworkID : nil,
+            zeroTierNetworkID: mode == .zerotier ? settings.sanitizedZeroTierNetworkID : nil,
             peerHint: settings.ldnPeerHints,
             hostName: social.identity.displayName
         )
@@ -1308,15 +1349,7 @@ struct FriendsView: View {
 
     private func joinInvite(_ url: URL) {
         guard let invite = BeamMultiplayerInvite.parse(url) else { return }
-        if invite.mode == .zerotier, let net = invite.zeroTierNetworkID, !settings.isZeroTierNetworkIDValid {
-            settings.zeroTierNetworkID = net
-        }
-        if let match = library.games.first(where: { $0.identity?.titleId.uppercased() == invite.titleID }) {
-            library.openPage(match.id)
-            if library.macApp(match.id) != nil {
-                library.play(match.id, multiplayerOverride: invite.launchOverride)
-            }
-        }
+        library.joinMultiplayerInvite(invite)
     }
 
     private func consumeRequestedConversation() {
@@ -1324,17 +1357,5 @@ struct FriendsView: View {
         social.requestedConversationCode = nil
         selectedCode = code
         social.markConversationRead(friendCode: code)
-    }
-
-    private func makeQRCode(_ string: String) -> NSImage? {
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data(string.utf8)
-        filter.correctionLevel = "M"
-        guard let out = filter.outputImage else { return nil }
-        let scaled = out.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        let rep = NSCIImageRep(ciImage: scaled)
-        let img = NSImage(size: rep.size)
-        img.addRepresentation(rep)
-        return img
     }
 }

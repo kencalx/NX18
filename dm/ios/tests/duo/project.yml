@@ -22,6 +22,7 @@ targets:
       - path: ../../Sources/LauncherFocus.swift          # the Gate's focus model, shared with the Mac
       - path: ../../Sources/LauncherPanel.swift        # the Gate's system menu: the slab, preset chips, quick tiles, doors and pages (gate-ui A9a-2b)
       - path: ../../Sources/NX18Look.swift             # the light look's tokens and the Appearance choice (gate-ui §11a, G20)
+      - path: ../../Sources/NX18GameContext.swift      # per-game runtime/Gate context (Beam multi-game & standalone fallback)
       - path: ../../Sources/NX18Card.swift             # the NX 18 card under the mark (§20)
       - path: ../../Sources/NX18Glass.swift            # glass as an accent: the hero buttons and the card's rim, and the fallbacks (gate-ui §11)
       - path: ../../Sources/NX18Welcome.swift          # the first-start acknowledgement (§21.2a)

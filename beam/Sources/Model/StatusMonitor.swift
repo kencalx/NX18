@@ -154,7 +154,9 @@ private struct StatusMonitorModifier: ViewModifier {
 
     private static var isRunningTests: Bool {
         let env = ProcessInfo.processInfo.environment
-        return env["XCTestConfigurationFilePath"] != nil || env["XCInjectBundleInto"] != nil
+        return env["XCTestConfigurationFilePath"] != nil
+            || env["XCTestBundlePath"] != nil
+            || env["XCInjectBundleInto"] != nil
     }
 
     func body(content: Content) -> some View {

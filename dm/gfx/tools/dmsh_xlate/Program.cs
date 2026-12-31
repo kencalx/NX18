@@ -103,7 +103,7 @@ static partial class SwshXlate   // partial: the build adds SourceSha (dmsh_xlat
                 int b = w * 4;
                 if (b % 8 != 0) continue;
                 if (image && b >= ImgBase && b < ImgBase + 8 * ImgSlots) return (b - ImgBase) / 8;
-                if (!image && b >= TexBase && b < ImgBase) return (b - TexBase) / 8;
+                if (!image && b >= TexBase && b < SepTexBase) return (b - TexBase) / 8;
                 if (!image && b >= SepTexBase && b < SampBase) return SepTexSlot0 + (b - SepTexBase) / 8;
             }
             return -1;
@@ -117,12 +117,12 @@ static partial class SwshXlate   // partial: the build adds SourceSha (dmsh_xlat
                 if (_imageTypes != null && _imageTypes.TryGetValue(handle, out SamplerType it)) { Notes.Add($"texture handle {handle:X} is image slot {islot}: type {it} from the shader's image instructions"); return it; }
                 ImageQueryGuessed = true;
             }
-            if (t == null && slot >= 0 && islot < 0)
+            if (t == null && slot >= 0)
             {
                 if (_textureTypes != null && _textureTypes.TryGetValue(slot, out SamplerType tt)) { Notes.Add($"texture handle {handle:X} is texture slot {slot}: type {tt} from the shader's other instructions"); return tt; }
                 _guessedHandles.Add(handle);
             }
-            if (t == null) { Notes.Add(islot >= 0 && slot < 0 ? $"texture handle {handle:X} (constant buffer {cbufSlot}, image slot {islot}) has no type in the answer table, using 2D" : $"texture handle {handle:X} (constant buffer {cbufSlot}, slot {slot}) has no type in the answer table, using 2D"); return SamplerType.Texture2D; }
+            if (t == null) { Notes.Add(islot >= 0 ? $"texture handle {handle:X} (constant buffer {cbufSlot}, slot {slot}, image slot {islot}) has no type in the answer table, using 2D" : $"texture handle {handle:X} (constant buffer {cbufSlot}, slot {slot}) has no type in the answer table, using 2D"); return SamplerType.Texture2D; }
             return t switch
             {
                 "1d" => SamplerType.Texture1D, "1darray" => SamplerType.Texture1D | SamplerType.Array,

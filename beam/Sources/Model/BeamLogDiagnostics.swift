@@ -110,7 +110,12 @@ enum BeamLogDiagnostics {
         let psoURL = tid.isEmpty ? nil : URL.applicationSupportDirectory.appending(path: "nxnative/\(tid)/pso_user.tsv")
         let psoText = psoURL.flatMap { try? String(contentsOf: $0, encoding: .utf8) }
 
-        guard let logURL = logCandidates.first(where: { fm.fileExists(atPath: $0.path) }),
+        let existingLogs: [(url: URL, mtime: Date)] = logCandidates.compactMap { url in
+            guard fm.fileExists(atPath: url.path) else { return nil }
+            let mtime = (try? fm.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? .distantPast
+            return (url, mtime)
+        }
+        guard let logURL = existingLogs.max(by: { $0.mtime < $1.mtime })?.url,
               let logText = readTailString(at: logURL, maxBytes: maxLogBytes) else {
             var empty = parseLog("", psoText: psoText)
             empty.hasLogFile = false

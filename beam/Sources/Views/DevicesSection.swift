@@ -10,6 +10,7 @@ struct DevicesSection: View {
     @State private var deviceID: String?
     @State private var guideFor: URL?
     @State private var supportsSeparateRomFS = false
+    @State private var teams: [XcodeTeam] = []
 
     private struct SeparateKey: Equatable {
         let folder: URL
@@ -64,6 +65,10 @@ struct DevicesSection: View {
             }
         }
         .task(id: gameID) { await library.refreshDevicePresence(minAge: 5); await library.loadSigning() }
+        .task(id: library.statusRevision) {
+            let loaded = await Task.detached(priority: .userInitiated) { XcodeTeam.inXcode() }.value
+            if !Task.isCancelled { teams = loaded }
+        }
         .task(id: SeparateKey(folder: settings.nx18Folder, rev: supportsSeparateRomFS ? 0 : library.statusRevision)) {
             let checkout = settings.checkout
             supportsSeparateRomFS = await Task.detached(priority: .userInitiated) { checkout.knows("--romfs") }.value
@@ -74,8 +79,6 @@ struct DevicesSection: View {
     }
 
     @ViewBuilder private var installRow: some View {
-        let _ = library.statusRevision
-        let teams = XcodeTeam.inXcode()
         let cert = library.certificateSigner()
         if teams.isEmpty && cert == nil {
             Label("Add your Apple account in Xcode > Settings > Apple Accounts to install from Beam. Beam never asks for your password.", systemImage: "person.crop.circle.badge.exclamationmark")
@@ -189,12 +192,19 @@ private struct BeamSingleAppCard: View {
     let game: LibraryGame
     let chosenDevice: DeviceInfo?
     @Binding var deviceID: String?
+    @State private var hasIOSBuild = false
+
+    private struct IOSBuildKey: Equatable {
+        let gameID: UUID
+        let lastBuildDate: Date?
+        let lastIOSBuildDate: Date?
+        let revision: UInt64
+        let buildSpace: URL?
+    }
 
     var body: some View {
-        let _ = library.statusRevision
         let mgr = IOSWidgetManager.shared
         let link = BeamLinkServer.shared
-        let hasIOSBuild = BeamIOSInstaller.hasIOSBuild(for: game, settings: settings, installs: library.installs)
         let isBusy = (library.jobs[game.id]?.isActive ?? false) || mgr.isWorking
 
         GroupBox {
@@ -278,7 +288,7 @@ private struct BeamSingleAppCard: View {
                     let signedTeams = VirtualCartManager.shared.inspections[game.id]?.signedTeamIDs ?? []
                     if !signedTeams.isEmpty {
                         Label(
-                            "Virtual Cart (.nx) stamped with iOS signature (\(signedTeams.joined(separator: ", "))) — ready for direct USB push or wireless Beam Link transfer.",
+                            "Virtual Cart (.nx) stamped with iOS signature — ready for direct USB push or wireless Beam Link transfer.",
                             systemImage: "checkmark.seal.fill"
                         )
                         .font(.caption)
@@ -301,6 +311,23 @@ private struct BeamSingleAppCard: View {
                 }
             }
             .padding(8)
+        }
+        .task(id: IOSBuildKey(
+            gameID: game.id,
+            lastBuildDate: game.lastBuild?.date,
+            lastIOSBuildDate: game.lastIOSBuild?.date,
+            revision: library.statusRevision,
+            buildSpace: settings.buildSpace
+        )) {
+            let gameSnapshot = game
+            let buildSpace = settings.buildSpace
+            let installs = library.installs
+            let built = await Task.detached(priority: .userInitiated) {
+                BeamIOSInstaller.hasIOSBuildSync(game: gameSnapshot, buildSpace: buildSpace, installs: installs)
+            }.value
+            if !Task.isCancelled {
+                hasIOSBuild = built
+            }
         }
     }
 }

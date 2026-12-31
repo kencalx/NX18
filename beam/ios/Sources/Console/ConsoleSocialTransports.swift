@@ -200,16 +200,23 @@ final class ConsoleCloudKitSocialTransport: @unchecked Sendable {
         return out
     }
 
-    func mirrorFriendsToPrivateDB(_ friends: [ConsoleFriendRecord]) async {
+    func mirrorFriendsToPrivateDB(_ friends: [ConsoleFriendRecord], deletedFriendCodes: [String] = []) async {
         guard let privateDB else { return }
         let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
+        let liveCodes = Set(friends.map { $0.friendCode.uppercased() })
         for f in friends {
-            let recID = CKRecord.ID(recordName: f.friendCode)
+            let recID = CKRecord.ID(recordName: f.friendCode.uppercased())
             let rec = (try? await privateDB.record(for: recID)) ?? CKRecord(recordType: Self.privateFriendRecordType, recordID: recID)
             if let data = try? enc.encode(f), let s = String(data: data, encoding: .utf8) {
                 rec["json"] = s as CKRecordValue
                 _ = try? await privateDB.save(rec)
             }
+        }
+        for rawCode in deletedFriendCodes {
+            let code = rawCode.uppercased()
+            guard !liveCodes.contains(code) else { continue }
+            let recID = CKRecord.ID(recordName: code)
+            _ = try? await privateDB.deleteRecord(withID: recID)
         }
     }
 
@@ -324,9 +331,13 @@ final class ConsoleP2PSocialTransport: @unchecked Sendable {
             var map: [String: NWEndpoint] = [:]
             for r in results {
                 guard case .bonjour(let txt) = r.metadata,
-                      let fc = txt["fc"], ConsoleSocialCrypto.isValidFriendCode(fc),
+                      let rawFC = txt["fc"],
+                      let fc = ConsoleSocialCrypto.normalizeFriendCode(rawFC),
                       fc != ownCode,
-                      let pk = txt["pk"], let ek = txt["ek"] else { continue }
+                      let pk = txt["pk"], let ek = txt["ek"],
+                      let pkData = Data(base64Encoded: pk), pkData.count == 32,
+                      let ekData = Data(base64Encoded: ek), ekData.count == 32,
+                      ConsoleSocialCrypto.deriveFriendCode(signingPublicKey: pkData) == fc else { continue }
                 map[fc] = r.endpoint
                 peers.append(ConsoleDiscoveredSocialPeer(
                     friendCode: fc,

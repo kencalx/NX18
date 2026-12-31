@@ -11,6 +11,8 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
     var identity: IdentifyEvent?
     var added = Date()
     var lastBuild: BuildRecord?
+    var lastMacBuild: BuildRecord? = nil
+    var lastIOSBuild: BuildRecord? = nil
     var manual: URL?                 // Beam before copies: the path of the PDF the player picked. Copied in at launch while it is there (GameManual.swift); kept only when it is gone,
                                      // so the game page says to add it again
     var manualFile: String?          // the game's manual (PDF): Beam's copy, by name, in the game's My files place (GameManual.swift), --manual at the next build
@@ -42,6 +44,12 @@ struct LibraryGame: Codable, Identifiable, Sendable, Equatable {
         var package: String?         // -p: the version packed, when not the newest (Rebuild Updated Games packs the same)
         var nx18: BuiltFrom?         // the NX 18 checkout it was built from (Rebuilds.swift): what "Update available: rebuild" compares
         var languages: [String]? = nil   // effective NACP language codes included in this build (nil: all)
+    }
+    var macBuildRecord: BuildRecord? {
+        lastMacBuild ?? (lastBuild?.target == .mac ? lastBuild : nil)
+    }
+    var iosBuildRecord: BuildRecord? {
+        lastIOSBuild ?? (lastBuild?.target.isIOS == true ? lastBuild : nil)
     }
     var title: String { customName ?? identity?.name ?? source.deletingPathExtension().lastPathComponent }
     var isVirtualCart: Bool { identity?.kind == "nx" || source.pathExtension.lowercased() == "nx" }
@@ -477,13 +485,27 @@ enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
                 await Task.detached(priority: .utility) { BuildCleanup.cleanTempFiles(in: work) }.value
                 if job.state != .cancelled, let i = games.firstIndex(where: { $0.id == id }) {
                     let builtLangs = checkout.knows("--languages") ? GameLanguages.fingerprintKey(for: req.languages) : nil
-                    if case .failed(let why) = job.state { games[i].lastBuild = .init(target: target, date: .now, ok: false, message: why, package: package, nx18: stamp, languages: builtLangs) }
-                    else { games[i].lastBuild = .init(target: target, date: .now, ok: true, output: job.game?.out, icon: job.game?.icon, build: job.game?.build, package: package, nx18: stamp, languages: builtLangs) }
+                    let rec: LibraryGame.BuildRecord
+                    if case .failed(let why) = job.state {
+                        rec = .init(target: target, date: .now, ok: false, message: why, package: package, nx18: stamp, languages: builtLangs)
+                    } else {
+                        rec = .init(target: target, date: .now, ok: true, output: job.game?.out, icon: job.game?.icon, build: job.game?.build, package: package, nx18: stamp, languages: builtLangs)
+                    }
+                    games[i].lastBuild = rec
+                    if target == .mac {
+                        games[i].lastMacBuild = rec
+                    } else if target.isIOS {
+                        games[i].lastIOSBuild = rec
+                    }
                     if job.state == .done, settings.cleanAfterBuild {
                         let movedBuilt = BuildCleanup.preserveIconIfInsidePurgedArea(iconPath: games[i].builtIcon, work: work)
                         let movedLast = BuildCleanup.preserveIconIfInsidePurgedArea(iconPath: games[i].lastBuild?.icon, work: work)
+                        let movedMac = BuildCleanup.preserveIconIfInsidePurgedArea(iconPath: games[i].lastMacBuild?.icon, work: work)
+                        let movedIOS = BuildCleanup.preserveIconIfInsidePurgedArea(iconPath: games[i].lastIOSBuild?.icon, work: work)
                         if movedBuilt != games[i].builtIcon { games[i].builtIcon = movedBuilt }
                         if movedLast != games[i].lastBuild?.icon { games[i].lastBuild?.icon = movedLast }
+                        if movedMac != games[i].lastMacBuild?.icon { games[i].lastMacBuild?.icon = movedMac }
+                        if movedIOS != games[i].lastIOSBuild?.icon { games[i].lastIOSBuild?.icon = movedIOS }
                     }
                     save()
                     if target == .mac, job.state == .done, let app = macApp(id) {   // the player's framing over one the app's window kept before; after a new key art, none from the old one
@@ -576,7 +598,7 @@ enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
     func macApp(_ id: UUID) -> URL? {
         guard let g = games.first(where: { $0.id == id }),
               g.isVirtualCart,
-              let b = g.lastBuild, b.ok, b.target == .mac, let out = b.output else { return nil }
+              let b = g.macBuildRecord, b.ok, let out = b.output else { return nil }
         let u = URL(fileURLWithPath: out)
         return GamePlayer.executable(of: u) != nil ? u : nil
     }
@@ -700,6 +722,23 @@ struct ReadyNote: Equatable, Identifiable {
 }
 
 extension Library {
+    /// Applies a parsed multiplayer room invite: adopts a missing ZeroTier network ID, opens the matching game page,
+    /// and launches its Mac build with the invite's one-shot multiplayer override when built. Returns `true` if matched.
+    @discardableResult
+    func joinMultiplayerInvite(_ invite: BeamMultiplayerInvite) -> Bool {
+        if invite.mode == .zerotier, let net = invite.zeroTierNetworkID, !settings.isZeroTierNetworkIDValid {
+            settings.zeroTierNetworkID = net
+        }
+        guard let match = games.first(where: { $0.identity?.titleId.uppercased() == invite.titleID }) else {
+            return false
+        }
+        openPage(match.id)
+        if macApp(match.id) != nil {
+            play(match.id, multiplayerOverride: invite.launchOverride)
+        }
+        return true
+    }
+
     /// The library's games by name, A to Z, as Finder sorts names (numbers in order, case and accents aside); the order they were added in breaks a tie.
     /// The library list shows them so; Beam Home keeps its own order (most recently played first)
     var alphabetical: [LibraryGame] {

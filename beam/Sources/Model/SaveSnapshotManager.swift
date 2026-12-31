@@ -155,6 +155,11 @@ struct SaveSnapshotManager: Sendable {
         let parent = dst.deletingLastPathComponent()
         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
         let stage = parent.appending(path: ".save-restore-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer {
+            if fm.fileExists(atPath: stage.path) {
+                try? fm.removeItem(at: stage)
+            }
+        }
         try fm.copyItem(at: slotSave, to: stage)
         if fm.fileExists(atPath: dst.path) {
             let replaced = try fm.replaceItemAt(dst, withItemAt: stage, backupItemName: nil, options: [])

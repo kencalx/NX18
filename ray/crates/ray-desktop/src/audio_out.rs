@@ -3,123 +3,12 @@
 //! real-time audio callback) and pure-Rust RFC 8251 Opus decoding (`opus-decoder`).
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use nx18_ray_core::pcm_ring::{SpscPcmRing, STREAM_CHANNELS, STREAM_SAMPLE_RATE};
 use opus_decoder::OpusDecoder;
-use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-const STREAM_SAMPLE_RATE: u32 = 48_000;
-const STREAM_CHANNELS: usize = 2;
-/// Power-of-two capacity: 32768 interleaved i16 samples = 16384 stereo frames (~341 ms).
-const RING_CAP: usize = 32_768;
-const RING_MASK: usize = RING_CAP - 1;
-/// Trim drift above ~80 ms @ 48 kHz stereo (7680 interleaved i16 samples).
-const RING_MAX_BACKLOG: usize = 7_680;
 /// Maximum Opus frame size at 48 kHz (120 ms * 48 samples/ms = 5760 frames/ch).
 const OPUS_MAX_FRAME_SAMPLES: usize = 5760;
-
-#[repr(align(128))]
-struct PaddedAtomicUsize(AtomicUsize);
-
-/// Wait-free single-producer single-consumer ring buffer for interleaved stereo PCM16.
-pub struct SpscPcmRing {
-    buf: Box<[UnsafeCell<i16>]>,
-    write_pos: PaddedAtomicUsize,
-    read_pos: PaddedAtomicUsize,
-}
-
-unsafe impl Send for SpscPcmRing {}
-unsafe impl Sync for SpscPcmRing {}
-
-impl SpscPcmRing {
-    pub fn new() -> Self {
-        let mut v = Vec::with_capacity(RING_CAP);
-        for _ in 0..RING_CAP {
-            v.push(UnsafeCell::new(0));
-        }
-        Self {
-            buf: v.into_boxed_slice(),
-            write_pos: PaddedAtomicUsize(AtomicUsize::new(0)),
-            read_pos: PaddedAtomicUsize(AtomicUsize::new(0)),
-        }
-    }
-
-    pub fn push_interleaved(&self, samples: &[i16]) {
-        let even = samples.len() & !1;
-        if even == 0 {
-            return;
-        }
-        let mut wr = self.write_pos.0.load(Ordering::Relaxed);
-        let rd = self.read_pos.0.load(Ordering::Acquire);
-        let mut used = wr.wrapping_sub(rd);
-        let slice = if even >= RING_MAX_BACKLOG {
-            // Incoming batch alone exceeds drift cap: drop queued backlog and keep newest tail.
-            let _ = self.read_pos.0.compare_exchange(
-                rd,
-                wr,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            );
-            used = 0;
-            &samples[even - RING_MAX_BACKLOG..even]
-        } else {
-            if used + even > RING_MAX_BACKLOG {
-                let skip = (used + even).saturating_sub(RING_MAX_BACKLOG) & !1;
-                let max_skip = used & !1;
-                let advance = skip.min(max_skip);
-                let _ = self.read_pos.0.compare_exchange(
-                    rd,
-                    rd.wrapping_add(advance),
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                );
-                used = used.saturating_sub(advance);
-            }
-            &samples[..even]
-        };
-        let free = RING_CAP.saturating_sub(used);
-        let take = slice.len().min(free & !1);
-        for &s in &slice[..take] {
-            unsafe {
-                *self.buf[wr & RING_MASK].get() = s;
-            }
-            wr = wr.wrapping_add(1);
-        }
-        self.write_pos.0.store(wr, Ordering::Release);
-    }
-
-    #[inline]
-    pub fn pop_sample(&self) -> i16 {
-        let rd = self.read_pos.0.load(Ordering::Relaxed);
-        let wr = self.write_pos.0.load(Ordering::Acquire);
-        if rd == wr {
-            return 0;
-        }
-        let s = unsafe { *self.buf[rd & RING_MASK].get() };
-        self.read_pos.0.store(rd.wrapping_add(1), Ordering::Release);
-        s
-    }
-
-    #[inline]
-    pub fn pop_stereo_pair(&self) -> (i16, i16) {
-        let rd = self.read_pos.0.load(Ordering::Relaxed);
-        let wr = self.write_pos.0.load(Ordering::Acquire);
-        if wr.wrapping_sub(rd) < 2 {
-            return (0, 0);
-        }
-        let l = unsafe { *self.buf[rd & RING_MASK].get() };
-        let r = unsafe { *self.buf[rd.wrapping_add(1) & RING_MASK].get() };
-        self.read_pos.0.store(rd.wrapping_add(2), Ordering::Release);
-        (l, r)
-    }
-
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        let wr = self.write_pos.0.load(Ordering::Acquire);
-        let rd = self.read_pos.0.load(Ordering::Acquire);
-        wr.wrapping_sub(rd)
-    }
-}
 
 #[derive(Clone)]
 pub struct AudioSink {
@@ -128,10 +17,6 @@ pub struct AudioSink {
 }
 
 impl AudioSink {
-    pub fn push_samples_interleaved(&self, samples: &[i16]) {
-        self.ring.push_interleaved(samples);
-    }
-
     pub fn push_pcm16_interleaved(&self, bytes: &[u8]) {
         if bytes.len() < 4 {
             return;
@@ -324,6 +209,7 @@ impl AudioOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nx18_ray_core::pcm_ring::RING_MAX_BACKLOG;
 
     #[test]
     fn opus_decoder_initializes_48k_stereo() {
@@ -356,5 +242,44 @@ mod tests {
         ring.push_interleaved(&[42, -42, 100, -100]);
         assert_eq!(ring.pop_stereo_pair(), (42, -42));
         assert_eq!(ring.pop_stereo_pair(), (100, -100));
+
+        // Multi-batch backlog accumulates without producer touching read_pos,
+        // and consumer trims drift back to <= RING_MAX_BACKLOG / 2 on pop.
+        let chunk: Vec<i16> = (0..2_000i16).collect();
+        for _ in 0..6 {
+            ring.push_interleaved(&chunk);
+        }
+        assert!(ring.len() > RING_MAX_BACKLOG);
+        let pair = ring.pop_stereo_pair();
+        assert_eq!(pair.0 + 1, pair.1);
+        assert!(ring.len() <= RING_MAX_BACKLOG / 2);
+    }
+
+    #[test]
+    fn spsc_ring_concurrent_producer_consumer_preserves_stereo_alignment() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ring = Arc::new(SpscPcmRing::new());
+        let prod = Arc::clone(&ring);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_p = Arc::clone(&done);
+        let t = std::thread::spawn(move || {
+            let mut batch = vec![0i16; 960];
+            for iter in 0..200i16 {
+                for i in (0..batch.len()).step_by(2) {
+                    let v = iter.wrapping_mul(17).wrapping_add(i as i16);
+                    batch[i] = v;
+                    batch[i + 1] = v.wrapping_neg();
+                }
+                prod.push_interleaved(&batch);
+            }
+            done_p.store(true, Ordering::Release);
+        });
+        while !done.load(Ordering::Acquire) || ring.len() >= 2 {
+            let (l, r) = ring.pop_stereo_pair();
+            if l != 0 || r != 0 {
+                assert_eq!(l.wrapping_neg(), r, "stereo pair corrupted: ({l}, {r})");
+            }
+        }
+        t.join().unwrap();
     }
 }

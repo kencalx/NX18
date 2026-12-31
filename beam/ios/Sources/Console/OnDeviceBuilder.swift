@@ -1471,7 +1471,37 @@ final class OnDeviceBuilder {
             return
         }
 
-        if !selectedNXHasPrebakedIOSShaders,
+        let extBookmark = ExternalNXCartBookmark.load(in: gameDirURL)
+        let extAccess = extBookmark?.resolveAccess(in: gameDirURL)
+        defer { extAccess?.stop() }
+        if let extBookmark {
+            guard let extAccess, extAccess.isConnected else {
+                lastError = "External Virtual Cart '\(extBookmark.fileNameValue)' on '\(extBookmark.volumeName ?? "External Storage")' is not connected. Reconnect your drive and try again."
+                return
+            }
+            Self.updateCartridgeNXRelpath(in: gameDirURL, newRelpath: extAccess.url.path)
+        }
+
+        let targetNXURL: URL? = extAccess?.url ?? game.nxArchiveRelpath.flatMap { rel in
+            rel.isEmpty ? nil : CartridgeLibrary.resolveNXArchiveURL(relpath: rel, gameDir: gameDirURL)
+        }
+        let targetHasPrebakedIOSShaders: Bool = await {
+            guard let nxURL = targetNXURL, FileManager.default.fileExists(atPath: nxURL.path) else {
+                return false
+            }
+            let currentChain = String(DMSH_CHAIN)
+            guard !currentChain.isEmpty else { return false }
+            let inspection = try? await Task.detached(priority: .userInitiated) {
+                try Self.inspectNXArchiveSync(at: nxURL)
+            }.value
+            guard let manifest = inspection?.playablePayload, manifest.dmshChain == currentChain else {
+                return false
+            }
+            guard let vinfo = manifest.versions["v\(targetVersion)"] else { return false }
+            return vinfo.hasPatched && vinfo.hasIOSShaders
+        }()
+
+        if !targetHasPrebakedIOSShaders,
            let backendErr = validateShaderBackend(beamLink: beamLink) {
             lastError = backendErr
             return
@@ -1528,17 +1558,6 @@ final class OnDeviceBuilder {
             let hostTeamID = SigningEnvironment.shared.hostTeamID?.trimmingCharacters(in: .whitespacesAndNewlines)
             let resultJSONURL = tempWorkDir.appending(path: "switch_result.json")
             let specJSONURL = tempWorkDir.appending(path: "switch_spec.json")
-
-            let extBookmark = ExternalNXCartBookmark.load(in: gameDirURL)
-            let extAccess = extBookmark?.resolveAccess(in: gameDirURL)
-            defer { extAccess?.stop() }
-            if let extBookmark {
-                guard let extAccess, extAccess.isConnected else {
-                    lastError = "External Virtual Cart '\(extBookmark.fileNameValue)' on '\(extBookmark.volumeName ?? "External Storage")' is not connected. Reconnect your drive and try again."
-                    return
-                }
-                Self.updateCartridgeNXRelpath(in: gameDirURL, newRelpath: extAccess.url.path)
-            }
 
             let spec: [String: Any] = [
                 "game_dir": gameDirURL.path,

@@ -124,9 +124,14 @@ enum BeamSaveSync {
         let size: Int64
         let sha256: String
         let mtimeMs: Int64
+        let data: Data?
     }
 
-    private static func scanDiskFiles(in root: URL) throws -> [DiskFile] {
+    private static func isIgnoredSystemMetadata(_ name: String) -> Bool {
+        name == ".DS_Store" || name.hasPrefix("._") || name == ".Spotlight-V100" || name == ".Trashes"
+    }
+
+    private static func scanDiskFiles(in root: URL, includeData: Bool = false) throws -> [DiskFile] {
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue else {
@@ -141,13 +146,18 @@ enum BeamSaveSync {
         guard let enumerator = fm.enumerator(
             at: canonicalRoot,
             includingPropertiesForKeys: Array(keys),
-            options: [.skipsHiddenFiles]
+            options: []
         ) else {
             return []
         }
 
         var files: [DiskFile] = []
+        var totalBytes: Int64 = 0
         while let item = enumerator.nextObject() as? URL {
+            let name = item.lastPathComponent
+            if isIgnoredSystemMetadata(name) {
+                continue
+            }
             let rv = try? item.resourceValues(forKeys: keys)
             if rv?.isSymbolicLink == true {
                 continue
@@ -158,13 +168,21 @@ enum BeamSaveSync {
             let relPath = String(itemPath.dropFirst(rootPrefix.count))
             let cleanRel = try validateRelativePath(relPath)
             let data = try Data(contentsOf: item)
+            let sz = Int64(data.count)
+            if includeData {
+                totalBytes += sz
+                if totalBytes > maxBundleBytes {
+                    throw BeamSaveSyncError.bundleTooLarge(totalBytes)
+                }
+            }
             let mtimeMs = Int64(((rv?.contentModificationDate?.timeIntervalSince1970) ?? 0) * 1000.0)
             files.append(DiskFile(
                 relPath: cleanRel,
                 url: item,
-                size: Int64(data.count),
+                size: sz,
                 sha256: sha256Hex(data),
-                mtimeMs: mtimeMs
+                mtimeMs: mtimeMs,
+                data: includeData ? data : nil
             ))
         }
         return files.sorted { $0.relPath < $1.relPath }
@@ -205,21 +223,16 @@ enum BeamSaveSync {
             throw BeamSaveSyncError.invalidTitleID
         }
         let root = saveRootProvider(tid)
-        let files = try scanDiskFiles(in: root)
-        var total: Int64 = 0
+        let files = try scanDiskFiles(in: root, includeData: true)
         var payloads: [SaveSyncFilePayload] = []
         payloads.reserveCapacity(files.count)
 
         for file in files {
-            total += file.size
-            if total > maxBundleBytes {
-                throw BeamSaveSyncError.bundleTooLarge(total)
-            }
-            let data = try Data(contentsOf: file.url)
+            guard let data = file.data else { continue }
             payloads.append(SaveSyncFilePayload(
                 rel_path: file.relPath,
-                size: Int64(data.count),
-                sha256: sha256Hex(data),
+                size: file.size,
+                sha256: file.sha256,
                 data_base64: data.base64EncodedString()
             ))
         }
@@ -249,14 +262,15 @@ enum BeamSaveSync {
             throw BeamSaveSyncError.titleIDMismatch
         }
 
-        var seen = Set<String>()
+        var seenCaseInsensitive = Set<String>()
         var totalBytes: Int64 = 0
         var decodedFiles: [(relPath: String, sha256: String, size: Int64, data: Data)] = []
         decodedFiles.reserveCapacity(bundle.files.count)
 
         for file in bundle.files {
             let cleanRel = try validateRelativePath(file.rel_path)
-            guard seen.insert(cleanRel).inserted else {
+            // Guard against case-insensitive APFS path collisions (e.g. save.dat vs SAVE.DAT).
+            guard seenCaseInsensitive.insert(cleanRel.lowercased()).inserted else {
                 throw BeamSaveSyncError.duplicatePath(cleanRel)
             }
             guard file.size >= 0 else {

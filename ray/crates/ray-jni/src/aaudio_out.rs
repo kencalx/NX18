@@ -4,92 +4,18 @@
 
 #[cfg(target_os = "android")]
 mod imp {
+    use nx18_ray_core::pcm_ring::{SpscPcmRing, STREAM_CHANNELS, STREAM_SAMPLE_RATE};
     use opus_decoder::OpusDecoder;
-    use std::cell::UnsafeCell;
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    const SAMPLE_RATE: i32 = 48_000;
-    const CHANNELS: i32 = 2;
+    const SAMPLE_RATE: i32 = STREAM_SAMPLE_RATE as i32;
+    const CHANNELS: i32 = STREAM_CHANNELS as i32;
     const AAUDIO_FORMAT_PCM_I16: i32 = 1;
     const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
     const AAUDIO_USAGE_GAME: i32 = 14;
     const AAUDIO_CALLBACK_RESULT_CONTINUE: i32 = 0;
-
-    const RING_CAP: usize = 32_768;
-    const RING_MASK: usize = RING_CAP - 1;
-    const RING_MAX_BACKLOG: usize = 7_680; // ~80 ms @ 48 kHz stereo
-
-    #[repr(align(128))]
-    struct PaddedAtomic(AtomicUsize);
-
-    struct SpscRing {
-        buf: Box<[UnsafeCell<i16>]>,
-        wr: PaddedAtomic,
-        rd: PaddedAtomic,
-    }
-    unsafe impl Send for SpscRing {}
-    unsafe impl Sync for SpscRing {}
-
-    impl SpscRing {
-        fn new() -> Self {
-            let mut v = Vec::with_capacity(RING_CAP);
-            for _ in 0..RING_CAP {
-                v.push(UnsafeCell::new(0));
-            }
-            Self {
-                buf: v.into_boxed_slice(),
-                wr: PaddedAtomic(AtomicUsize::new(0)),
-                rd: PaddedAtomic(AtomicUsize::new(0)),
-            }
-        }
-
-        fn push(&self, samples: &[i16]) {
-            let even = samples.len() & !1;
-            if even == 0 {
-                return;
-            }
-            let mut w = self.wr.0.load(Ordering::Relaxed);
-            let r = self.rd.0.load(Ordering::Acquire);
-            let used = w.wrapping_sub(r);
-            let free = RING_CAP.saturating_sub(used) & !1;
-            let slice = if even > RING_MAX_BACKLOG {
-                &samples[even - RING_MAX_BACKLOG..even]
-            } else {
-                &samples[..even]
-            };
-            let take = slice.len().min(free);
-            for &s in &slice[..take] {
-                unsafe {
-                    *self.buf[w & RING_MASK].get() = s;
-                }
-                w = w.wrapping_add(1);
-            }
-            self.wr.0.store(w, Ordering::Release);
-        }
-
-        fn pop_into(&self, dst: &mut [i16]) {
-            let mut r0 = self.rd.0.load(Ordering::Relaxed);
-            let w = self.wr.0.load(Ordering::Acquire);
-            let mut avail = w.wrapping_sub(r0) & !1;
-            if avail > RING_MAX_BACKLOG {
-                let drop_n = (avail - RING_MAX_BACKLOG / 2) & !1;
-                r0 = r0.wrapping_add(drop_n);
-                avail -= drop_n;
-            }
-            let take = (dst.len() & !1).min(avail);
-            for i in 0..take {
-                dst[i] = unsafe { *self.buf[r0.wrapping_add(i) & RING_MASK].get() };
-            }
-            for s in &mut dst[take..] {
-                *s = 0;
-            }
-            if take > 0 || avail > 0 {
-                self.rd.0.store(r0.wrapping_add(take), Ordering::Release);
-            }
-        }
-    }
 
     type DataCb = extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32) -> i32;
     type CreateBuilderFn = unsafe extern "C" fn(*mut *mut c_void) -> i32;
@@ -109,7 +35,7 @@ mod imp {
             return AAUDIO_CALLBACK_RESULT_CONTINUE;
         }
         unsafe {
-            let ring = &*(user_data as *const SpscRing);
+            let ring = &*(user_data as *const SpscPcmRing);
             let dst = std::slice::from_raw_parts_mut(audio_data as *mut i16, (num_frames as usize) * 2);
             ring.pop_into(dst);
         }
@@ -118,8 +44,8 @@ mod imp {
 
     pub struct NativeAAudio {
         stream: *mut c_void,
-        ring: Arc<SpscRing>,
-        opus: Mutex<Option<OpusDecoder>>,
+        ring: Arc<SpscPcmRing>,
+        opus: Mutex<OpusDecoder>,
         request_stop: StreamOpFn,
         close_stream: StreamOpFn,
         dl: *mut c_void,
@@ -131,6 +57,9 @@ mod imp {
 
     impl NativeAAudio {
         pub fn start() -> Option<Self> {
+            // Require a working Opus decoder before claiming native AAudio output;
+            // returning None lets AndroidStreamPlayer fall back to Kotlin AudioTrack + MediaCodec Opus.
+            let opus = OpusDecoder::new(SAMPLE_RATE as u32, CHANNELS as usize).ok()?;
             unsafe {
                 let dl = libc::dlopen(c"libaaudio.so".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
                 if dl.is_null() {
@@ -164,7 +93,7 @@ mod imp {
                     libc::dlclose(dl);
                     return None;
                 }
-                let ring = Arc::new(SpscRing::new());
+                let ring = Arc::new(SpscPcmRing::new());
                 set_format(builder, AAUDIO_FORMAT_PCM_I16);
                 set_ch(builder, CHANNELS);
                 set_rate(builder, SAMPLE_RATE);
@@ -184,7 +113,6 @@ mod imp {
                     libc::dlclose(dl);
                     return None;
                 }
-                let opus = OpusDecoder::new(SAMPLE_RATE as u32, CHANNELS as usize).ok();
                 Some(Self {
                     stream,
                     ring,
@@ -207,16 +135,14 @@ mod imp {
                 for ch in data.chunks_exact(2) {
                     pcm.push(i16::from_le_bytes([ch[0], ch[1]]));
                 }
-                self.ring.push(&pcm);
+                self.ring.push_interleaved(&pcm);
                 return;
             }
-            if let Ok(mut g) = self.opus.lock() {
-                if let Some(dec) = g.as_mut() {
-                    let mut pcm = [0i16; 5760 * 2];
-                    if let Ok(frames) = dec.decode(data, &mut pcm, false) {
-                        let total = (frames * 2).min(pcm.len());
-                        self.ring.push(&pcm[..total]);
-                    }
+            if let Ok(mut dec) = self.opus.lock() {
+                let mut pcm = [0i16; 5760 * 2];
+                if let Ok(frames) = dec.decode(data, &mut pcm, false) {
+                    let total = (frames * 2).min(pcm.len());
+                    self.ring.push_interleaved(&pcm[..total]);
                 }
             }
         }

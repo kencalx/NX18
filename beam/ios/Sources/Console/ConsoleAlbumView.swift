@@ -230,10 +230,19 @@ struct ConsoleAlbumView: View {
             Color.clear
                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 .overlay {
-                    if !item.isVideo, let img = UIImage(contentsOfFile: item.url.path) {
-                        Image(uiImage: img)
-                            .resizable()
-                            .scaledToFill()
+                    if !item.isVideo {
+                        CachedFileImage(url: item.url, contentMode: .fill, maxPixelSize: 480) {
+                            ZStack {
+                                LinearGradient(
+                                    colors: [Color(red: 0.14, green: 0.18, blue: 0.28), Color(red: 0.06, green: 0.08, blue: 0.14)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                                Image(systemName: "photo")
+                                    .font(.system(size: 30))
+                                    .foregroundStyle(IOSWidgetTheme.cyan)
+                            }
+                        }
                     } else {
                         ZStack {
                             LinearGradient(
@@ -241,7 +250,7 @@ struct ConsoleAlbumView: View {
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )
-                            Image(systemName: item.isVideo ? "play.circle.fill" : "photo")
+                            Image(systemName: "play.circle.fill")
                                 .font(.system(size: 30))
                                 .foregroundStyle(IOSWidgetTheme.cyan)
                         }
@@ -370,11 +379,16 @@ private struct AlbumCaptureDetailSheet: View {
                     }
                     .frame(height: 280)
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                } else if let img = UIImage(contentsOfFile: item.url.path) {
-                    Image(uiImage: img)
-                        .resizable()
-                        .scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                } else {
+                    CachedFileImage(url: item.url, contentMode: .fit, maxPixelSize: 1600) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .fill(Color.secondary.opacity(0.12))
+                            ProgressView()
+                        }
+                        .frame(height: 240)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 }
 
                 if item.isVideo {
@@ -512,12 +526,12 @@ private struct AlbumCaptureDetailSheet: View {
 
     private func setAsHeroVideo() {
         let tid = item.titleID.uppercased()
-        let artDir = library.gamesRootURL.appending(path: "\(tid)/art", directoryHint: .isDirectory)
-        let dest = artDir.appending(path: "hero.mp4")
+        let dmDir = library.gamesRootURL.appending(path: "\(tid)/dm", directoryHint: .isDirectory)
+        let dest = dmDir.appending(path: "art_video.mp4")
         let fm = FileManager.default
         do {
-            try fm.createDirectory(at: artDir, withIntermediateDirectories: true)
-            let tmp = artDir.appending(path: "hero.\(UUID().uuidString).tmp.mp4")
+            try fm.createDirectory(at: dmDir, withIntermediateDirectories: true)
+            let tmp = dmDir.appending(path: "art_video.\(UUID().uuidString).tmp.mp4")
             try? fm.removeItem(at: tmp)
             try fm.copyItem(at: item.url, to: tmp)
             if fm.fileExists(atPath: dest.path) {
@@ -525,6 +539,8 @@ private struct AlbumCaptureDetailSheet: View {
             } else {
                 try fm.moveItem(at: tmp, to: dest)
             }
+            try? fm.removeItem(at: dmDir.appending(path: "art_video.mov"))
+            try? fm.removeItem(at: dmDir.appending(path: "art.mp4"))
             ConsoleImageCache.invalidate()
             Task { await library.reload(force: true) }
             heroStatus = "Set as Hero Video for \(item.gameName)."

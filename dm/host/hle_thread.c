@@ -1911,11 +1911,14 @@ void svc_thread_dump(void) {
                 thread_resume(ths[i]);
                 if (npc) {
                     char line[1200]; int p = snprintf(line, sizeof line, "[dm] host thread %#x:", ths[i]);
+                    if (p < 0) p = 0; else if (p >= (int)sizeof line) p = (int)sizeof line - 1;
                     for (int k = 0; k < npc && p < (int)sizeof line - 80; k++) {
                         uint64_t pc = pcs[k]; Dl_info di; module_t *m = module_of((void *)pc);
-                        if (m) p += snprintf(line + p, sizeof line - p, " %s+%#llx", m->name, pc - (uint64_t)m->base);
-                        else if (dladdr((void *)(k && pc ? pc - 1 : pc), &di) && di.dli_sname) p += snprintf(line + p, sizeof line - p, " %s+%#lx", di.dli_sname, (unsigned long)(pc - (uint64_t)di.dli_saddr));   // frames past the first are return addresses (see crash_off_to)
-                        else p += snprintf(line + p, sizeof line - p, " %#llx", pc);
+                        int w;
+                        if (m) w = snprintf(line + p, sizeof line - (size_t)p, " %s+%#llx", m->name, pc - (uint64_t)m->base);
+                        else if (dladdr((void *)(k && pc ? pc - 1 : pc), &di) && di.dli_sname) w = snprintf(line + p, sizeof line - (size_t)p, " %s+%#lx", di.dli_sname, (unsigned long)(pc - (uint64_t)di.dli_saddr));   // frames past the first are return addresses (see crash_off_to)
+                        else w = snprintf(line + p, sizeof line - (size_t)p, " %#llx", pc);
+                        if (w > 0) p += (w < (int)sizeof line - p) ? w : ((int)sizeof line - p - 1);
                     }
                     fprintf(stderr, "%s\n", line);
                 }

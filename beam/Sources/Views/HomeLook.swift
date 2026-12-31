@@ -110,21 +110,3 @@ extension HomeView {
     /// The look Home asks of its window: none, so it follows Beam's appearance (the Mac's). It was always dark until the light look came
     static let forcedScheme: ColorScheme? = nil
 }
-
-/// The soft halo right behind Beam's title over the art: NX 18's dark one in dark (NX18MarkShade); in light the same shape in white, so the charcoal letters read
-/// over a dark key art
-struct HomeMarkShade: View {
-    @Environment(\.colorScheme) private var scheme
-    var body: some View {
-        if scheme == .light {
-            EllipticalGradient(stops: [.init(color: .white.opacity(0.5), location: 0), .init(color: .white.opacity(0.4), location: 0.25),
-                                       .init(color: .white.opacity(0.22), location: 0.55), .init(color: .white.opacity(0.06), location: 0.8),
-                                       .init(color: .white.opacity(0), location: 1)])
-                .frame(width: 230, height: 100)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-        } else {
-            NX18MarkShade()
-        }
-    }
-}

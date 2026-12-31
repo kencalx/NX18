@@ -810,8 +810,9 @@ static Result cv_dec_acq(uint32_t *idx, cv_sync *sync, void *t) {
     return 0;
 }
 static void cv_dec_rel(void *t, uint32_t i, cv_sync sync) {
-    (void)sync; cv_dec *d = cv_of(t); if (!d || i >= CV_BUFS || !d->buf[i].reg) { LOG("[RED] nn::codec::Release…DecoderOutputBuffer index %u", i); return; }
+    (void)sync; cv_dec *d = cv_of(t); if (!d || i >= CV_BUFS) { LOG("[RED] nn::codec::Release…DecoderOutputBuffer index %u", i); return; }
     pthread_mutex_lock(&d->mu);
+    if (!d->buf[i].reg) { pthread_mutex_unlock(&d->mu); LOG("[RED] nn::codec::Release…DecoderOutputBuffer index %u", i); return; }
     d->last_activity_ns = now_ns();
     int had = d->buf[i].filled && d->buf[i].w; int64_t cts = d->buf[i].ts;   // the picture the player gives back (not an end of stream without one)
     if (d->at_eos && d->nheld == 0 && d->buf[i].pool && d->buf[i].pidx < d->buf[i].pool->count) {

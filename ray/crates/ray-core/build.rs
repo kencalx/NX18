@@ -29,9 +29,13 @@ fn main() {
     println!("cargo:rustc-env=NX18_DMSH_CHAIN={chain}");
 
     let bundle_script = repo_root.join("dm/tools/bundle_ios_profiles.py");
+    let sdk_patches_py = repo_root.join("dm/tools/sdk_patches.py");
+    let game_py = repo_root.join("dm/games/game.py");
     let seed_json = repo_root.join("beam/ios/Resources/WidgetSeed/bundled_profiles.json");
     let games_dir = repo_root.join("dm/games");
     println!("cargo:rerun-if-changed={}", bundle_script.display());
+    println!("cargo:rerun-if-changed={}", sdk_patches_py.display());
+    println!("cargo:rerun-if-changed={}", game_py.display());
     println!("cargo:rerun-if-changed={}", games_dir.display());
     if games_dir.is_dir() {
         if let Ok(entries) = fs::read_dir(&games_dir) {

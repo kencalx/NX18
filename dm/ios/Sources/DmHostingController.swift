@@ -40,7 +40,7 @@ final class DmHostingController<Content: View>: UIHostingController<Content> {
             activeObserver = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, self.viewIfLoaded?.window != nil, UIDevice.current.userInterfaceIdiom == .phone else { return }
-                    self.applyOrientationLock(forceLandscapeForAuto: true)
+                    self.applyOrientationLock(forceLandscapeForAuto: false)
                 }
             }
         }

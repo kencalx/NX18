@@ -1498,15 +1498,18 @@ static int geo_run_walk(id<MTL4RenderCommandEncoder> re) {
     S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; fbc_gen_bump(); prog_resolve();
     return n;
 }
-static uint64_t g_geo_iota, g_geo_iota_n;   // identity map (0, 1, 2, ...), grown on demand and kept resident
+static uint64_t g_geo_iota, g_geo_iota_n;   // identity map (0, 1, 2, ...), grown geometrically on demand and kept resident
 static int geo_iota_ensure(uint64_t nv) {
     if (g_geo_iota_n >= nv) return 1;
-    static NSMutableArray<id<MTLBuffer>> *maps; uint64_t n = MAX(nv, 3ull << 16);
+    static __strong id<MTLBuffer> cur;
+    uint64_t grow = g_geo_iota_n ? g_geo_iota_n * 2 : (3ull << 16);
+    uint64_t n = MAX(nv, grow);
     id<MTLBuffer> b = [g_dev newBufferWithLength:n * 4 options:MTLResourceStorageModeShared];
     if (!b) return 0;
     uint32_t *p = b.contents; for (uint64_t i = 0; i < n; i++) p[i] = (uint32_t)i;
-    if (!maps) maps = [NSMutableArray array];
-    [maps addObject:b]; res_add(b); g_geo_iota = b.gpuAddress; g_geo_iota_n = n;
+    id<MTLBuffer> old = cur;
+    cur = b; res_add(b); g_geo_iota = b.gpuAddress; g_geo_iota_n = n;
+    if (old) defer_obj_release(old);
     return 1;
 }
 static id<MTLComputePipelineState> __strong *geo_pack_psos(void) {

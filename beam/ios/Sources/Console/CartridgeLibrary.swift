@@ -732,20 +732,26 @@ final class CartridgeLibrary {
         // Touch last_played in cartridge.json so Home Shelf and Home Screen Widget sort this game first.
         touchLastPlayed(titleID: tid)
         ConsoleSocialManager.shared.setPresence(.inGame, titleID: tid, gameName: title)
-        if let dir = game(for: tid)?.directoryURL {
-            _ = ConsoleSaveSnapshotManager.createAutoBackupIfNeeded(titleID: tid, gameDir: dir)
-        }
+        let backupDir = game(for: tid)?.directoryURL
         syncWidgetSnapshot()
         statusMessage = "Launching \(title) in Gameplay Mode..."
 
-        // Defer to the next runloop turn so active SwiftUI button taps or sheet dismissals unwind cleanly
-        // before replacing window.rootViewController with the Metal 4 Gameplay Mode view controller.
-        DispatchQueue.main.async { [weak self] in
+        // Run the pre-launch save auto-backup off the main actor (so large save copies never stall UI),
+        // then yield to the next runloop turn so active SwiftUI taps/dismissals unwind cleanly before
+        // replacing window.rootViewController with the Metal 4 Gameplay Mode view controller.
+        Task { @MainActor [weak self] in
+            if let dir = backupDir {
+                await Task.detached(priority: .userInitiated) {
+                    _ = ConsoleSaveSnapshotManager.createAutoBackupIfNeeded(titleID: tid, gameDir: dir)
+                }.value
+            }
+            await Task.yield()
             let rc = tid.withCString { tidPtr in
                 beam_ios_launch_cartridge_now(tidPtr, skipGate ? 1 : 0, Int32(program))
             }
             if rc != 0 {
                 self?.isLaunchingCartridge = false
+                ConsoleSocialManager.shared.setPresence(.online, titleID: nil, gameName: nil)
                 let diagMsg = String(cString: beam_ios_boot_diagnostic()).trimmingCharacters(in: .whitespacesAndNewlines)
                 ConsoleRouter.shared.presentAlert(
                     title: "Unable to Launch Cartridge",

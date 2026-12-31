@@ -65,14 +65,6 @@ fn is_combining_mark(ch: char) -> bool {
         || (0xFE20..=0xFE2F).contains(&cp)
 }
 
-pub fn parse_stamp(line: &str) -> Option<(u64, String)> {
-    let first = line.lines().next()?.trim();
-    let mut parts = first.splitn(2, ' ');
-    let gen = parts.next()?.parse::<u64>().ok()?;
-    let dev = parts.next().unwrap_or("").trim().to_string();
-    Some((gen, dev))
-}
-
 impl Nx18Profile {
     pub fn store_path(data_dir: &Path) -> PathBuf {
         data_dir.join("profile.json")

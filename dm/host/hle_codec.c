@@ -242,6 +242,7 @@ typedef struct {
     opus_req *wait, *wait_tail, *done, *done_tail;
     int nwait, ndone, busy;
     uint32_t reset_gen;
+    uint8_t pkt[OPUS_MAX_PACKET];   // per-decoder scratch (owned exclusively while busy == 1; keeps 6 KB off guest stack)
 } opus_dec;
 struct opus_mgr {
     pthread_mutex_t lock;
@@ -568,11 +569,10 @@ HLE_FORCE("_ZN2nn5codec34ExecuteHardwareOpusDecoderDecodingEPNS0_30HardwareOpusD
         for (opus_req *r = batch; r; ) {
             opus_req *next = r->next;
             r->next = NULL;
-            uint8_t pkt[OPUS_MAX_PACKET];
             size_t n = r->n, used = 0;
             int samples = 0;
-            memcpy(pkt, r->data, n);
-            int res = dec(soft, &used, &samples, (int16_t *)r->data, OPUS_MAX_PCM, pkt, n);
+            memcpy(d->pkt, r->data, n);
+            int res = dec(soft, &used, &samples, (int16_t *)r->data, OPUS_MAX_PCM, d->pkt, n);
             int max_samples = ch > 0 ? (int)(OPUS_MAX_PCM / ((size_t)ch * 2)) : 0;
             if (res || samples <= 0 || samples > max_samples) {   // a frame the decoder refuses still completes, as silence of a 20 ms frame, so the game's stream stays in step
                 static int nred; if (nred++ < 4) LOG("[RED] codec: software Opus decode of a %zu-byte packet failed (%#x), silence instead", n, res);

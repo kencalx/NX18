@@ -39,8 +39,7 @@ struct TVStreamScreenView: View {
                         }
                     },
                     onDisconnect: {
-                        player.stop()
-                        onDismiss()
+                        disconnectAndDismiss()
                     },
                     onStopGameOnMac: {
                         isStoppingMac = true
@@ -67,6 +66,24 @@ struct TVStreamScreenView: View {
         .onPlayPauseCommand {
             toggleOverlay()
         }
+    }
+
+    private func disconnectAndDismiss() {
+        player.stop()
+        if launch.isGuest, let code = launch.session.joinCode, !code.isEmpty {
+            let host = launch.host
+            let port = launch.port
+            let assigned = launch.session.assignedPlayer ?? 1
+            Task {
+                await macClient.leaveGameShare(
+                    host: host,
+                    port: port,
+                    joinCode: code,
+                    assignedPlayer: assigned
+                )
+            }
+        }
+        onDismiss()
     }
 
     private func toggleOverlay() {
@@ -126,8 +143,7 @@ struct TVStreamScreenView: View {
                 .buttonStyle(TVGlassButtonStyle(role: .primary))
 
                 Button("Back to Shelf") {
-                    player.stop()
-                    onDismiss()
+                    disconnectAndDismiss()
                 }
                 .buttonStyle(TVGlassButtonStyle(role: .secondary))
             }

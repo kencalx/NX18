@@ -210,7 +210,7 @@ struct MiiEngineAndStoreTests {
     }
 
     @MainActor
-    @Test func miiModelArchivePackInstallAndStandinRejection() throws {
+    @Test func miiModelArchivePackInstallAndStandinRejection() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appending(path: "nx18-mii-model-\(UUID().uuidString)", directoryHint: .isDirectory)
         let srcValid = root.appending(path: "src_valid", directoryHint: .isDirectory)
@@ -288,7 +288,7 @@ struct MiiEngineAndStoreTests {
         #expect(store.miis.count == 2)
         #expect(store.miis.contains(where: { $0.nickname == "IOSMii" }))
 
-        let archResp = server.handleMiiModelArchive(store: store)
+        let archResp = await server.handleMiiModelArchive(store: store)
         #expect(String(decoding: archResp.prefix(32), as: UTF8.self).contains("200 OK"))
     }
 }

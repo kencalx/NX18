@@ -89,7 +89,8 @@ class SessionLoss(unittest.TestCase):   # a session iOS lost: upstream's replay 
         self.assertNotIn('### A VideoToolbox session lost while the app was suspended', movies)
         self.assertIn('- **Cost:**', movies)
         front = read('dm/ios/Sources/front_ios.m')
-        self.assertRegex(front, r'case 0:[^\n]*dm_movie_active\(0\);'); self.assertIn('dm_movie_active(1); break;', front)   # the replay waits for the app to be active
+        self.assertRegex(front, r'case 0:[^\n]*dm_movie_active\(0\);')
+        self.assertRegex(front, r'dm_movie_active\(1\);[^\n]*break;')   # the replay waits for the app to be active
 
 
 class Documented(unittest.TestCase):
