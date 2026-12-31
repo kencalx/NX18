@@ -4,10 +4,10 @@ import SwiftUI
 struct WhatsNewSheet: View {
     @Environment(\.dismiss) private var dismiss
     static let items: [(String, String, String)] = [
-        ("square.stack.3d.up", "Your library", "Add your legally owned and acquired games, or bring your NX Play library in place. NX 18 tells you what each one is."),
-        ("hammer", "Build and play", "Build for iPhone, iPad and Mac with live progress. Play on this Mac at once, or from Beam Home with a controller."),
-        ("iphone", "Install on your devices", "With your Apple account in Xcode or your own certificate. The Increased Memory Limit comes with every install."),
-        ("slider.horizontal.3", "Mods, cheats and art", "Frame-rate and Ultrawide mods from sources you trust, your own cheat files, and art from SteamGridDB."),
+        ("sdcard.fill", "Sealed .nx Virtual Carts", "Convert your legally owned games into single-file .nx Virtual Carts, refresh engines in seconds, and push over USB, Wi-Fi or cellular."),
+        ("iphone.gen3", "Beam for iOS, iPadOS & Beam Stream", "Play natively on iPhone and iPad with widgets and Live Activities, or stream games from your Mac in 10-bit HDR over Wi-Fi and cellular."),
+        ("person.2.fill", "Friends, Invites & Multiplayer", "Add friends by code or QR, send encrypted messages and one-tap game invites, and join LAN, AWDL, Relay or ZeroTier rooms with GameChat voice."),
+        ("person.crop.circle.badge.sparkles", "Mii Studio & Amiibo Shelf", "Design custom Miis without firmware files, render 3D Miis in-game, and tap physical NFC figures or virtual Amiibo bins."),
     ]
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {

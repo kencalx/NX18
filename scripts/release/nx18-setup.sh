@@ -24,7 +24,7 @@ set -euo pipefail
 
 REPO_URL="https://github.com/kencalx/NX18.git"
 REPO_SLUG="kencalx/nx18"            # lower case, for comparing remote URLs
-DEFAULT_REF="main"
+DEFAULT_REF="x3-preview"
 NEED_MACOS="27.2"
 NEED_XCODES="27.3 27.2"             # the tested Xcodes, newest first; read again from the checkout's dm/gfx/tools/own_compilers.py (XCODE_VERSIONS) when there is one
 # The Metal compilers the shaders were tested with, one line per Xcode, as dm/gfx/tools/dmsh_chain.lock records them (read from the checkout when there is one).
@@ -422,7 +422,8 @@ case "$REPO_STATE" in
         fi ;;
     ours)
         if [ "$CHECK" = 1 ]; then
-            if git_ro show-ref --verify --quiet "refs/heads/$REF" || git_ro show-ref --verify --quiet "refs/remotes/origin/$REF"; then
+            cur_branch="$(git_ro symbolic-ref -q --short HEAD 2>/dev/null || true)"
+            if [ "$cur_branch" = "$REF" ] && { git_ro show-ref --verify --quiet "refs/heads/$REF" || git_ro show-ref --verify --quiet "refs/remotes/origin/$REF"; }; then
                 ok "$DIR is a clean clone: $(describe_head)"
                 info "(--check does not contact GitHub; run without --check to update to the newest $REF)"
             elif git_ro show-ref --verify --quiet "refs/tags/$REF" && [ "$(git_ro rev-parse HEAD)" = "$(git_ro rev-parse "refs/tags/$REF^{commit}")" ]; then

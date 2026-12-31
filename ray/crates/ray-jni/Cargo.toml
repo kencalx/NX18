@@ -1,0 +1,18 @@
+[package]
+name = "nx18-ray-jni"
+version = "1.0.0"
+edition = "2021"
+description = "Android JNI bridge for NX18 Ray"
+
+[lib]
+name = "nx18_ray_jni"
+crate-type = ["cdylib"]
+
+[dependencies]
+nx18-ray-core = { path = "../ray-core" }
+nx18_ios_core = { package = "nx18-fast", path = "../../../dm/tools/nx18_fast" }
+anyhow = "1.0"
+base64 = "0.22"
+jni = "0.21"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

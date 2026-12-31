@@ -1,0 +1,78 @@
+# NX18 Ray — System X3.0 Preview Tester Guide
+
+Welcome to the **NX18 Ray** tester package (`x3-preview`). **NX18 Ray** is the cross-platform companion app for **Windows (x64)**, **Linux (x64)**, and **Android (arm64-v8a)**.
+
+> **What Ray does (and doesn't do):** Ray lets you build, inspect, enrich, verify, split, and serve sealed `.nx` (`N18C`) Virtual Carts; pair with a Mac running **NX 18 Beam** for **Beam Stream** gameplay (AV1 / HEVC 10-bit / HEVC / H.264 over LAN or WAN/Cellular tunnel); and sync your **NX 18 Profile & E2EE Friends**. Ray does **not** run Switch games natively on Windows, Linux, or Android — native execution runs on Apple Silicon (Mac, iPhone, iPad) via Metal 4.
+
+> **Legal reminder:** NX18 Ray includes **no games, no `prod.keys`, and no system firmware**. Use only your own legally owned and dumped game files and keys. Never share keys, ROMs, NSPs, XCIs, Virtual Carts, or personal saves in Discord.
+
+---
+
+## What's Included
+
+| File | Platform | Purpose |
+|---|---|---|
+| `NX18-Ray-X3.0-preview-Windows-x64.exe` | Windows 10/11 (x64) | Single portable executable (double-click for GUI, pass flags for CLI). |
+| `NX18-Ray-X3.0-preview-Linux-x64.tar.gz` | Linux (x86_64) | `nx18-ray` binary + `.desktop` entry + icon + `install-local.sh`. |
+| `NX18-Ray-X3.0-preview-Android-arm64.apk` | Android 10+ (`arm64-v8a`) | Sideloadable APK with `libnx18_ray_jni.so` (hardware `MediaCodec` + low-latency `AudioTrack`). |
+| `NX18-Manual.pdf` | All | 22-page A5 illustrated NX 18 System X3.0 manual. |
+| `RAY-TESTING-PLAN.md` | All | 6-suite Ray testing checklist and copy-paste Discord report template. |
+| `SHA256SUMS.txt` | All | SHA-256 checksums for verifying every file in this archive. |
+
+*(Mac, iPhone, and iPad **NX 18 Beam** apps are distributed in the separate Apple tester package.)*
+
+---
+
+## Verify Checksums (Optional)
+
+- **macOS / Linux:**
+  ```bash
+  shasum -a 256 -c SHA256SUMS.txt
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  Get-FileHash .\NX18-Ray-X3.0-preview-Windows-x64.exe -Algorithm SHA256
+  ```
+
+---
+
+## Quick Start by Platform
+
+### Windows 10 / 11 (x64)
+1. Save `NX18-Ray-X3.0-preview-Windows-x64.exe` anywhere convenient and double-click to launch the GUI (no installer needed; no stray console window).
+   - Running from Command Prompt / PowerShell with arguments (e.g. `.\NX18-Ray-X3.0-preview-Windows-x64.exe --help`) runs CLI mode.
+2. *(Optional, recommended for Beam Stream):* Install **FFmpeg** on `PATH` (for example `winget install Gyan.FFmpeg`) to enable hardware-accelerated **AV1** and **HEVC 10-bit** decoding. Without FFmpeg, Ray automatically falls back to its built-in **Cisco OpenH264** decoder with zero extra setup.
+3. If Windows SmartScreen prompts on an unsigned preview build, choose **More info → Run anyway**.
+
+### Linux (x86_64, X11 or Wayland)
+1. Extract and install locally:
+   ```bash
+   tar -xzf NX18-Ray-X3.0-preview-Linux-x64.tar.gz
+   cd nx18-ray-linux-x64
+   ./install-local.sh
+   ```
+   This installs `~/.local/bin/nx18-ray`, the application icon, and the desktop launcher entry. (You can also run `./nx18-ray` straight from the extracted folder.)
+2. *(Optional, recommended for Beam Stream):* Install your distro's `ffmpeg` package to enable **AV1** and **HEVC 10-bit** decoding; otherwise built-in **OpenH264** works automatically.
+
+### Android 10+ (`arm64-v8a`)
+1. Copy `NX18-Ray-X3.0-preview-Android-arm64.apk` to your device and tap to install (enable **Install unknown apps** for your file manager/browser if prompted), **or** install via ADB:
+   ```bash
+   adb install -r NX18-Ray-X3.0-preview-Android-arm64.apk
+   ```
+2. Launch **NX18 Ray**. The top bar shows your device's auto-detected hardware decoder (`HW: AV1`, `HW: HEVC`, or `HW: H264`).
+3. Supports on-screen touch controls, Bluetooth gamepads, accelerometer/gyro motion forwarding, haptic rumble, and `nx18beam://friend` deep links.
+
+---
+
+## Reporting Bugs & Test Results in Discord
+
+Follow [RAY-TESTING-PLAN.md](RAY-TESTING-PLAN.md) and paste the report template into Discord.
+
+### Where Ray Stores Settings & Data
+- **Windows:** `%APPDATA%\nx18-ray`
+- **Linux:** `~/.local/share/nx18-ray` (or `$XDG_DATA_HOME/nx18-ray`)
+- **Android:** App-private storage (`files/nx18_ray`)
+
+### What NOT to Attach
+- Never upload `prod.keys`, `title.keys`, game files (`.nsp`/`.xci`/`.nsz`/`.nx`), firmware dumps, or personal save files.
+- Redact personal IPs, emails, or hostnames before posting publicly.

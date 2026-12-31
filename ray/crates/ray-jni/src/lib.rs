@@ -1,0 +1,757 @@
+//! Android JNI bridge (`org.nx18.ray.RayBridge`) exposing `nx18-ray-core`:
+//! - Profile & Friends (Linked Mac sync + Standalone Friend Code + E2EE chat + relay)
+//! - Mac Beam pairing, LAN/WAN failover, game shelf & artwork
+//! - Dual UDP / WAN-tunnel Beam Stream v1 session worker with thread-safe queues
+//! - Virtual Cart builder/tools & embedded LAN Beam Link server
+
+use jni::objects::{JByteArray, JClass, JFloatArray, JString};
+use jni::sys::{jbyteArray, jint, jlong, jstring};
+use jni::JNIEnv;
+use nx18_ray_core::beam_client::{self, MacBeamClient, PairedMacConfig};
+use nx18_ray_core::beam_server::{self, BeamLinkHandle};
+use nx18_ray_core::builder::{self, BuildJob, BuildMode, ExtraMediaSpec};
+use nx18_ray_core::profile::Nx18Profile;
+use nx18_ray_core::social::{build_friend_link, FriendPresence, SocialService};
+use nx18_ray_core::stream_conn::{StreamEvent, StreamSessionConfig, StreamWorker};
+use nx18_ray_core::stream_proto::{self, InputPacket, TouchPoint};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
+struct QueuedVideo {
+    codec: u8,
+    /// 0 = delta frame, 1 = keyframe, 2 = codec config CSD (Annex-B SPS/PPS/VPS).
+    flags: u8,
+    pts_us: u32,
+    data: Vec<u8>,
+}
+
+struct QueuedAudio {
+    is_pcm: bool,
+    pts_us: u32,
+    data: Vec<u8>,
+}
+
+struct CoreRuntime {
+    data_dir: PathBuf,
+    profile: Nx18Profile,
+    social: SocialService,
+    mac_client: Option<Arc<MacBeamClient>>,
+    stream: Option<StreamWorker>,
+    video_q: Arc<Mutex<VecDeque<QueuedVideo>>>,
+    audio_q: Arc<Mutex<VecDeque<QueuedAudio>>>,
+    haptics_q: Arc<Mutex<VecDeque<stream_proto::HapticsPacket>>>,
+    local_server: Option<BeamLinkHandle>,
+    build_progress: Arc<Mutex<(bool, f32, String)>>,
+}
+
+static CORE: OnceLock<Mutex<CoreRuntime>> = OnceLock::new();
+
+fn with_core<T>(f: impl FnOnce(&mut CoreRuntime) -> T) -> Option<T> {
+    let mtx = CORE.get()?;
+    let mut guard = mtx.lock().ok()?;
+    Some(f(&mut guard))
+}
+
+fn jstr(env: &mut JNIEnv, s: &str) -> jstring {
+    env.new_string(s)
+        .map(|js| js.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+fn read_jstr(env: &mut JNIEnv, s: &JString) -> String {
+    env.get_string(s)
+        .map(|g| g.into())
+        .unwrap_or_default()
+}
+
+fn json_ok(val: serde_json::Value) -> String {
+    serde_json::json!({ "ok": true, "data": val }).to_string()
+}
+
+fn json_err(msg: impl ToString) -> String {
+    serde_json::json!({ "ok": false, "error": msg.to_string() }).to_string()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_initCore(
+    mut env: JNIEnv,
+    _cls: JClass,
+    files_dir: JString,
+) -> jstring {
+    let dir_str = read_jstr(&mut env, &files_dir);
+    let data_dir = PathBuf::from(dir_str).join("nx18_ray");
+    let _ = std::fs::create_dir_all(&data_dir);
+    let _ = CORE.get_or_init(|| {
+        let profile = Nx18Profile::load(&data_dir);
+        let social = SocialService::load(&data_dir, None);
+        let mac_client = PairedMacConfig::load(&data_dir).map(|c| Arc::new(MacBeamClient::new(c)));
+        Mutex::new(CoreRuntime {
+            data_dir,
+            profile,
+            social,
+            mac_client,
+            stream: None,
+            video_q: Arc::new(Mutex::new(VecDeque::with_capacity(16))),
+            audio_q: Arc::new(Mutex::new(VecDeque::with_capacity(32))),
+            haptics_q: Arc::new(Mutex::new(VecDeque::with_capacity(8))),
+            local_server: None,
+            build_progress: Arc::new(Mutex::new((false, 0.0, String::new()))),
+        })
+    });
+    jstr(&mut env, &json_ok(serde_json::json!({ "initialized": true })))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_getProfileJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = with_core(|c| {
+        let id = c.social.identity(&c.profile.name).ok();
+        let friend_code = id.as_ref().map(|i| i.friend_code.clone()).unwrap_or_default();
+        let friend_link = id.as_ref().map(build_friend_link).unwrap_or_default();
+        json_ok(serde_json::json!({
+            "name": c.profile.name,
+            "picture_base64": c.profile.picture_base64,
+            "friend_code": friend_code,
+            "friend_link": friend_link,
+            "linked_to_mac": c.profile.linked_to_mac,
+            "linked_mac_name": c.profile.linked_mac_name,
+            "relay_url": c.social.relay_url,
+        }))
+    })
+    .unwrap_or_else(|| json_err("Core not initialized"));
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_setProfileName(
+    mut env: JNIEnv,
+    _cls: JClass,
+    name: JString,
+) -> jstring {
+    let raw = read_jstr(&mut env, &name);
+    let out = with_core(|c| match c.profile.set_name(&raw) {
+        Ok(()) => {
+            let _ = c.profile.save(&c.data_dir);
+            json_ok(serde_json::json!({ "name": c.profile.name }))
+        }
+        Err(e) => json_err(e),
+    })
+    .unwrap_or_else(|| json_err("Core not initialized"));
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_setProfileAvatar(
+    mut env: JNIEnv,
+    _cls: JClass,
+    bytes: JByteArray,
+) -> jstring {
+    let raw = env.convert_byte_array(bytes).unwrap_or_default();
+    let out = with_core(|c| match c.profile.set_picture_bytes(&raw) {
+        Ok(()) => {
+            let _ = c.profile.save(&c.data_dir);
+            json_ok(serde_json::json!({ "updated": true }))
+        }
+        Err(e) => json_err(e),
+    })
+    .unwrap_or_else(|| json_err("Core not initialized"));
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_pairWithMac(
+    mut env: JNIEnv,
+    _cls: JClass,
+    host: JString,
+    port: jint,
+    code: JString,
+    device_name: JString,
+) -> jstring {
+    let h = read_jstr(&mut env, &host);
+    let cd = read_jstr(&mut env, &code);
+    let dev = read_jstr(&mut env, &device_name);
+    let res = beam_client::pair_with_mac(&h, port as u16, &cd, &dev);
+    let out = match res {
+        Ok(cfg) => {
+            with_core(|c| {
+                let _ = cfg.save(&c.data_dir);
+                let name = cfg.mac_name.clone();
+                let has_remote = cfg.has_remote();
+                c.mac_client = Some(Arc::new(MacBeamClient::new(cfg)));
+                json_ok(serde_json::json!({ "mac_name": name, "has_remote": has_remote }))
+            })
+            .unwrap_or_else(|| json_err("Core not initialized"))
+        }
+        Err(e) => json_err(format!("{e:#}")),
+    };
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_getMacStatusJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = with_core(|c| {
+        if let Some(cli) = &c.mac_client {
+            json_ok(serde_json::json!({
+                "paired": true,
+                "mac_name": cli.config.mac_name,
+                "has_remote": cli.config.has_remote(),
+                "using_remote": cli.using_remote.load(std::sync::atomic::Ordering::Relaxed),
+            }))
+        } else {
+            json_ok(serde_json::json!({ "paired": false }))
+        }
+    })
+    .unwrap_or_else(|| json_err("Core not initialized"));
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_unpairMac(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = with_core(|c| {
+        PairedMacConfig::clear(&c.data_dir);
+        c.mac_client = None;
+        json_ok(serde_json::json!({ "paired": false }))
+    })
+    .unwrap_or_else(|| json_err("Core not initialized"));
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_listMacGamesJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let cli = with_core(|c| c.mac_client.clone()).flatten();
+    let out = match cli {
+        Some(c) => match c.list_games() {
+            Ok(games) => json_ok(serde_json::to_value(games).unwrap_or_default()),
+            Err(e) => json_err(format!("{e:#}")),
+        },
+        None => json_err("Not paired with a Mac running NX 18 Beam."),
+    };
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_fetchMacGameArt(
+    mut env: JNIEnv,
+    _cls: JClass,
+    title_id: JString,
+) -> jbyteArray {
+    let tid = read_jstr(&mut env, &title_id);
+    let cli = with_core(|c| c.mac_client.clone()).flatten();
+    let bytes = cli
+        .and_then(|c| c.fetch_game_art(&tid).ok())
+        .unwrap_or_default();
+    env.byte_array_from_slice(&bytes)
+        .map(|a| a.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_syncProfileWithMac(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let cli = with_core(|c| c.mac_client.clone()).flatten();
+    let Some(cli) = cli else {
+        return jstr(&mut env, &json_err("Pair with your Mac first."));
+    };
+    let out = match cli.pull_social_sync() {
+        Ok(sync) => with_core(|c| {
+            let _ = c.social.apply_mac_sync(sync.key_bundle, &sync.social_state, Some(&sync.relay_url));
+            c.profile.name = sync.profile_name;
+            c.profile.picture_base64 = sync.profile_picture_base64;
+            c.profile.linked_to_mac = true;
+            c.profile.linked_mac_name = Some(cli.config.mac_name.clone());
+            let _ = c.profile.save(&c.data_dir);
+            json_ok(serde_json::json!({ "friend_code": sync.friend_code, "name": c.profile.name }))
+        })
+        .unwrap_or_else(|| json_err("Core not initialized")),
+        Err(e) => json_err(format!("{e:#}")),
+    };
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_resetStandaloneIdentity(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = with_core(|c| match c.social.reset_standalone_identity() {
+        Ok(id) => {
+            c.profile.linked_to_mac = false;
+            c.profile.linked_mac_name = None;
+            let _ = c.profile.save(&c.data_dir);
+            json_ok(serde_json::json!({ "friend_code": id.friend_code }))
+        }
+        Err(e) => json_err(e),
+    })
+    .unwrap_or_else(|| json_err("Core not initialized"));
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_getFriendsSnapshotJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = with_core(|c| json_ok(serde_json::to_value(&c.social.state).unwrap_or_default()))
+        .unwrap_or_else(|| json_err("Core not initialized"));
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_refreshSocialNow(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = with_core(|c| match c.social.refresh_from_relay(&c.profile.name) {
+        Ok(msg) => json_ok(serde_json::json!({ "message": msg })),
+        Err(e) => json_err(format!("{e:#}")),
+    })
+    .unwrap_or_else(|| json_err("Core not initialized"));
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_addFriend(
+    mut env: JNIEnv,
+    _cls: JClass,
+    code_or_link: JString,
+) -> jstring {
+    let raw = read_jstr(&mut env, &code_or_link);
+    let out = with_core(|c| match c.social.add_friend(&c.profile.name, &raw) {
+        Ok(rec) => json_ok(serde_json::to_value(rec).unwrap_or_default()),
+        Err(e) => json_err(format!("{e:#}")),
+    })
+    .unwrap_or_else(|| json_err("Core not initialized"));
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_acceptFriend(
+    mut env: JNIEnv,
+    _cls: JClass,
+    code: JString,
+) -> jstring {
+    let raw = read_jstr(&mut env, &code);
+    let out = with_core(|c| match c.social.accept_friend(&c.profile.name, &raw) {
+        Ok(()) => json_ok(serde_json::json!({ "accepted": true })),
+        Err(e) => json_err(format!("{e:#}")),
+    })
+    .unwrap_or_else(|| json_err("Core not initialized"));
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_sendChatMessage(
+    mut env: JNIEnv,
+    _cls: JClass,
+    friend_code: JString,
+    text: JString,
+) -> jstring {
+    let fc = read_jstr(&mut env, &friend_code);
+    let txt = read_jstr(&mut env, &text);
+    let out = with_core(|c| match c.social.send_text_message(&c.profile.name, &fc, &txt) {
+        Ok(msg) => json_ok(serde_json::to_value(msg).unwrap_or_default()),
+        Err(e) => json_err(format!("{e:#}")),
+    })
+    .unwrap_or_else(|| json_err("Core not initialized"));
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_startStreamSession(
+    mut env: JNIEnv,
+    _cls: JClass,
+    title_id: JString,
+    width: jint,
+    height: jint,
+    fps: jint,
+    bitrate_kbps: jint,
+    codec: JString,
+    mute_mac: jint,
+) -> jstring {
+    let tid = read_jstr(&mut env, &title_id);
+    let cod = read_jstr(&mut env, &codec);
+    let cli = with_core(|c| c.mac_client.clone()).flatten();
+    let Some(cli) = cli else {
+        return jstr(&mut env, &json_err("Pair with a Mac first."));
+    };
+    let resp = match cli.start_stream(
+        &tid,
+        width as u16,
+        height as u16,
+        fps as u16,
+        bitrate_kbps as u32,
+        &cod,
+        false,
+        mute_mac != 0,
+    ) {
+        Ok(r) => r,
+        Err(e) => return jstr(&mut env, &json_err(format!("{e:#}"))),
+    };
+
+    let out = with_core(|c| {
+        if let Some(mut old) = c.stream.take() {
+            old.stop();
+        }
+        if let Ok(mut vq) = c.video_q.lock() { vq.clear(); }
+        if let Ok(mut aq) = c.audio_q.lock() { aq.clear(); }
+        if let Ok(mut hq) = c.haptics_q.lock() { hq.clear(); }
+
+        let vq = Arc::clone(&c.video_q);
+        let aq = Arc::clone(&c.audio_q);
+        let hq = Arc::clone(&c.haptics_q);
+        let cfg = StreamSessionConfig {
+            host: resp.connect_host.clone(),
+            udp_port: resp.udp_port,
+            session_key_hex: resp.session_key_hex.clone(),
+            initial_fps: resp.fps,
+            tunnel_host: if resp.used_remote_tunnel { Some("127.0.0.1".to_string()) } else { None },
+            tunnel_port: resp.tunnel_port,
+            tunnel_path: resp.tunnel_path.clone(),
+            tunnel_bearer_token: resp.tunnel_bearer_token.clone(),
+        };
+        match StreamWorker::start(cfg, move |ev| match ev {
+            StreamEvent::VideoConfig(vc) => {
+                let csd = vc.to_annex_b_csd();
+                if !csd.is_empty() {
+                    if let Ok(mut q) = vq.lock() {
+                        q.push_back(QueuedVideo { codec: vc.codec, flags: 2, pts_us: 0, data: csd });
+                    }
+                }
+            }
+            StreamEvent::VideoFrame { config, frame } => {
+                let codec_id = config.as_ref().map(|x| x.codec).unwrap_or(stream_proto::CODEC_H264);
+                let data = if codec_id == stream_proto::CODEC_AV1 {
+                    frame.data
+                } else {
+                    let csd = if frame.is_keyframe { config.as_ref().map(|x| x.to_annex_b_csd()) } else { None };
+                    stream_proto::avcc_frame_to_annex_b(&frame.data, csd.as_deref())
+                };
+                if let Ok(mut q) = vq.lock() {
+                    while q.len() > 24 {
+                        q.pop_front();
+                    }
+                    q.push_back(QueuedVideo {
+                        codec: codec_id,
+                        flags: if frame.is_keyframe { 1 } else { 0 },
+                        pts_us: frame.pts_us,
+                        data,
+                    });
+                }
+            }
+            StreamEvent::Audio(ap) => {
+                if let Ok(mut q) = aq.lock() {
+                    while q.len() > 64 {
+                        q.pop_front();
+                    }
+                    q.push_back(QueuedAudio {
+                        is_pcm: ap.is_pcm,
+                        pts_us: ap.pts_us,
+                        data: ap.data,
+                    });
+                }
+            }
+            StreamEvent::Haptics(hp) => {
+                if let Ok(mut q) = hq.lock() {
+                    if q.len() > 8 { q.pop_front(); }
+                    q.push_back(hp);
+                }
+            }
+            StreamEvent::Failed(_) => {}
+        }) {
+            Ok(worker) => {
+                c.stream = Some(worker);
+                c.social.presence = FriendPresence::InGame;
+                c.social.active_title_id = Some(resp.title_id.clone());
+                c.social.active_game_name = Some(resp.title.clone());
+                json_ok(serde_json::to_value(&resp).unwrap_or_default())
+            }
+            Err(e) => json_err(format!("{e:#}")),
+        }
+    })
+    .unwrap_or_else(|| json_err("Core not initialized"));
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_pollVideoFrame(
+    env: JNIEnv,
+    _cls: JClass,
+) -> jbyteArray {
+    // Wire format: [codec:u8][flags:u8][pts_us:u32_le][bytes...]
+    // flags: 0 = delta frame, 1 = keyframe, 2 = codec config CSD
+    let item = with_core(|c| c.video_q.lock().ok().and_then(|mut q| q.pop_front())).flatten();
+    let Some(v) = item else {
+        return std::ptr::null_mut();
+    };
+    let mut out = Vec::with_capacity(6 + v.data.len());
+    out.push(v.codec);
+    out.push(v.flags);
+    out.extend_from_slice(&v.pts_us.to_le_bytes());
+    out.extend_from_slice(&v.data);
+    env.byte_array_from_slice(&out)
+        .map(|a| a.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_pollAudioPacket(
+    env: JNIEnv,
+    _cls: JClass,
+) -> jbyteArray {
+    // Wire format: [is_pcm:u8][pts_us:u32_le][bytes...]
+    let item = with_core(|c| c.audio_q.lock().ok().and_then(|mut q| q.pop_front())).flatten();
+    let Some(a) = item else {
+        return std::ptr::null_mut();
+    };
+    let mut out = Vec::with_capacity(5 + a.data.len());
+    out.push(if a.is_pcm { 1 } else { 0 });
+    out.extend_from_slice(&a.pts_us.to_le_bytes());
+    out.extend_from_slice(&a.data);
+    env.byte_array_from_slice(&out)
+        .map(|a| a.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_pollHapticsJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let item = with_core(|c| c.haptics_q.lock().ok().and_then(|mut q| q.pop_front())).flatten();
+    match item {
+        Some(hp) => jstr(&mut env, &serde_json::to_string(&hp).unwrap_or_default()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_sendInputState(
+    env: JNIEnv,
+    _cls: JClass,
+    buttons: jlong,
+    lx: jint,
+    ly: jint,
+    rx: jint,
+    ry: jint,
+    motion_floats: JFloatArray,
+    touch_floats: JFloatArray,
+) {
+    let mut inp = InputPacket {
+        buttons: buttons as u64,
+        lx,
+        ly,
+        rx,
+        ry,
+        ..Default::default()
+    };
+    if !motion_floats.is_null() {
+        let mut m = [0f32; 6];
+        if env.get_float_array_region(&motion_floats, 0, &mut m).is_ok() {
+            inp.has_motion = true;
+            inp.acc = [m[0], m[1], m[2]];
+            inp.rot = [m[3], m[4], m[5]];
+        }
+    }
+    if !touch_floats.is_null() {
+        if let Ok(len) = env.get_array_length(&touch_floats) {
+            let n = (len as usize).min(12);
+            if n >= 3 {
+                let mut t = vec![0f32; n];
+                if env.get_float_array_region(&touch_floats, 0, &mut t).is_ok() {
+                    for chunk in t.chunks_exact(3).take(4) {
+                        inp.touches.push(TouchPoint {
+                            id: chunk[0] as u8,
+                            x: chunk[1],
+                            y: chunk[2],
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let _ = with_core(|c| {
+        if let Some(st) = &c.stream {
+            st.update_input(inp);
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_getStreamStatsJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = with_core(|c| {
+        let st = c.stream.as_ref().map(|s| s.stats()).unwrap_or_default();
+        serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string())
+    })
+    .unwrap_or_else(|| "{}".to_string());
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_stopStreamSession(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let cli = with_core(|c| {
+        if let Some(mut old) = c.stream.take() {
+            old.stop();
+        }
+        c.social.presence = FriendPresence::Online;
+        c.social.active_title_id = None;
+        c.social.active_game_name = None;
+        c.mac_client.clone()
+    })
+    .flatten();
+    if let Some(c) = cli {
+        let _ = c.stop_stream();
+    }
+    jstr(&mut env, &json_ok(serde_json::json!({ "stopped": true })))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_inspectNxJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+    nx_path: JString,
+) -> jstring {
+    let p = PathBuf::from(read_jstr(&mut env, &nx_path));
+    let out = match builder::verify_nx_integrity(&p) {
+        Ok(r) => json_ok(serde_json::to_value(r).unwrap_or_default()),
+        Err(e) => json_err(format!("{e:#}")),
+    };
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_buildVirtualCartJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+    spec_json: JString,
+) -> jstring {
+    #[derive(serde::Deserialize)]
+    struct BuildReq {
+        base_path: String,
+        out_nx_path: String,
+        prod_keys_path: Option<String>,
+        playable_mode: Option<bool>,
+        compress_zstd: Option<bool>,
+    }
+    let raw = read_jstr(&mut env, &spec_json);
+    let Ok(req) = serde_json::from_str::<BuildReq>(&raw) else {
+        return jstr(&mut env, &json_err("Invalid build spec JSON"));
+    };
+    let prog = with_core(|c| Arc::clone(&c.build_progress));
+    if let Some(p) = &prog {
+        if let Ok(mut g) = p.lock() { *g = (true, 0.0, "Starting build…".to_string()); }
+    }
+    let prog_cb = prog.clone();
+    let res = builder::build_virtual_cart(
+        &BuildJob {
+            base_path: PathBuf::from(req.base_path),
+            update_paths: Vec::new(),
+            dlc_paths: Vec::new(),
+            title_id: None,
+            prod_keys_path: req.prod_keys_path.map(PathBuf::from),
+            out_nx_path: PathBuf::from(req.out_nx_path),
+            mode: if req.playable_mode.unwrap_or(true) {
+                BuildMode::PlayableCodeAndData
+            } else {
+                BuildMode::DataOnly
+            },
+            compress_zstd: req.compress_zstd.unwrap_or(true),
+            extras: ExtraMediaSpec::default(),
+        },
+        move |step, f| {
+            if let Some(p) = &prog_cb {
+                if let Ok(mut g) = p.lock() {
+                    *g = (true, f, step.to_string());
+                }
+            }
+        },
+    );
+    if let Some(p) = &prog {
+        if let Ok(mut g) = p.lock() { *g = (false, 1.0, "Done".to_string()); }
+    }
+    let out = match res {
+        Ok(rep) => json_ok(serde_json::to_value(rep).unwrap_or_default()),
+        Err(e) => json_err(format!("{e:#}")),
+    };
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_getBuildProgressJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = with_core(|c| {
+        let (active, frac, step) = c
+            .build_progress
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or((false, 0.0, String::new()));
+        serde_json::json!({ "active": active, "fraction": frac, "step": step }).to_string()
+    })
+    .unwrap_or_else(|| "{}".to_string());
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_startLocalCartServer(
+    mut env: JNIEnv,
+    _cls: JClass,
+    cart_dir: JString,
+    port: jint,
+) -> jstring {
+    let dir = PathBuf::from(read_jstr(&mut env, &cart_dir));
+    let out = with_core(|c| {
+        if let Some(mut old) = c.local_server.take() {
+            old.stop();
+        }
+        match beam_server::start_server(dir, port as u16) {
+            Ok(h) => {
+                let info = serde_json::json!({
+                    "running": true,
+                    "ip": h.local_ip,
+                    "port": h.port,
+                    "pairing_code": h.pairing_code(),
+                    "game_count": h.game_count(),
+                });
+                c.local_server = Some(h);
+                json_ok(info)
+            }
+            Err(e) => json_err(format!("{e:#}")),
+        }
+    })
+    .unwrap_or_else(|| json_err("Core not initialized"));
+    jstr(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_stopLocalCartServer(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let _ = with_core(|c| {
+        if let Some(mut old) = c.local_server.take() {
+            old.stop();
+        }
+    });
+    jstr(&mut env, &json_ok(serde_json::json!({ "running": false })))
+}

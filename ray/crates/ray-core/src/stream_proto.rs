@@ -1,0 +1,869 @@
+//! Portable Beam Stream v1 wire protocol, RFC 8439 ChaCha20-Poly1305 AEAD,
+//! 2048-packet sliding replay window, single-packet XOR FEC recovery,
+//! ordered frame reassembler, AVCC/HVCC -> Annex-B NALU conversion, and
+//! zero-delay AV1 IVF framing. Matches `dm/host/dm_stream_proto.h` byte-for-byte.
+
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
+use std::collections::BTreeMap;
+
+pub const MAGIC: u32 = 0x5331_584E; // "NX1S" LE
+pub const VERSION: u8 = 1;
+pub const HDR_LEN: usize = 16;
+pub const TAG_LEN: usize = 16;
+pub const MAX_FRAG: usize = 1150;
+pub const MAX_PACKET: usize = 1400;
+pub const MAX_TOUCHES: usize = 4;
+pub const MAX_PARAM_SETS: usize = 16;
+pub const REPLAY_WORDS: usize = 32;
+
+pub const DIR_H2C: u32 = 0x0043_3248; // "H2C\0"
+pub const DIR_C2H: u32 = 0x0048_3243; // "C2H\0"
+
+pub const PKT_VIDEO_FRAG: u8 = 0x01;
+pub const PKT_VIDEO_FEC: u8 = 0x02;
+pub const PKT_AUDIO_OPUS: u8 = 0x03;
+pub const PKT_HAPTICS: u8 = 0x04;
+pub const PKT_VIDEO_CONFIG: u8 = 0x05;
+pub const PKT_PONG: u8 = 0x06;
+
+pub const PKT_INPUT: u8 = 0x10;
+pub const PKT_FEEDBACK: u8 = 0x11;
+pub const PKT_HELLO: u8 = 0x12;
+pub const PKT_BYE: u8 = 0x13;
+
+pub const CODEC_H264: u8 = 1;
+pub const CODEC_HEVC: u8 = 2;
+pub const CODEC_AV1: u8 = 3;
+
+pub const FLAG_KEYFRAME: u16 = 1 << 0;
+pub const FLAG_HDR10: u16 = 1 << 1;
+pub const FLAG_10BIT: u16 = 1 << 2;
+pub const FLAG_END_OF_FRAME: u16 = 1 << 3;
+pub const FLAG_AUDIO_PCM: u16 = 1 << 4;
+
+pub const FB_REQ_IDR: u32 = 1 << 0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacketHeader {
+    pub pkt_type: u8,
+    pub flags: u16,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoConfig {
+    pub codec: u8,
+    pub width: u16,
+    pub height: u16,
+    pub fps: u16,
+    pub flags: u8,
+    pub param_sets: Vec<Vec<u8>>,
+}
+
+impl VideoConfig {
+    pub fn is_10bit(&self) -> bool {
+        (self.flags & (FLAG_10BIT as u8)) != 0
+    }
+
+    pub fn is_hdr(&self) -> bool {
+        (self.flags & (FLAG_HDR10 as u8)) != 0
+    }
+
+    pub fn codec_label(&self) -> &'static str {
+        match self.codec {
+            CODEC_AV1 => "AV1",
+            CODEC_HEVC if self.is_10bit() => "HEVC 10-bit",
+            CODEC_HEVC => "HEVC",
+            CODEC_H264 => "H.264",
+            _ => "Unknown",
+        }
+    }
+
+    /// Converts raw H.264/HEVC parameter sets into Annex-B (`00 00 00 01`-prefixed) CSD bytes.
+    pub fn to_annex_b_csd(&self) -> Vec<u8> {
+        let cap: usize = self.param_sets.iter().map(|p| 4 + p.len()).sum();
+        let mut out = Vec::with_capacity(cap);
+        for ps in &self.param_sets {
+            if !ps.is_empty() {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(ps);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoFrag {
+    pub frame_id: u32,
+    pub frag_idx: u16,
+    pub frag_count: u16,
+    pub pts_us: u32,
+    pub is_keyframe: bool,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoFec {
+    pub frame_id: u32,
+    pub group_start: u16,
+    pub group_count: u16,
+    pub len_xor: u16,
+    pub parity: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioPacket {
+    pub seq: u32,
+    pub pts_us: u32,
+    pub frames: u16,
+    pub is_pcm: bool,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HapticsPacket {
+    pub player: u8,
+    pub epoch: u32,
+    pub amp_low: [f32; 2],
+    pub freq_low: [f32; 2],
+    pub amp_high: [f32; 2],
+    pub freq_high: [f32; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TouchPoint {
+    pub id: u8,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct InputPacket {
+    pub buttons: u64,
+    pub lx: i32,
+    pub ly: i32,
+    pub rx: i32,
+    pub ry: i32,
+    pub has_motion: bool,
+    pub player_idx: u8,
+    pub acc: [f32; 3],
+    pub rot: [f32; 3],
+    pub touches: Vec<TouchPoint>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FeedbackPacket {
+    pub last_frame_id: u32,
+    pub rtt_us: u32,
+    pub loss_ppm: u32,
+    pub decode_us: u32,
+    pub flags: u32,
+    pub client_ts_us: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplayWindow {
+    max_seq: u64,
+    words: [u64; REPLAY_WORDS],
+    initialized: bool,
+}
+
+impl Default for ReplayWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReplayWindow {
+    pub fn new() -> Self {
+        Self {
+            max_seq: 0,
+            words: [0u64; REPLAY_WORDS],
+            initialized: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.max_seq = 0;
+        self.words = [0u64; REPLAY_WORDS];
+        self.initialized = false;
+    }
+
+    fn shift_left(&mut self, diff: u64) {
+        let total_bits = (REPLAY_WORDS * 64) as u64;
+        if diff >= total_bits {
+            self.words = [0u64; REPLAY_WORDS];
+            return;
+        }
+        let wshift = (diff / 64) as usize;
+        let bshift = (diff % 64) as u32;
+        if wshift > 0 {
+            for i in (wshift..REPLAY_WORDS).rev() {
+                self.words[i] = self.words[i - wshift];
+            }
+            for i in 0..wshift {
+                self.words[i] = 0;
+            }
+        }
+        if bshift > 0 {
+            let rshift = 64 - bshift;
+            for i in (1..REPLAY_WORDS).rev() {
+                self.words[i] = (self.words[i] << bshift) | (self.words[i - 1] >> rshift);
+            }
+            self.words[0] <<= bshift;
+        }
+    }
+
+    pub fn check(&mut self, seq: u64) -> bool {
+        if seq == 0 {
+            return false;
+        }
+        if !self.initialized {
+            self.initialized = true;
+            self.max_seq = seq;
+            self.words = [0u64; REPLAY_WORDS];
+            self.words[0] = 1;
+            return true;
+        }
+        if seq > self.max_seq {
+            let diff = seq - self.max_seq;
+            self.shift_left(diff);
+            self.words[0] |= 1;
+            self.max_seq = seq;
+            return true;
+        }
+        let diff = self.max_seq - seq;
+        if diff >= (REPLAY_WORDS * 64) as u64 {
+            return false;
+        }
+        let wi = (diff / 64) as usize;
+        let bit = 1u64 << (diff % 64);
+        if (self.words[wi] & bit) != 0 {
+            return false;
+        }
+        self.words[wi] |= bit;
+        true
+    }
+}
+
+pub fn parse_hex_key(hex: &str) -> Option<[u8; 32]> {
+    let s = hex.trim();
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn make_nonce(dir_salt: u32, seq: u64) -> [u8; 12] {
+    let mut n = [0u8; 12];
+    n[0..4].copy_from_slice(&dir_salt.to_le_bytes());
+    n[4..12].copy_from_slice(&seq.to_le_bytes());
+    n
+}
+
+pub fn pack_packet(
+    key: &[u8; 32],
+    dir_salt: u32,
+    pkt_type: u8,
+    flags: u16,
+    seq: u64,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    if seq == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(HDR_LEN + payload.len() + TAG_LEN);
+    out.extend_from_slice(&MAGIC.to_le_bytes());
+    out.push(VERSION);
+    out.push(pkt_type);
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
+    let hdr_copy: [u8; HDR_LEN] = out[..HDR_LEN].try_into().ok()?;
+    let mut buf = payload.to_vec();
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let nonce_bytes = make_nonce(dir_salt, seq);
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), &hdr_copy, &mut buf)
+        .ok()?;
+    out.extend_from_slice(&buf);
+    out.extend_from_slice(tag.as_slice());
+    Some(out)
+}
+
+pub fn unpack_packet(
+    key: &[u8; 32],
+    dir_salt: u32,
+    datagram: &[u8],
+) -> Option<(PacketHeader, Vec<u8>)> {
+    if datagram.len() < HDR_LEN + TAG_LEN {
+        return None;
+    }
+    let magic = u32::from_le_bytes(datagram[0..4].try_into().ok()?);
+    let ver = datagram[4];
+    if magic != MAGIC || ver != VERSION {
+        return None;
+    }
+    let pkt_type = datagram[5];
+    let flags = u16::from_le_bytes(datagram[6..8].try_into().ok()?);
+    let seq = u64::from_le_bytes(datagram[8..16].try_into().ok()?);
+    if seq == 0 {
+        return None;
+    }
+    let ct_end = datagram.len() - TAG_LEN;
+    let mut buf = datagram[HDR_LEN..ct_end].to_vec();
+    let tag = Tag::from_slice(&datagram[ct_end..]);
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let nonce_bytes = make_nonce(dir_salt, seq);
+    cipher
+        .decrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), &datagram[..HDR_LEN], &mut buf, tag)
+        .ok()?;
+    Some((
+        PacketHeader {
+            pkt_type,
+            flags,
+            seq,
+        },
+        buf,
+    ))
+}
+
+pub fn decode_video_config(buf: &[u8]) -> Option<VideoConfig> {
+    if buf.len() < 10 {
+        return None;
+    }
+    let codec = buf[0];
+    let width = u16::from_le_bytes(buf[2..4].try_into().ok()?);
+    let height = u16::from_le_bytes(buf[4..6].try_into().ok()?);
+    let fps = u16::from_le_bytes(buf[6..8].try_into().ok()?);
+    let ps_count = buf[8] as usize;
+    let flags = buf[9];
+    if ps_count > MAX_PARAM_SETS {
+        return None;
+    }
+    let mut pos = 10usize;
+    let mut param_sets = Vec::with_capacity(ps_count);
+    for _ in 0..ps_count {
+        if pos + 2 > buf.len() {
+            return None;
+        }
+        let n = u16::from_le_bytes(buf[pos..pos + 2].try_into().ok()?) as usize;
+        pos += 2;
+        if pos + n > buf.len() {
+            return None;
+        }
+        param_sets.push(buf[pos..pos + n].to_vec());
+        pos += n;
+    }
+    if pos != buf.len() {
+        return None;
+    }
+    Some(VideoConfig {
+        codec,
+        width,
+        height,
+        fps,
+        flags,
+        param_sets,
+    })
+}
+
+pub fn decode_video_frag(buf: &[u8], hdr_flags: u16) -> Option<VideoFrag> {
+    if buf.len() < 14 {
+        return None;
+    }
+    let frame_id = u32::from_le_bytes(buf[0..4].try_into().ok()?);
+    let frag_idx = u16::from_le_bytes(buf[4..6].try_into().ok()?);
+    let frag_count = u16::from_le_bytes(buf[6..8].try_into().ok()?);
+    let pts_us = u32::from_le_bytes(buf[8..12].try_into().ok()?);
+    let data_len = u16::from_le_bytes(buf[12..14].try_into().ok()?) as usize;
+    if 14 + data_len != buf.len() {
+        return None;
+    }
+    Some(VideoFrag {
+        frame_id,
+        frag_idx,
+        frag_count,
+        pts_us,
+        is_keyframe: (hdr_flags & FLAG_KEYFRAME) != 0,
+        data: buf[14..].to_vec(),
+    })
+}
+
+pub fn decode_video_fec(buf: &[u8]) -> Option<VideoFec> {
+    if buf.len() < 12 {
+        return None;
+    }
+    let frame_id = u32::from_le_bytes(buf[0..4].try_into().ok()?);
+    let group_start = u16::from_le_bytes(buf[4..6].try_into().ok()?);
+    let group_count = u16::from_le_bytes(buf[6..8].try_into().ok()?);
+    let len_xor = u16::from_le_bytes(buf[8..10].try_into().ok()?);
+    let parity_len = u16::from_le_bytes(buf[10..12].try_into().ok()?) as usize;
+    if 12 + parity_len != buf.len() {
+        return None;
+    }
+    Some(VideoFec {
+        frame_id,
+        group_start,
+        group_count,
+        len_xor,
+        parity: buf[12..].to_vec(),
+    })
+}
+
+pub fn decode_audio(buf: &[u8], hdr_flags: u16) -> Option<AudioPacket> {
+    if buf.len() < 12 {
+        return None;
+    }
+    let seq = u32::from_le_bytes(buf[0..4].try_into().ok()?);
+    let pts_us = u32::from_le_bytes(buf[4..8].try_into().ok()?);
+    let frames = u16::from_le_bytes(buf[8..10].try_into().ok()?);
+    let data_len = u16::from_le_bytes(buf[10..12].try_into().ok()?) as usize;
+    if 12 + data_len != buf.len() {
+        return None;
+    }
+    Some(AudioPacket {
+        seq,
+        pts_us,
+        frames,
+        is_pcm: (hdr_flags & FLAG_AUDIO_PCM) != 0,
+        data: buf[12..].to_vec(),
+    })
+}
+
+pub fn decode_haptics(buf: &[u8]) -> Option<HapticsPacket> {
+    if buf.len() < 40 {
+        return None;
+    }
+    let f = |off: usize| f32::from_le_bytes(buf[off..off + 4].try_into().unwrap_or([0; 4]));
+    Some(HapticsPacket {
+        player: buf[0],
+        epoch: u32::from_le_bytes(buf[4..8].try_into().ok()?),
+        amp_low: [f(8), f(24)],
+        freq_low: [f(12), f(28)],
+        amp_high: [f(16), f(32)],
+        freq_high: [f(20), f(36)],
+    })
+}
+
+pub fn encode_input(inp: &InputPacket) -> Vec<u8> {
+    let tc = inp.touches.len().min(MAX_TOUCHES);
+    let mut out = Vec::with_capacity(52 + tc * 12);
+    out.extend_from_slice(&inp.buttons.to_le_bytes());
+    out.extend_from_slice(&inp.lx.to_le_bytes());
+    out.extend_from_slice(&inp.ly.to_le_bytes());
+    out.extend_from_slice(&inp.rx.to_le_bytes());
+    out.extend_from_slice(&inp.ry.to_le_bytes());
+    out.push(if inp.has_motion { 1 } else { 0 });
+    out.push(tc as u8);
+    out.push(inp.player_idx);
+    out.push(0);
+    for v in &inp.acc {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in &inp.rot {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for t in inp.touches.iter().take(tc) {
+        out.push(t.id);
+        out.extend_from_slice(&[0, 0, 0]);
+        out.extend_from_slice(&t.x.to_le_bytes());
+        out.extend_from_slice(&t.y.to_le_bytes());
+    }
+    out
+}
+
+pub fn encode_feedback(fb: &FeedbackPacket) -> [u8; 24] {
+    let mut out = [0u8; 24];
+    out[0..4].copy_from_slice(&fb.last_frame_id.to_le_bytes());
+    out[4..8].copy_from_slice(&fb.rtt_us.to_le_bytes());
+    out[8..12].copy_from_slice(&fb.loss_ppm.to_le_bytes());
+    out[12..16].copy_from_slice(&fb.decode_us.to_le_bytes());
+    out[16..20].copy_from_slice(&fb.flags.to_le_bytes());
+    out[20..24].copy_from_slice(&fb.client_ts_us.to_le_bytes());
+    out
+}
+
+pub fn decode_pong(buf: &[u8]) -> Option<u32> {
+    if buf.len() < 4 {
+        return None;
+    }
+    Some(u32::from_le_bytes(buf[0..4].try_into().ok()?))
+}
+
+/// Converts a length-prefixed AVCC/HVCC bitstream frame (`[u32_be len][nalu]...`) into Annex-B (`00 00 00 01`).
+/// When `prepend_csd` is provided (on keyframes), prepends the Annex-B parameter sets ahead of the frame slices.
+pub fn avcc_frame_to_annex_b(frame: &[u8], prepend_csd: Option<&[u8]>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(frame.len() + prepend_csd.map(|c| c.len()).unwrap_or(0) + 16);
+    if let Some(csd) = prepend_csd {
+        out.extend_from_slice(csd);
+    }
+    let mut off = 0usize;
+    let mut parsed_any = false;
+    while off + 4 <= frame.len() {
+        let len = u32::from_be_bytes([frame[off], frame[off + 1], frame[off + 2], frame[off + 3]]) as usize;
+        off += 4;
+        if len == 0 || off + len > frame.len() {
+            // If payload was already Annex-B or malformed length prefix, fall back cleanly.
+            if !parsed_any {
+                out.clear();
+                if let Some(csd) = prepend_csd {
+                    out.extend_from_slice(csd);
+                }
+                out.extend_from_slice(frame);
+            }
+            break;
+        }
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(&frame[off..off + len]);
+        off += len;
+        parsed_any = true;
+    }
+    out
+}
+
+/// Generates a 32-byte IVF container header for zero-delay AV1 piping into decoders like FFmpeg.
+pub fn ivf_stream_header(width: u16, height: u16, fps: u16) -> [u8; 32] {
+    let mut h = [0u8; 32];
+    h[0..4].copy_from_slice(b"DKIF");
+    h[4..6].copy_from_slice(&0u16.to_le_bytes()); // version
+    h[6..8].copy_from_slice(&32u16.to_le_bytes()); // header length
+    h[8..12].copy_from_slice(b"AV01");
+    h[12..14].copy_from_slice(&width.to_le_bytes());
+    h[14..16].copy_from_slice(&height.to_le_bytes());
+    h[16..20].copy_from_slice(&(fps.max(1) as u32).to_le_bytes()); // rate
+    h[20..24].copy_from_slice(&1u32.to_le_bytes()); // scale
+    h[24..28].copy_from_slice(&0u32.to_le_bytes()); // frame count (live)
+    h
+}
+
+/// Generates a 12-byte IVF frame header wrapping raw AV1 OBUs.
+pub fn ivf_frame_header(frame_len: usize, pts: u64) -> [u8; 12] {
+    let mut h = [0u8; 12];
+    h[0..4].copy_from_slice(&(frame_len as u32).to_le_bytes());
+    h[4..12].copy_from_slice(&pts.to_le_bytes());
+    h
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssembledFrame {
+    pub frame_id: u32,
+    pub pts_us: u32,
+    pub is_keyframe: bool,
+    pub data: Vec<u8>,
+}
+
+struct PendingFrame {
+    frame_id: u32,
+    frag_count: usize,
+    pts_us: u32,
+    is_keyframe: bool,
+    frags: Vec<Option<Vec<u8>>>,
+    received: usize,
+    fec_packets: Vec<VideoFec>,
+    completed: Option<Vec<u8>>,
+}
+
+pub struct FrameAssembler {
+    pending: BTreeMap<u32, PendingFrame>,
+    last_completed_id: u32,
+    expected_frame_id: u32,
+    awaiting_keyframe: bool,
+    pub dropped_frames: u64,
+    pub fec_recovered: u64,
+}
+
+impl Default for FrameAssembler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrameAssembler {
+    pub fn new() -> Self {
+        Self {
+            pending: BTreeMap::new(),
+            last_completed_id: 0,
+            expected_frame_id: 0,
+            awaiting_keyframe: true,
+            dropped_frames: 0,
+            fec_recovered: 0,
+        }
+    }
+
+    pub fn is_awaiting_keyframe(&self) -> bool {
+        self.awaiting_keyframe
+    }
+
+    pub fn mark_need_keyframe(&mut self) {
+        self.awaiting_keyframe = true;
+    }
+
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        self.last_completed_id = 0;
+        self.expected_frame_id = 0;
+        self.awaiting_keyframe = true;
+    }
+
+    pub fn push_frag(&mut self, frag: VideoFrag) -> (Vec<AssembledFrame>, bool) {
+        if frag.frag_count == 0 || frag.frag_idx >= frag.frag_count {
+            return (Vec::new(), false);
+        }
+        if !self.awaiting_keyframe && self.last_completed_id != 0 && frag.frame_id <= self.last_completed_id {
+            return (Vec::new(), false);
+        }
+
+        let mut drop_req = false;
+        if self.pending.len() > 24 {
+            let stale: Vec<u32> = self
+                .pending
+                .keys()
+                .copied()
+                .filter(|&k| k < frag.frame_id.saturating_sub(2))
+                .collect();
+            for k in stale {
+                if let Some(p) = self.pending.remove(&k) {
+                    if p.completed.is_none() {
+                        self.dropped_frames += 1;
+                    }
+                }
+            }
+            if !self.awaiting_keyframe {
+                self.awaiting_keyframe = true;
+                drop_req = true;
+            }
+        }
+
+        let pf = self.pending.entry(frag.frame_id).or_insert_with(|| PendingFrame {
+            frame_id: frag.frame_id,
+            frag_count: frag.frag_count as usize,
+            pts_us: frag.pts_us,
+            is_keyframe: frag.is_keyframe,
+            frags: vec![None; frag.frag_count as usize],
+            received: 0,
+            fec_packets: Vec::new(),
+            completed: None,
+        });
+
+        if pf.completed.is_some() {
+            let (frames, req) = self.drain_ready();
+            return (frames, drop_req || req);
+        }
+        if pf.frag_count != frag.frag_count as usize {
+            return (Vec::new(), drop_req);
+        }
+        let idx = frag.frag_idx as usize;
+        if pf.frags[idx].is_none() {
+            pf.frags[idx] = Some(frag.data);
+            pf.received += 1;
+        }
+        let mut recovered = 0u64;
+        apply_fec(pf, &mut recovered);
+        self.fec_recovered += recovered;
+        if pf.received == pf.frag_count {
+            pf.completed = Some(build_payload(pf));
+            pf.frags.clear();
+            pf.fec_packets.clear();
+        }
+        let (frames, req) = self.drain_ready();
+        (frames, drop_req || req)
+    }
+
+    pub fn push_fec(&mut self, fec: VideoFec) -> (Vec<AssembledFrame>, bool) {
+        let Some(pf) = self.pending.get_mut(&fec.frame_id) else {
+            return (Vec::new(), false);
+        };
+        if pf.completed.is_some() {
+            return (Vec::new(), false);
+        }
+        pf.fec_packets.push(fec);
+        let mut recovered = 0u64;
+        apply_fec(pf, &mut recovered);
+        self.fec_recovered += recovered;
+        if pf.received == pf.frag_count {
+            pf.completed = Some(build_payload(pf));
+            pf.frags.clear();
+            pf.fec_packets.clear();
+        }
+        self.drain_ready()
+    }
+
+    fn drain_ready(&mut self) -> (Vec<AssembledFrame>, bool) {
+        let mut ready = Vec::new();
+        let mut req_idr = false;
+
+        let newest_kf = self
+            .pending
+            .values()
+            .filter(|pf| {
+                pf.completed.is_some()
+                    && pf.is_keyframe
+                    && (self.awaiting_keyframe || pf.frame_id >= self.expected_frame_id)
+            })
+            .map(|pf| pf.frame_id)
+            .max();
+
+        if let Some(fid) = newest_kf {
+            let older: Vec<u32> = self.pending.keys().copied().filter(|&k| k <= fid).collect();
+            let mut kf_frame = None;
+            for k in older {
+                if let Some(p) = self.pending.remove(&k) {
+                    if k == fid {
+                        if let Some(data) = p.completed {
+                            kf_frame = Some(AssembledFrame {
+                                frame_id: fid,
+                                pts_us: p.pts_us,
+                                is_keyframe: true,
+                                data,
+                            });
+                        }
+                    } else if p.completed.is_none() {
+                        self.dropped_frames += 1;
+                    }
+                }
+            }
+            if let Some(kf) = kf_frame {
+                self.awaiting_keyframe = false;
+                self.last_completed_id = fid;
+                self.expected_frame_id = fid.wrapping_add(1);
+                ready.push(kf);
+            }
+        }
+
+        if !self.awaiting_keyframe {
+            loop {
+                let is_done = self
+                    .pending
+                    .get(&self.expected_frame_id)
+                    .map(|p| p.completed.is_some())
+                    .unwrap_or(false);
+                if !is_done {
+                    break;
+                }
+                if let Some(p) = self.pending.remove(&self.expected_frame_id) {
+                    if let Some(data) = p.completed {
+                        ready.push(AssembledFrame {
+                            frame_id: p.frame_id,
+                            pts_us: p.pts_us,
+                            is_keyframe: p.is_keyframe,
+                            data,
+                        });
+                    }
+                }
+                self.last_completed_id = self.expected_frame_id;
+                self.expected_frame_id = self.expected_frame_id.wrapping_add(1);
+            }
+
+            let cur_done = self
+                .pending
+                .get(&self.expected_frame_id)
+                .map(|p| p.completed.is_some())
+                .unwrap_or(false);
+            if !cur_done {
+                let next_done = self
+                    .pending
+                    .get(&self.expected_frame_id.wrapping_add(1))
+                    .map(|p| p.completed.is_some())
+                    .unwrap_or(false);
+                let max_id = self.pending.keys().copied().max().unwrap_or(0);
+                if next_done || max_id >= self.expected_frame_id.wrapping_add(2) {
+                    self.awaiting_keyframe = true;
+                    self.dropped_frames += 1;
+                    let stale: Vec<u32> = self
+                        .pending
+                        .keys()
+                        .copied()
+                        .filter(|&k| k < max_id && !self.pending.get(&k).map(|p| p.is_keyframe).unwrap_or(false))
+                        .collect();
+                    for k in stale {
+                        self.pending.remove(&k);
+                    }
+                    req_idr = true;
+                }
+            }
+        }
+
+        (ready, req_idr)
+    }
+}
+
+fn apply_fec(pf: &mut PendingFrame, recovered_counter: &mut u64) {
+    for fec in &pf.fec_packets {
+        let start = fec.group_start as usize;
+        let end = start + fec.group_count as usize;
+        if end > pf.frag_count || end > pf.frags.len() {
+            continue;
+        }
+        let mut missing_idx = None;
+        let mut missing_count = 0usize;
+        for idx in start..end {
+            if pf.frags[idx].is_none() {
+                missing_idx = Some(idx);
+                missing_count += 1;
+            }
+        }
+        if missing_count != 1 {
+            continue;
+        }
+        let miss = missing_idx.unwrap();
+        let mut rec_len = fec.len_xor as usize;
+        for idx in start..end {
+            if idx != miss {
+                if let Some(f) = &pf.frags[idx] {
+                    rec_len ^= f.len();
+                }
+            }
+        }
+        if rec_len > fec.parity.len() {
+            continue;
+        }
+        let mut rec = fec.parity[..rec_len].to_vec();
+        for idx in start..end {
+            if idx != miss {
+                if let Some(f) = &pf.frags[idx] {
+                    let n = f.len().min(rec_len);
+                    for j in 0..n {
+                        rec[j] ^= f[j];
+                    }
+                }
+            }
+        }
+        pf.frags[miss] = Some(rec);
+        pf.received += 1;
+        *recovered_counter += 1;
+    }
+}
+
+fn build_payload(pf: &PendingFrame) -> Vec<u8> {
+    let total: usize = pf.frags.iter().filter_map(|f| f.as_ref().map(|v| v.len())).sum();
+    let mut out = Vec::with_capacity(total);
+    for f in &pf.frags {
+        if let Some(v) = f {
+            out.extend_from_slice(v);
+        }
+    }
+    out
+}
+
+/// Encodes a single-packet XOR parity block (used in tests and verification).
+pub fn fec_xor_encode(frags: &[&[u8]]) -> (Vec<u8>, u16) {
+    let mut max_len = 0usize;
+    let mut len_xor = 0u16;
+    for f in frags {
+        max_len = max_len.max(f.len());
+        len_xor ^= f.len() as u16;
+    }
+    let mut parity = vec![0u8; max_len];
+    for f in frags {
+        for (i, &b) in f.iter().enumerate() {
+            parity[i] ^= b;
+        }
+    }
+    (parity, len_xor)
+}

@@ -1,8 +1,0 @@
-[Desktop Entry]
-Name=NX18 Builder
-Comment=Build NX18-exclusive Virtual Carts (.nx) for NX18 X3 on macOS and iOS
-Exec=nx18-builder %F
-Terminal=false
-Type=Application
-Categories=Utility;Game;Archiving;
-StartupWMClass=com.nx18.builder

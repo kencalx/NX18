@@ -4,10 +4,10 @@
 import Foundation
 import Observation
 
-/// Which NX 18 Beam sets up: the X2.0 release tag ("System X2.0"); a later Beam moves it to the next release's tag
+/// Which NX 18 Beam sets up: the System X3.0 preview branch ("x3-preview")
 enum BeamSystem {
-    static let ref = "X2.0.2"
-    static let shown = "X2.0.2"
+    static let ref = "x3-preview"
+    static let shown = "X3.0 Preview"
 }
 
 struct SetupEvent: Decodable, Sendable, Equatable {

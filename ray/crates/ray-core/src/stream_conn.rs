@@ -1,0 +1,678 @@
+//! Dual-transport Beam Stream v1 session worker:
+//! - LAN / Tailscale: direct UDP `NX1S` datagrams (125 Hz input heartbeat, 40 Hz feedback).
+//! - WAN / Cellular / Cloud Bridge: `HTTP/1.1 101 Upgrade: nx18-stream` tunnel with
+//!   `[u16_be len][NX1S]` framing (20-60 Hz input, 20 Hz feedback, auto-reconnect).
+
+use crate::stream_proto::{
+    self, AssembledFrame, AudioPacket, FeedbackPacket, FrameAssembler, HapticsPacket, InputPacket,
+    ReplayWindow, VideoConfig,
+};
+use anyhow::{anyhow, bail, Context, Result};
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    VideoConfig(VideoConfig),
+    VideoFrame {
+        config: Option<VideoConfig>,
+        frame: AssembledFrame,
+    },
+    Audio(AudioPacket),
+    Haptics(HapticsPacket),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct StreamStats {
+    pub width: u16,
+    pub height: u16,
+    pub fps: u16,
+    pub codec_label: String,
+    pub rtt_ms: f32,
+    pub jitter_ms: f32,
+    pub loss_pct: f32,
+    pub fec_recovered: u64,
+    pub frames_assembled: u64,
+    pub is_tunnel: bool,
+    pub connected: bool,
+}
+
+pub struct StreamSessionConfig {
+    pub host: String,
+    pub udp_port: u16,
+    pub session_key_hex: String,
+    pub initial_fps: u16,
+    pub tunnel_host: Option<String>,
+    pub tunnel_port: Option<u16>,
+    pub tunnel_path: Option<String>,
+    pub tunnel_bearer_token: Option<String>,
+}
+
+struct SharedState {
+    input: Mutex<InputPacket>,
+    stats: Mutex<StreamStats>,
+    need_idr: AtomicBool,
+    c2h_seq: AtomicU64,
+    last_frame_id: AtomicU64,
+    decode_us: AtomicU64,
+}
+
+pub struct StreamWorker {
+    stop: Arc<AtomicBool>,
+    shared: Arc<SharedState>,
+    io_thread: Option<JoinHandle<()>>,
+    input_thread: Option<JoinHandle<()>>,
+}
+
+impl StreamWorker {
+    pub fn start(
+        cfg: StreamSessionConfig,
+        on_event: impl Fn(StreamEvent) + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let key = stream_proto::parse_hex_key(&cfg.session_key_hex)
+            .ok_or_else(|| anyhow!("Invalid 64-hex stream session key"))?;
+        let is_tunnel = cfg.tunnel_path.is_some() && cfg.tunnel_port.is_some();
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(SharedState {
+            input: Mutex::new(InputPacket::default()),
+            stats: Mutex::new(StreamStats {
+                fps: cfg.initial_fps.clamp(30, 120),
+                codec_label: "HEVC".to_string(),
+                is_tunnel,
+                connected: false,
+                ..Default::default()
+            }),
+            need_idr: AtomicBool::new(true),
+            c2h_seq: AtomicU64::new(0),
+            last_frame_id: AtomicU64::new(0),
+            decode_us: AtomicU64::new(0),
+        });
+        let on_event = Arc::new(on_event);
+        let t0 = Instant::now();
+
+        if is_tunnel {
+            let t_host = cfg.tunnel_host.unwrap_or_else(|| "127.0.0.1".to_string());
+            let t_port = cfg.tunnel_port.unwrap_or(41818);
+            let t_path = cfg.tunnel_path.unwrap();
+            let t_tok = cfg.tunnel_bearer_token.unwrap_or_default();
+
+            let (stream, remainder) = open_stream_tunnel(&t_host, t_port, &t_path, &t_tok)?;
+            let tcp_writer = Arc::new(Mutex::new(stream.try_clone()?));
+
+            let send_fn: Arc<dyn Fn(u8, &[u8]) + Send + Sync> = {
+                let writer = Arc::clone(&tcp_writer);
+                let shared = Arc::clone(&shared);
+                Arc::new(move |pkt_type: u8, payload: &[u8]| {
+                    let seq = shared.c2h_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(wire) =
+                        stream_proto::pack_packet(&key, stream_proto::DIR_C2H, pkt_type, 0, seq, payload)
+                    {
+                        if wire.len() <= 2048 {
+                            let mut framed = Vec::with_capacity(2 + wire.len());
+                            framed.extend_from_slice(&(wire.len() as u16).to_be_bytes());
+                            framed.extend_from_slice(&wire);
+                            if let Ok(mut w) = writer.lock() {
+                                let _ = w.write_all(&framed);
+                            }
+                        }
+                    }
+                })
+            };
+
+            // Initial HELLO
+            send_fn(stream_proto::PKT_HELLO, &[]);
+
+            let io_thread = {
+                let stop = Arc::clone(&stop);
+                let shared = Arc::clone(&shared);
+                let on_event = Arc::clone(&on_event);
+                let send_fn = Arc::clone(&send_fn);
+                thread::Builder::new()
+                    .name("nx18-ray-stream-tcp".to_string())
+                    .spawn(move || {
+                        run_tunnel_rx_loop(
+                            stream,
+                            remainder,
+                            key,
+                            t0,
+                            stop,
+                            shared,
+                            on_event,
+                            send_fn,
+                            t_host,
+                            t_port,
+                            t_path,
+                            t_tok,
+                            tcp_writer,
+                        );
+                    })?
+            };
+
+            let input_thread = {
+                let stop = Arc::clone(&stop);
+                let shared = Arc::clone(&shared);
+                thread::Builder::new()
+                    .name("nx18-ray-stream-input".to_string())
+                    .spawn(move || run_input_loop(stop, shared, send_fn, true))?
+            };
+
+            Ok(Self {
+                stop,
+                shared,
+                io_thread: Some(io_thread),
+                input_thread: Some(input_thread),
+            })
+        } else {
+            let addr_str = format!("{}:{}", cfg.host, cfg.udp_port);
+            let sock = UdpSocket::bind("0.0.0.0:0").context("bind UDP stream socket")?;
+            let remote = addr_str
+                .to_socket_addrs()?
+                .next()
+                .ok_or_else(|| anyhow!("Could not resolve stream endpoint {addr_str}"))?;
+            sock.connect(remote).context("connect UDP stream socket")?;
+            sock.set_read_timeout(Some(Duration::from_millis(12)))?;
+            let sock_send = sock.try_clone()?;
+
+            let send_fn: Arc<dyn Fn(u8, &[u8]) + Send + Sync> = {
+                let shared = Arc::clone(&shared);
+                Arc::new(move |pkt_type: u8, payload: &[u8]| {
+                    let seq = shared.c2h_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(wire) =
+                        stream_proto::pack_packet(&key, stream_proto::DIR_C2H, pkt_type, 0, seq, payload)
+                    {
+                        let _ = sock_send.send(&wire);
+                    }
+                })
+            };
+
+            send_fn(stream_proto::PKT_HELLO, &[]);
+
+            let io_thread = {
+                let stop = Arc::clone(&stop);
+                let shared = Arc::clone(&shared);
+                let on_event = Arc::clone(&on_event);
+                let send_fn = Arc::clone(&send_fn);
+                thread::Builder::new()
+                    .name("nx18-ray-stream-udp".to_string())
+                    .spawn(move || run_udp_rx_loop(sock, key, t0, stop, shared, on_event, send_fn))?
+            };
+
+            let input_thread = {
+                let stop = Arc::clone(&stop);
+                let shared = Arc::clone(&shared);
+                thread::Builder::new()
+                    .name("nx18-ray-stream-input".to_string())
+                    .spawn(move || run_input_loop(stop, shared, send_fn, false))?
+            };
+
+            Ok(Self {
+                stop,
+                shared,
+                io_thread: Some(io_thread),
+                input_thread: Some(input_thread),
+            })
+        }
+    }
+
+    pub fn update_input(&self, inp: InputPacket) {
+        if let Ok(mut g) = self.shared.input.lock() {
+            *g = inp;
+        }
+    }
+
+    pub fn note_decode_us(&self, us: u64) {
+        self.shared.decode_us.store(us, Ordering::Relaxed);
+    }
+
+    pub fn request_idr(&self) {
+        self.shared.need_idr.store(true, Ordering::Relaxed);
+    }
+
+    pub fn stats(&self) -> StreamStats {
+        self.shared
+            .stats
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(j) = self.io_thread.take() {
+            let _ = j.join();
+        }
+        if let Some(j) = self.input_thread.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for StreamWorker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn open_stream_tunnel(
+    host: &str,
+    port: u16,
+    path: &str,
+    bearer_token: &str,
+) -> Result<(TcpStream, Vec<u8>)> {
+    let addr = format!("{host}:{port}");
+    let mut stream = TcpStream::connect_timeout(
+        &addr
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| anyhow!("Could not resolve tunnel {addr}"))?,
+        Duration::from_secs(6),
+    )
+    .context("connect to local stream tunnel proxy")?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer_token}\r\nConnection: Upgrade\r\nUpgrade: nx18-stream\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes())?;
+    stream.flush()?;
+
+    let mut acc = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 2048];
+    let sep = loop {
+        let n = stream.read(&mut tmp)?;
+        if n == 0 {
+            bail!("Stream tunnel closed before HTTP 101 handshake completed");
+        }
+        acc.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if acc.len() > 16_384 {
+            bail!("Invalid stream tunnel handshake response");
+        }
+    };
+    let head = String::from_utf8_lossy(&acc[..sep - 4]);
+    let status = head.lines().next().unwrap_or("");
+    if !status.starts_with("HTTP/1.1 101") && !status.starts_with("HTTP/1.0 101") {
+        bail!("Mac rejected stream tunnel ({status}). Update NX 18 Beam on your Mac if needed.");
+    }
+    let remainder = acc[sep..].to_vec();
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(16)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    Ok((stream, remainder))
+}
+
+fn mono_us(t0: Instant) -> u32 {
+    let us = (t0.elapsed().as_micros() as u64) as u32;
+    if us == 0 { 1 } else { us }
+}
+
+struct RxProcessor {
+    replay: ReplayWindow,
+    assembler: FrameAssembler,
+    video_config: Option<VideoConfig>,
+    last_frame_arrival: Option<Instant>,
+    max_gap_ms: f32,
+    frames_assembled: u64,
+    prev_drops: u64,
+    prev_frames: u64,
+    last_loss_eval: Instant,
+    last_hello: Instant,
+    last_fb: Instant,
+    last_idr_req: Instant,
+    current_loss_ppm: u32,
+    rtt_us: u32,
+}
+
+impl RxProcessor {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            replay: ReplayWindow::new(),
+            assembler: FrameAssembler::new(),
+            video_config: None,
+            last_frame_arrival: None,
+            max_gap_ms: 0.0,
+            frames_assembled: 0,
+            prev_drops: 0,
+            prev_frames: 0,
+            last_loss_eval: now,
+            last_hello: now,
+            last_fb: now,
+            last_idr_req: now,
+            current_loss_ppm: 0,
+            rtt_us: 0,
+        }
+    }
+
+    fn handle_datagram(
+        &mut self,
+        key: &[u8; 32],
+        datagram: &[u8],
+        t0: Instant,
+        shared: &SharedState,
+        on_event: &dyn Fn(StreamEvent),
+    ) {
+        let Some((hdr, payload)) = stream_proto::unpack_packet(key, stream_proto::DIR_H2C, datagram) else {
+            return;
+        };
+        if !self.replay.check(hdr.seq) {
+            return;
+        }
+        match hdr.pkt_type {
+            stream_proto::PKT_VIDEO_CONFIG => {
+                if let Some(cfg) = stream_proto::decode_video_config(&payload) {
+                    if let Ok(mut st) = shared.stats.lock() {
+                        st.width = cfg.width;
+                        st.height = cfg.height;
+                        if cfg.fps >= 30 && cfg.fps <= 120 {
+                            st.fps = cfg.fps;
+                        }
+                        st.codec_label = cfg.codec_label().to_string();
+                        st.connected = true;
+                    }
+                    self.video_config = Some(cfg.clone());
+                    on_event(StreamEvent::VideoConfig(cfg));
+                }
+            }
+            stream_proto::PKT_VIDEO_FRAG => {
+                if self.video_config.is_none() {
+                    shared.need_idr.store(true, Ordering::Relaxed);
+                }
+                if let Some(frag) = stream_proto::decode_video_frag(&payload, hdr.flags) {
+                    let (frames, req_idr) = self.assembler.push_frag(frag);
+                    if req_idr {
+                        shared.need_idr.store(true, Ordering::Relaxed);
+                    }
+                    self.emit_frames(frames, shared, on_event);
+                }
+            }
+            stream_proto::PKT_VIDEO_FEC => {
+                if let Some(fec) = stream_proto::decode_video_fec(&payload) {
+                    let (frames, req_idr) = self.assembler.push_fec(fec);
+                    if req_idr {
+                        shared.need_idr.store(true, Ordering::Relaxed);
+                    }
+                    self.emit_frames(frames, shared, on_event);
+                }
+            }
+            stream_proto::PKT_AUDIO_OPUS => {
+                if let Some(ap) = stream_proto::decode_audio(&payload, hdr.flags) {
+                    on_event(StreamEvent::Audio(ap));
+                }
+            }
+            stream_proto::PKT_HAPTICS => {
+                if let Some(hp) = stream_proto::decode_haptics(&payload) {
+                    on_event(StreamEvent::Haptics(hp));
+                }
+            }
+            stream_proto::PKT_PONG => {
+                if let Some(echoed) = stream_proto::decode_pong(&payload) {
+                    let sample = mono_us(t0).wrapping_sub(echoed);
+                    if sample < 2_000_000 {
+                        self.rtt_us = if self.rtt_us == 0 {
+                            sample
+                        } else {
+                            (self.rtt_us * 3 + sample) / 4
+                        };
+                        if let Ok(mut st) = shared.stats.lock() {
+                            st.rtt_ms = self.rtt_us as f32 / 1000.0;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_frames(
+        &mut self,
+        frames: Vec<AssembledFrame>,
+        shared: &SharedState,
+        on_event: &dyn Fn(StreamEvent),
+    ) {
+        if frames.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(prev) = self.last_frame_arrival {
+            let gap_ms = prev.elapsed().as_secs_f32() * 1000.0;
+            if gap_ms >= 3.0 && gap_ms < 1000.0 && gap_ms > self.max_gap_ms {
+                self.max_gap_ms = gap_ms;
+            }
+        }
+        self.last_frame_arrival = Some(now);
+
+        for f in frames {
+            self.frames_assembled += 1;
+            shared.last_frame_id.store(f.frame_id as u64, Ordering::Relaxed);
+            on_event(StreamEvent::VideoFrame {
+                config: self.video_config.clone(),
+                frame: f,
+            });
+        }
+        if let Ok(mut st) = shared.stats.lock() {
+            st.frames_assembled = self.frames_assembled;
+            st.fec_recovered = self.assembler.fec_recovered;
+            st.connected = true;
+        }
+    }
+
+    fn tick_timers(
+        &mut self,
+        t0: Instant,
+        shared: &SharedState,
+        send_fn: &(dyn Fn(u8, &[u8]) + Send + Sync),
+        fb_interval: Duration,
+    ) {
+        let now = Instant::now();
+        let no_frames = self.frames_assembled == 0;
+        if no_frames && now.duration_since(self.last_hello) >= Duration::from_millis(250) {
+            send_fn(stream_proto::PKT_HELLO, &[]);
+            self.last_hello = now;
+        }
+        if (no_frames || self.assembler.is_awaiting_keyframe())
+            && now.duration_since(self.last_idr_req) >= Duration::from_millis(100)
+        {
+            shared.need_idr.store(true, Ordering::Relaxed);
+            self.last_idr_req = now;
+        }
+        if now.duration_since(self.last_loss_eval) >= Duration::from_millis(500) {
+            let d_drops = self.assembler.dropped_frames.saturating_sub(self.prev_drops);
+            let d_frames = self.frames_assembled.saturating_sub(self.prev_frames);
+            self.prev_drops = self.assembler.dropped_frames;
+            self.prev_frames = self.frames_assembled;
+            let total = d_drops + d_frames;
+            self.current_loss_ppm = if total > 0 {
+                ((d_drops * 1_000_000) / total).min(1_000_000) as u32
+            } else {
+                0
+            };
+            if let Ok(mut st) = shared.stats.lock() {
+                st.loss_pct = self.current_loss_ppm as f32 / 10_000.0;
+                let frame_period_ms = 1000.0 / st.fps.max(30) as f32;
+                st.jitter_ms = (self.max_gap_ms - frame_period_ms).max(0.0);
+            }
+            self.max_gap_ms = 0.0;
+            self.last_loss_eval = now;
+        }
+        let need_idr = shared.need_idr.load(Ordering::Relaxed);
+        if need_idr || now.duration_since(self.last_fb) >= fb_interval {
+            let req_idr = shared.need_idr.swap(false, Ordering::Relaxed);
+            let fb = FeedbackPacket {
+                last_frame_id: shared.last_frame_id.load(Ordering::Relaxed) as u32,
+                rtt_us: self.rtt_us,
+                loss_ppm: self.current_loss_ppm,
+                decode_us: shared.decode_us.load(Ordering::Relaxed) as u32,
+                flags: if req_idr { stream_proto::FB_REQ_IDR } else { 0 },
+                client_ts_us: mono_us(t0),
+            };
+            let enc = stream_proto::encode_feedback(&fb);
+            send_fn(stream_proto::PKT_FEEDBACK, &enc);
+            self.last_fb = now;
+        }
+    }
+}
+
+fn run_udp_rx_loop(
+    sock: UdpSocket,
+    key: [u8; 32],
+    t0: Instant,
+    stop: Arc<AtomicBool>,
+    shared: Arc<SharedState>,
+    on_event: Arc<dyn Fn(StreamEvent) + Send + Sync>,
+    send_fn: Arc<dyn Fn(u8, &[u8]) + Send + Sync>,
+) {
+    let mut proc = RxProcessor::new();
+    let mut buf = [0u8; 2048];
+    while !stop.load(Ordering::Relaxed) {
+        if let Ok(n) = sock.recv(&mut buf) {
+            proc.handle_datagram(&key, &buf[..n], t0, &shared, &*on_event);
+            // Drain burst
+            let _ = sock.set_nonblocking(true);
+            while !stop.load(Ordering::Relaxed) {
+                match sock.recv(&mut buf) {
+                    Ok(m) if m > 0 => proc.handle_datagram(&key, &buf[..m], t0, &shared, &*on_event),
+                    _ => break,
+                }
+            }
+            let _ = sock.set_nonblocking(false);
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(12)));
+        }
+        proc.tick_timers(t0, &shared, &*send_fn, Duration::from_millis(25));
+    }
+    send_fn(stream_proto::PKT_BYE, &[]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tunnel_rx_loop(
+    mut stream: TcpStream,
+    initial_remainder: Vec<u8>,
+    key: [u8; 32],
+    t0: Instant,
+    stop: Arc<AtomicBool>,
+    shared: Arc<SharedState>,
+    on_event: Arc<dyn Fn(StreamEvent) + Send + Sync>,
+    send_fn: Arc<dyn Fn(u8, &[u8]) + Send + Sync>,
+    t_host: String,
+    t_port: u16,
+    t_path: String,
+    t_tok: String,
+    tcp_writer: Arc<Mutex<TcpStream>>,
+) {
+    let mut proc = RxProcessor::new();
+    let mut acc = initial_remainder;
+    let mut read_off = 0usize;
+    let mut scratch = [0u8; 65_536];
+    let mut reconnects = 0u32;
+
+    while !stop.load(Ordering::Relaxed) {
+        let mut disconnected = false;
+        match stream.read(&mut scratch) {
+            Ok(0) => disconnected = true,
+            Ok(n) => {
+                acc.extend_from_slice(&scratch[..n]);
+                while acc.len() - read_off >= 2 {
+                    let flen = ((acc[read_off] as usize) << 8) | (acc[read_off + 1] as usize);
+                    if !(16..=2048).contains(&flen) {
+                        disconnected = true;
+                        break;
+                    }
+                    if acc.len() - read_off < 2 + flen {
+                        break;
+                    }
+                    let start = read_off + 2;
+                    proc.handle_datagram(&key, &acc[start..start + flen], t0, &shared, &*on_event);
+                    read_off += 2 + flen;
+                }
+                if read_off == acc.len() {
+                    acc.clear();
+                    read_off = 0;
+                } else if read_off >= 32_768 {
+                    acc.drain(..read_off);
+                    read_off = 0;
+                }
+            }
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => disconnected = true,
+        }
+
+        if disconnected && !stop.load(Ordering::Relaxed) {
+            reconnects += 1;
+            if reconnects > 2 {
+                on_event(StreamEvent::Failed("Remote stream tunnel disconnected.".to_string()));
+                return;
+            }
+            thread::sleep(Duration::from_millis(250));
+            if let Ok((new_stream, rem)) = open_stream_tunnel(&t_host, t_port, &t_path, &t_tok) {
+                if let Ok(cloned) = new_stream.try_clone() {
+                    if let Ok(mut w) = tcp_writer.lock() {
+                        *w = cloned;
+                    }
+                }
+                stream = new_stream;
+                acc = rem;
+                read_off = 0;
+                proc.assembler.mark_need_keyframe();
+                shared.need_idr.store(true, Ordering::Relaxed);
+                send_fn(stream_proto::PKT_HELLO, &[]);
+                reconnects = 0;
+                continue;
+            } else {
+                on_event(StreamEvent::Failed("Remote stream tunnel reconnect failed.".to_string()));
+                return;
+            }
+        }
+
+        proc.tick_timers(t0, &shared, &*send_fn, Duration::from_millis(50));
+    }
+    send_fn(stream_proto::PKT_BYE, &[]);
+}
+
+fn run_input_loop(
+    stop: Arc<AtomicBool>,
+    shared: Arc<SharedState>,
+    send_fn: Arc<dyn Fn(u8, &[u8]) + Send + Sync>,
+    is_tunnel: bool,
+) {
+    let mut last_sent = Instant::now() - Duration::from_secs(1);
+    let mut last_pkt = InputPacket::default();
+    while !stop.load(Ordering::Relaxed) {
+        let pkt = shared.input.lock().map(|g| g.clone()).unwrap_or_default();
+        let active = pkt.buttons != 0
+            || pkt.lx != 0
+            || pkt.ly != 0
+            || pkt.rx != 0
+            || pkt.ry != 0
+            || !pkt.touches.is_empty();
+        let changed = pkt.buttons != last_pkt.buttons
+            || (pkt.lx - last_pkt.lx).abs() >= 64
+            || (pkt.ly - last_pkt.ly).abs() >= 64
+            || (pkt.rx - last_pkt.rx).abs() >= 64
+            || (pkt.ry - last_pkt.ry).abs() >= 64
+            || pkt.touches.len() != last_pkt.touches.len()
+            || !pkt.touches.is_empty();
+        let cadence = if is_tunnel {
+            Duration::from_millis(if active { 16 } else { 50 })
+        } else {
+            Duration::from_millis(8) // 125 Hz Wi-Fi anti-PSM heartbeat
+        };
+        if changed || last_sent.elapsed() >= cadence {
+            let enc = stream_proto::encode_input(&pkt);
+            send_fn(stream_proto::PKT_INPUT, &enc);
+            last_pkt = pkt;
+            last_sent = Instant::now();
+        }
+        thread::sleep(Duration::from_millis(4));
+    }
+}

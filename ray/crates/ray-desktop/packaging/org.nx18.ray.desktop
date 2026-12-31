@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=NX18 Ray
+Comment=Virtual Cart Builder & Tools, Beam Stream client (AV1/HEVC/H.264), and NX18 Profile & Friends
+Exec=nx18-ray %u
+Icon=nx18-ray
+Terminal=false
+Categories=Game;Utility;
+MimeType=application/x-nx18-cart;x-scheme-handler/nx18beam;

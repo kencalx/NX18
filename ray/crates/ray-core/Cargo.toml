@@ -1,0 +1,31 @@
+[package]
+name = "nx18-ray-core"
+version = "1.0.0"
+edition = "2021"
+description = "Shared cross-platform core for NX18 Ray (Virtual Cart builder/tools, Beam Link LAN/WAN tunnel, Beam Stream v1 protocol, NX18 Profile & E2EE Social)"
+
+[dependencies]
+nx18_ios_core = { package = "nx18-fast", path = "../../../dm/tools/nx18_fast" }
+anyhow = "1.0"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+getrandom = "0.2"
+hkdf = "0.12"
+hmac = "0.12"
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3.19"
+tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+uuid = { version = "1.11", features = ["v4"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Security_Cryptography"] }
+
+[dev-dependencies]
+nx18_ios_core = { package = "nx18-fast", path = "../../../dm/tools/nx18_fast", features = ["test-helpers"] }

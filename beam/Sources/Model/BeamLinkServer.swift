@@ -1633,6 +1633,14 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             return .data(BeamLinkHTTP.jsonResponse(["stopped": true]))
         }
 
+        if request.method == "GET" && path == "/api/v1/social/sync" {
+            return .data(handleSocialSyncGet(library: library))
+        }
+
+        if request.method == "POST" && path == "/api/v1/social/sync" {
+            return .data(handleSocialSyncPost(request, library: library))
+        }
+
         if request.method == "GET" && path == "/api/v1/stream/tunnel" {
             guard let active = activeStream else {
                 return .data(BeamLinkHTTP.errorResponse(status: 409, message: "No active stream session"))
@@ -2385,6 +2393,114 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             )
         }
         return BeamLinkHTTP.jsonResponse(GamesResponsePayload(games: summaries))
+    }
+
+    // MARK: - Paired Profile & Social Identity Sync (NX18 Ray)
+
+    struct SocialSyncRequestPayload: Codable, Sendable {
+        let profile_name: String?
+        let profile_picture_base64: String?
+        let social_state: SocialStateSnapshot?
+    }
+
+    struct SocialSyncResponsePayload: Codable, Sendable {
+        let profile_name: String
+        let profile_picture_base64: String?
+        let profile_stamp: String?
+        let friend_code: String
+        let relay_url: String
+        let key_bundle: SocialCrypto.KeyBundle
+        let social_state: SocialStateSnapshot
+    }
+
+    private func buildSocialSyncResponse(library: Library) -> Data {
+        let nx18URL = library.settings.nx18Folder
+        let profileDir = BeamProfile.folder(nx18: nx18URL)
+        let rawName = profileDir.flatMap {
+            (try? String(contentsOf: $0.appending(path: "name.txt"), encoding: .utf8))?
+                .split(separator: "\n")
+                .first
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+        }
+        let profileName = (rawName?.isEmpty == false) ? rawName! : "Player"
+        let pictureB64: String? = profileDir.flatMap { dir in
+            guard let data = try? Data(contentsOf: dir.appending(path: "picture.jpg")),
+                  !data.isEmpty, data.count <= 1_048_576 else { return nil }
+            return data.base64EncodedString()
+        }
+        let stampLine: String? = profileDir.flatMap { dir in
+            (try? String(contentsOf: dir.appending(path: "profile.stamp"), encoding: .utf8))?
+                .split(separator: "\n")
+                .first
+                .map(String.init)
+        }
+        let bundle = SocialCrypto.loadOrCreateKeyBundle(folderURL: nx18URL)
+        let friendCode: String
+        if let pub = bundle.signingPrivateKey?.publicKey.rawRepresentation {
+            friendCode = SocialCrypto.deriveFriendCode(signingPublicKey: pub)
+        } else {
+            friendCode = ""
+        }
+        let savedRelay = UserDefaults.standard.string(forKey: "nx18.social.relayURL")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let relayURL = (savedRelay?.isEmpty == false) ? savedRelay! : "https://nx18-social-relay.nx18-beam.workers.dev"
+        let snapshot = SocialStore.shared.load()
+        return BeamLinkHTTP.jsonResponse(SocialSyncResponsePayload(
+            profile_name: profileName,
+            profile_picture_base64: pictureB64,
+            profile_stamp: stampLine,
+            friend_code: friendCode,
+            relay_url: relayURL,
+            key_bundle: bundle,
+            social_state: snapshot
+        ))
+    }
+
+    private func handleSocialSyncGet(library: Library) -> Data {
+        buildSocialSyncResponse(library: library)
+    }
+
+    private func handleSocialSyncPost(_ request: BeamLinkHTTP.Request, library: Library) -> Data {
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        guard let payload = try? dec.decode(SocialSyncRequestPayload.self, from: request.body) else {
+            return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid social sync payload")
+        }
+
+        let targetProfileDir = BeamProfile.folder(nx18: library.settings.nx18Folder)
+            ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/nxnative/Profile", directoryHint: .isDirectory)
+
+        var wroteProfile = false
+        if let rawName = payload.profile_name {
+            guard let cleaned = NX18ProfileName.clean(rawName) else {
+                return BeamLinkHTTP.errorResponse(status: 400, message: NX18ProfileName.refusal)
+            }
+            let finalName = cleaned.isEmpty ? "Player" : cleaned
+            try? FileManager.default.createDirectory(at: targetProfileDir, withIntermediateDirectories: true)
+            try? (finalName + "\n").write(to: targetProfileDir.appending(path: "name.txt"), atomically: true, encoding: .utf8)
+            wroteProfile = true
+        }
+        if let picB64 = payload.profile_picture_base64, !picB64.isEmpty {
+            guard let picData = Data(base64Encoded: picB64), picData.count >= 16, picData.count <= 1_048_576 else {
+                return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid profile picture payload")
+            }
+            try? FileManager.default.createDirectory(at: targetProfileDir, withIntermediateDirectories: true)
+            try? picData.write(to: targetProfileDir.appending(path: "picture.jpg"), options: .atomic)
+            wroteProfile = true
+        }
+        if wroteProfile {
+            let stampURL = targetProfileDir.appending(path: "profile.stamp")
+            let prevGen = BeamProfile.Stamp.read(stampURL)?.generation ?? 0
+            let nextStamp = "\(prevGen + 1) \(NX18Profile.deviceID)\n"
+            try? nextStamp.write(to: stampURL, atomically: true, encoding: .utf8)
+            NotificationCenter.default.post(name: NX18Profile.changed, object: nil)
+        }
+
+        if let incomingState = payload.social_state {
+            let merged = SocialStateSnapshot.merge(local: SocialStore.shared.load(), remote: incomingState)
+            SocialStore.shared.save(merged)
+        }
+
+        return buildSocialSyncResponse(library: library)
     }
 
     // MARK: - Beam Stream v1 Control Plane

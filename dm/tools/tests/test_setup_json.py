@@ -63,6 +63,27 @@ class SetupJson(unittest.TestCase):
             events2 = [json.loads(line) for line in r2.stdout.splitlines()]
             self.assertNotIn('update', [e['id'] for e in events2 if e['ev'] == 'fixable'])
 
+    def test_check_offers_update_when_on_another_branch(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t) / 'NX18'
+            d.mkdir()
+            def git(*args):
+                subprocess.run(['git', '-C', str(d), *args], check=True, capture_output=True, text=True)
+            git('init', '-b', 'main')
+            git('remote', 'add', 'origin', 'https://github.com/kencalx/NX18.git')
+            (d / 'README.md').write_text('stub\n')
+            git('add', 'README.md')
+            git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'init')
+            git('update-ref', 'refs/remotes/origin/x3-preview', 'HEAD')
+            r = subprocess.run(['bash', str(SCRIPT), '--check', '--json', '--dir', str(d), '--ref', 'x3-preview'], capture_output=True, text=True, timeout=300)
+            events = [json.loads(line) for line in r.stdout.splitlines()]
+            self.assertIn('update', [e['id'] for e in events if e['ev'] == 'fixable'])
+            self.assertFalse(events[-1]['ready'])
+            git('checkout', '-b', 'x3-preview')
+            r2 = subprocess.run(['bash', str(SCRIPT), '--check', '--json', '--dir', str(d), '--ref', 'x3-preview'], capture_output=True, text=True, timeout=300)
+            events2 = [json.loads(line) for line in r2.stdout.splitlines()]
+            self.assertNotIn('update', [e['id'] for e in events2 if e['ev'] == 'fixable'])
+
 
 if __name__ == '__main__':
     unittest.main()

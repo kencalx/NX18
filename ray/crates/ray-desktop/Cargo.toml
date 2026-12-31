@@ -1,0 +1,35 @@
+[package]
+name = "nx18-ray"
+version = "1.0.0"
+edition = "2021"
+description = "NX18 Ray for Windows & Linux — Virtual Cart Builder & Tools, Beam Stream client (AV1/HEVC/H.264), and NX18 Profile & Friends"
+
+[[bin]]
+name = "nx18-ray"
+path = "src/main.rs"
+
+[dependencies]
+nx18-ray-core = { path = "../ray-core" }
+nx18_ios_core = { package = "nx18-fast", path = "../../../dm/tools/nx18_fast" }
+anyhow = "1.0"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+cpal = "0.15"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+gilrs = "0.11"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "ico"] }
+openh264 = "0.7"
+opus-decoder = "0.1"
+rfd = "0.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Console"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
+
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }

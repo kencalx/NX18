@@ -1,0 +1,98 @@
+# Builds NX18 Ray release binaries natively for Windows (x64), Linux (x64), and Android (arm64-v8a).
+# Manual-only (workflow_dispatch); downloaded and packaged locally by scripts/release/pack_ray_tester_bundle.sh.
+name: ray-release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ray-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build nx18-ray.exe
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup default stable
+          cargo build --release --manifest-path ray/Cargo.toml -p nx18-ray
+          test -f ray/target/release/nx18-ray.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nx18-ray-windows-x64
+          path: ray/target/release/nx18-ray.exe
+          if-no-files-found: error
+
+  linux-x64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Linux build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config nasm \
+            libasound2-dev libudev-dev libgtk-3-dev \
+            libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libgl1-mesa-dev
+      - name: Build and package nx18-ray tarball
+        run: |
+          set -euo pipefail
+          rustup default stable
+          cargo build --release --manifest-path ray/Cargo.toml -p nx18-ray
+          mkdir -p dist/nx18-ray-linux-x64
+          install -m 0755 ray/target/release/nx18-ray dist/nx18-ray-linux-x64/nx18-ray
+          install -m 0755 ray/crates/ray-desktop/packaging/install-local.sh dist/nx18-ray-linux-x64/install-local.sh
+          install -m 0644 ray/crates/ray-desktop/packaging/org.nx18.ray.desktop dist/nx18-ray-linux-x64/org.nx18.ray.desktop
+          install -m 0644 ray/assets/nx18-ray-mark.png dist/nx18-ray-linux-x64/nx18-ray-mark.png
+          tar -C dist -czf dist/nx18-ray-linux-x64.tar.gz nx18-ray-linux-x64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nx18-ray-linux-x64
+          path: dist/nx18-ray-linux-x64.tar.gz
+          if-no-files-found: error
+
+  android-arm64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build Android JNI library and APK
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="${JAVA_HOME_17_X64:-$(dirname "$(dirname "$(readlink -f "$(which javac)")")")}"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses >/dev/null || true
+            "$SDKMGR" "platforms;android-35" "build-tools;35.0.0" >/dev/null
+          fi
+          if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
+            export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          else
+            export ANDROID_NDK_HOME="$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -n 1)"
+          fi
+          rustup default stable
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --version 3.5.4 --locked
+          cargo ndk -t arm64-v8a -p 29 -o ray/android/app/src/main/jniLibs build --release --manifest-path ray/Cargo.toml -p nx18-ray-jni
+          test -f ray/android/app/src/main/jniLibs/arm64-v8a/libnx18_ray_jni.so
+          curl -fsSL https://services.gradle.org/distributions/gradle-8.10.2-bin.zip -o /tmp/gradle.zip
+          unzip -q /tmp/gradle.zip -d /tmp
+          /tmp/gradle-8.10.2/bin/gradle -p ray/android --no-daemon assembleRelease
+          mkdir -p dist
+          cp ray/android/app/build/outputs/apk/release/app-release.apk dist/NX18-Ray-X3.0-preview-Android-arm64.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nx18-ray-android-arm64
+          path: dist/NX18-Ray-X3.0-preview-Android-arm64.apk
+          if-no-files-found: error

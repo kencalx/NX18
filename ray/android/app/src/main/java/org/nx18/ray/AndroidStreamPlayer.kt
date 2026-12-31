@@ -1,0 +1,325 @@
+package org.nx18.ray
+
+import android.content.Context
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.media.MediaCodec
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.view.Surface
+import org.json.JSONObject
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
+
+object AndroidCodecProbe {
+    fun hasHardwareDecoder(mime: String): Boolean {
+        val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+        return list.codecInfos.any { info ->
+            !info.isEncoder &&
+                info.supportedTypes.any { it.equals(mime, ignoreCase = true) } &&
+                (if (Build.VERSION.SDK_INT >= 29) info.isHardwareAccelerated else !info.name.contains("sw", ignoreCase = true))
+        }
+    }
+
+    fun preferredCodec(): String = when {
+        hasHardwareDecoder(MediaFormat.MIMETYPE_VIDEO_AV1) -> "av1"
+        hasHardwareDecoder(MediaFormat.MIMETYPE_VIDEO_HEVC) -> "hevc"
+        else -> "h264"
+    }
+}
+
+class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
+    private val running = AtomicBoolean(false)
+    private var videoThread: Thread? = null
+    private var audioThread: Thread? = null
+    private var inputThread: Thread? = null
+    private var videoCodec: MediaCodec? = null
+    private var opusCodec: MediaCodec? = null
+    private var audioTrack: AudioTrack? = null
+    private var currentCodecId = 0
+    private var streamWidth = 1920
+    private var streamHeight = 1080
+
+    @Volatile var buttonsMask: Long = 0L
+    @Volatile var lx: Int = 0
+    @Volatile var ly: Int = 0
+    @Volatile var rx: Int = 0
+    @Volatile var ry: Int = 0
+    @Volatile var touchFloats: FloatArray? = null
+    @Volatile var latestStatsJson: String = "{}"
+
+    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+    private val accelValues = FloatArray(3)
+    private val gyroValues = FloatArray(3)
+    @Volatile private var hasMotion = false
+
+    fun start(surface: Surface, width: Int, height: Int, codecName: String) {
+        stop()
+        running.set(true)
+
+        sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
+            sensorManager.registerListener(this, it, 5000)
+        }
+        sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
+            sensorManager.registerListener(this, it, 5000)
+        }
+
+        val (codecId, mime) = when (codecName.lowercase()) {
+            "av1" -> 3 to MediaFormat.MIMETYPE_VIDEO_AV1
+            "hevc", "hevc10" -> 2 to MediaFormat.MIMETYPE_VIDEO_HEVC
+            else -> 1 to MediaFormat.MIMETYPE_VIDEO_AVC
+        }
+        streamWidth = width.coerceAtLeast(16)
+        streamHeight = height.coerceAtLeast(16)
+        currentCodecId = codecId
+        configureVideoDecoder(mime, streamWidth, streamHeight, surface)
+        configureAudioOutput()
+
+        videoThread = Thread({ runVideoLoop(surface) }, "nx18-ray-vid").apply { start() }
+        audioThread = Thread({ runAudioLoop() }, "nx18-ray-aud").apply { start() }
+        inputThread = Thread({ runInputAndHapticsLoop() }, "nx18-ray-inp").apply { start() }
+    }
+
+    private fun configureVideoDecoder(mime: String, width: Int, height: Int, surface: Surface) {
+        try {
+            videoCodec?.stop()
+            videoCodec?.release()
+        } catch (_: Exception) {}
+        val fmt = MediaFormat.createVideoFormat(mime, width.coerceAtLeast(16), height.coerceAtLeast(16))
+        if (Build.VERSION.SDK_INT >= 30) {
+            fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        }
+        fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
+        val mc = MediaCodec.createDecoderByType(mime)
+        mc.configure(fmt, surface, null, 0)
+        mc.start()
+        videoCodec = mc
+    }
+
+    private fun configureAudioOutput() {
+        val minBuf = AudioTrack.getMinBufferSize(
+            48_000,
+            AudioFormat.CHANNEL_OUT_STEREO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_GAME)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setSampleRate(48_000)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .build()
+            )
+            .setBufferSizeInBytes(maxOf(minBuf, 4800 * 4))
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .build()
+        track.play()
+        audioTrack = track
+
+        try {
+            val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, 48_000, 2)
+            // Standard 19-byte OpusHead CSD-0 (48 kHz stereo)
+            val opusHead = byteArrayOf(
+                'O'.code.toByte(), 'p'.code.toByte(), 'u'.code.toByte(), 's'.code.toByte(),
+                'H'.code.toByte(), 'e'.code.toByte(), 'a'.code.toByte(), 'd'.code.toByte(),
+                1, 2, 0, 0,
+                0x80.toByte(), 0xBB.toByte(), 0, 0,
+                0, 0, 0
+            )
+            val zero8 = ByteArray(8)
+            fmt.setByteBuffer("csd-0", ByteBuffer.wrap(opusHead))
+            fmt.setByteBuffer("csd-1", ByteBuffer.wrap(zero8))
+            fmt.setByteBuffer("csd-2", ByteBuffer.wrap(zero8))
+            val dec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_OPUS)
+            dec.configure(fmt, null, null, 0)
+            dec.start()
+            opusCodec = dec
+        } catch (_: Exception) {
+            opusCodec = null
+        }
+    }
+
+    private fun runVideoLoop(surface: Surface) {
+        val info = MediaCodec.BufferInfo()
+        while (running.get()) {
+            val pkt = RayBridge.pollVideoFrame()
+            if (pkt != null && pkt.size > 6) {
+                val codecId = pkt[0].toInt() and 0xFF
+                val frameFlags = pkt[1].toInt() and 0xFF
+                val ptsUs = ByteBuffer.wrap(pkt, 2, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFF_FFFFL
+                if (codecId != currentCodecId && codecId in 1..3) {
+                    currentCodecId = codecId
+                    val mime = when (codecId) {
+                        3 -> MediaFormat.MIMETYPE_VIDEO_AV1
+                        2 -> MediaFormat.MIMETYPE_VIDEO_HEVC
+                        else -> MediaFormat.MIMETYPE_VIDEO_AVC
+                    }
+                    try {
+                        configureVideoDecoder(mime, streamWidth, streamHeight, surface)
+                    } catch (_: Exception) {}
+                }
+                val mc = videoCodec
+                if (mc != null) {
+                    try {
+                        val inIdx = mc.dequeueInputBuffer(8_000)
+                        if (inIdx >= 0) {
+                            val inBuf = mc.getInputBuffer(inIdx)
+                            if (inBuf != null) {
+                                inBuf.clear()
+                                inBuf.put(pkt, 6, pkt.size - 6)
+                                val flags = when (frameFlags) {
+                                    2 -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                                    1 -> MediaCodec.BUFFER_FLAG_KEY_FRAME
+                                    else -> 0
+                                }
+                                mc.queueInputBuffer(inIdx, 0, pkt.size - 6, ptsUs, flags)
+                            }
+                        }
+                        var outIdx = mc.dequeueOutputBuffer(info, 0)
+                        while (outIdx >= 0) {
+                            mc.releaseOutputBuffer(outIdx, true)
+                            outIdx = mc.dequeueOutputBuffer(info, 0)
+                        }
+                    } catch (_: Exception) {}
+                }
+            } else {
+                Thread.sleep(2)
+            }
+        }
+    }
+
+    private fun runAudioLoop() {
+        val info = MediaCodec.BufferInfo()
+        while (running.get()) {
+            val pkt = RayBridge.pollAudioPacket()
+            if (pkt != null && pkt.size > 5) {
+                val isPcm = pkt[0].toInt() != 0
+                val ptsUs = ByteBuffer.wrap(pkt, 1, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFF_FFFFL
+                if (isPcm) {
+                    audioTrack?.write(pkt, 5, pkt.size - 5)
+                } else {
+                    val dec = opusCodec
+                    if (dec != null) {
+                        try {
+                            val inIdx = dec.dequeueInputBuffer(5_000)
+                            if (inIdx >= 0) {
+                                dec.getInputBuffer(inIdx)?.apply {
+                                    clear()
+                                    put(pkt, 5, pkt.size - 5)
+                                }
+                                dec.queueInputBuffer(inIdx, 0, pkt.size - 5, ptsUs, 0)
+                            }
+                            var outIdx = dec.dequeueOutputBuffer(info, 0)
+                            while (outIdx >= 0) {
+                                val outBuf = dec.getOutputBuffer(outIdx)
+                                if (outBuf != null && info.size > 0) {
+                                    val pcm = ByteArray(info.size)
+                                    outBuf.position(info.offset)
+                                    outBuf.get(pcm)
+                                    audioTrack?.write(pcm, 0, pcm.size)
+                                }
+                                dec.releaseOutputBuffer(outIdx, false)
+                                outIdx = dec.dequeueOutputBuffer(info, 0)
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+            } else {
+                Thread.sleep(3)
+            }
+        }
+    }
+
+    private fun runInputAndHapticsLoop() {
+        var tick = 0
+        while (running.get()) {
+            val motion = if (hasMotion) floatArrayOf(
+                accelValues[0], accelValues[1], accelValues[2],
+                gyroValues[0], gyroValues[1], gyroValues[2]
+            ) else null
+            RayBridge.sendInputState(buttonsMask, lx, ly, rx, ry, motion, touchFloats)
+
+            val hJson = RayBridge.pollHapticsJson()
+            if (hJson != null) {
+                playHaptics(hJson)
+            }
+            if (++tick % 30 == 0) {
+                latestStatsJson = RayBridge.getStreamStatsJson()
+            }
+            Thread.sleep(16)
+        }
+    }
+
+    private fun playHaptics(json: String) {
+        try {
+            val obj = JSONObject(json)
+            val lowArr = obj.getJSONArray("amp_low")
+            val highArr = obj.getJSONArray("amp_high")
+            val amp = maxOf(
+                lowArr.getDouble(0), lowArr.getDouble(1),
+                highArr.getDouble(0), highArr.getDouble(1)
+            ).toFloat()
+            if (amp <= 0.05f) return
+            val vAmp = (amp.coerceIn(0f, 1f) * 255f).toInt().coerceIn(1, 255)
+            val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= 31) {
+                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            vibrator?.vibrate(VibrationEffect.createOneShot(60, vAmp))
+        } catch (_: Exception) {}
+    }
+
+    override fun onSensorChanged(event: SensorEvent) {
+        when (event.sensor.type) {
+            Sensor.TYPE_ACCELEROMETER -> {
+                accelValues[0] = event.values[0]
+                accelValues[1] = event.values[1]
+                accelValues[2] = event.values[2]
+                hasMotion = true
+            }
+            Sensor.TYPE_GYROSCOPE -> {
+                gyroValues[0] = event.values[0]
+                gyroValues[1] = event.values[1]
+                gyroValues[2] = event.values[2]
+                hasMotion = true
+            }
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    fun stop() {
+        if (!running.getAndSet(false)) return
+        sensorManager.unregisterListener(this)
+        videoThread?.join(500)
+        audioThread?.join(500)
+        inputThread?.join(500)
+        videoThread = null
+        audioThread = null
+        inputThread = null
+        try { videoCodec?.stop(); videoCodec?.release() } catch (_: Exception) {}
+        videoCodec = null
+        try { opusCodec?.stop(); opusCodec?.release() } catch (_: Exception) {}
+        opusCodec = null
+        try { audioTrack?.stop(); audioTrack?.release() } catch (_: Exception) {}
+        audioTrack = null
+    }
+}
