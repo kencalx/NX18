@@ -476,17 +476,19 @@ enum BeamKeysDiscovery {
         rv.isExcludedFromBackup = true
         try? dirURL.setResourceValues(rv)
 
+        var childEnv = ProcessInfo.processInfo.environment
         let libztDir: String = {
-            if let env = ProcessInfo.processInfo.environment["LIBZT_DIR"], !env.isEmpty {
+            if let env = childEnv["LIBZT_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
                 return env
             }
-            return BeamIOSInstaller.toolsRoot(checkoutFolder: checkoutFolder).appending(path: "libzt").path
+            return BeamIOSInstaller.toolsRoot(checkoutFolder: checkoutFolder, environment: childEnv).appending(path: "libzt").path
         }()
+        childEnv["LIBZT_DIR"] = libztDir
         let helperPath = (libztDir as NSString).appendingPathComponent("macosx/nx18-zt-id")
         if !fm.isExecutableFile(atPath: helperPath) {
             let buildScript = checkoutFolder.appending(path: "dm/tools/build_libzt.sh")
             if fm.fileExists(atPath: buildScript.path) {
-                _ = try? await Tool.run("/bin/bash", [buildScript.path])
+                _ = try? await Tool.run("/bin/bash", [buildScript.path], environment: childEnv)
             }
         }
         if fm.isExecutableFile(atPath: helperPath) {

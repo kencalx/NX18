@@ -234,14 +234,49 @@ import Testing
         #expect(headerArg.contains("dm/third_party/lzham/include"))
         #expect(headerArg.contains("dm/third_party/lzham/lzhamdecomp"))
 
-        let capstoneLib = BeamIOSInstaller.toolsRoot(checkoutFolder: repoRoot)
-            .appending(path: "capstone-ios/iphoneos/libcapstone_ios.a")
-        if fm.fileExists(atPath: capstoneLib.path) {
+        let lacieCapstone = "/Volumes/LaCie/tools/capstone-ios/iphoneos/libcapstone_ios.a"
+        let lacieLibzt = "/Volumes/LaCie/tools/libzt/iphoneos/libzt.a"
+        if fm.fileExists(atPath: lacieCapstone) && fm.fileExists(atPath: lacieLibzt) {
+            #expect(BeamIOSInstaller.toolsRoot(checkoutFolder: repoRoot, environment: [:]).standardizedFileURL.path == "/Volumes/LaCie/tools")
+            let coreFlags = BeamIOSInstaller.iosCoreLDFlags(checkoutFolder: repoRoot)
+            #expect(coreFlags?.contains("libnx18_ios_core.a") == true)
+            let hostFlags = try await BeamIOSInstaller.ensureIOSHostLDFlags(checkoutFolder: repoRoot)
+            #expect(hostFlags?.contains("libnx18_ios_host.a") == true)
+            #expect(hostFlags?.contains("libzt.a") == true)
+            #expect(hostFlags?.contains("-lc++") == true)
             let args = BeamIOSInstaller.offlineShaderBuildArgs(checkoutFolder: repoRoot)
             #expect(!args.isEmpty)
             let joined = args.joined(separator: " ")
             #expect(joined.contains("libcapstone_ios.a"))
             #expect(joined.contains("capstone-ios/include"))
         }
+    }
+
+    @Test func toolsRootSkipsDecoySiblingAndFindsAncestorNX18Tools() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: "nx18-tools-root-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? fm.removeItem(at: root) }
+
+        let realTools = root.appending(path: "tools", directoryHint: .isDirectory)
+        let realLibzt = realTools.appending(path: "libzt/iphoneos/libzt.a")
+        try fm.createDirectory(at: realLibzt.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("stub".utf8).write(to: realLibzt)
+
+        let workspace = root.appending(path: "workspace", directoryHint: .isDirectory)
+        let decoyTools = workspace.appending(path: "tools/ghidra_decoy", directoryHint: .isDirectory)
+        try fm.createDirectory(at: decoyTools, withIntermediateDirectories: true)
+
+        let checkout = workspace.appending(path: "nx18-checkout", directoryHint: .isDirectory)
+        try fm.createDirectory(at: checkout, withIntermediateDirectories: true)
+
+        let resolved = BeamIOSInstaller.toolsRoot(checkoutFolder: checkout, environment: [:])
+        #expect(resolved.standardizedFileURL.path == realTools.standardizedFileURL.path)
+
+        let envOverride = root.appending(path: "custom-tools", directoryHint: .isDirectory)
+        let overridden = BeamIOSInstaller.toolsRoot(
+            checkoutFolder: checkout,
+            environment: ["NX18_TOOLS_DIR": envOverride.path]
+        )
+        #expect(overridden.standardizedFileURL.path == envOverride.standardizedFileURL.path)
     }
 }

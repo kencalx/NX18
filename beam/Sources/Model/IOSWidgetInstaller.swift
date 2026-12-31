@@ -178,18 +178,55 @@ enum BeamIOSInstaller {
         return sortNewestFirst(apps).first
     }
 
-    /// Resolves the out-of-tree iOS tools root dynamically (`NX18_TOOLS_DIR` env, sibling `../tools`,
-    /// or last-resort developer fallback `/Volumes/LaCie/tools`).
-    nonisolated static func toolsRoot(checkoutFolder: URL) -> URL {
+    /// Checks whether a `tools` directory contains at least one NX 18 iOS/Mac toolchain artifact
+    /// so unrelated workspace `tools/` folders (e.g. reverse-engineering or IDE tools) never shadow
+    /// the real NX 18 out-of-tree toolchain root.
+    nonisolated static func isNX18ToolsDirectory(_ dir: URL) -> Bool {
         let fm = FileManager.default
-        if let env = ProcessInfo.processInfo.environment["NX18_TOOLS_DIR"], !env.isEmpty {
+        let markers = [
+            "libzt/iphoneos/libzt.a",
+            "libzt/macosx/libzt.a",
+            "libzt/include",
+            "nx18-ios-host-build",
+            "cargo-target/nx18_ios_core",
+            "spirv-cross-ios",
+            "dmsh-xlate-ios",
+            "python-ios",
+            "capstone-ios",
+        ]
+        return markers.contains { fm.fileExists(atPath: dir.appending(path: $0).path) }
+    }
+
+    /// Resolves the out-of-tree iOS tools root dynamically:
+    /// 1. `NX18_TOOLS_DIR` environment variable if set and non-empty.
+    /// 2. Walk ancestor directories of `checkoutFolder` (closest first), returning the first `<ancestor>/tools`
+    ///    that contains NX 18 toolchain markers (`isNX18ToolsDirectory`).
+    /// 3. `/Volumes/LaCie/tools` when it contains NX 18 toolchain markers (or `/Volumes/LaCie` exists).
+    /// 4. Fallback: `<checkoutParent>/tools`.
+    nonisolated static func toolsRoot(
+        checkoutFolder: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        let fm = FileManager.default
+        if let env = environment["NX18_TOOLS_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
             return URL(fileURLWithPath: env, isDirectory: true)
         }
-        let sibling = checkoutFolder.deletingLastPathComponent().appending(path: "tools", directoryHint: .isDirectory)
-        if fm.fileExists(atPath: sibling.path) {
-            return sibling
+        var cursor = checkoutFolder.standardizedFileURL.deletingLastPathComponent()
+        var visited = Set<String>()
+        while visited.insert(cursor.path).inserted {
+            let candidate = cursor.appending(path: "tools", directoryHint: .isDirectory)
+            if isNX18ToolsDirectory(candidate) {
+                return candidate
+            }
+            let parent = cursor.deletingLastPathComponent()
+            if parent.path == cursor.path { break }
+            cursor = parent
         }
-        return URL(fileURLWithPath: "/Volumes/LaCie/tools", isDirectory: true)
+        let lacieTools = URL(fileURLWithPath: "/Volumes/LaCie/tools", isDirectory: true)
+        if isNX18ToolsDirectory(lacieTools) || fm.fileExists(atPath: "/Volumes/LaCie") {
+            return lacieTools
+        }
+        return checkoutFolder.standardizedFileURL.deletingLastPathComponent().appending(path: "tools", directoryHint: .isDirectory)
     }
 
     private nonisolated static func quoteLDPath(_ path: String) -> String {
@@ -213,23 +250,35 @@ enum BeamIOSInstaller {
     /// (plus out-of-tree ZeroTier `libzt.a` when present) and returns `-force_load "<path>" ["libzt.a" -lc++]` for `NX18_IOS_HOST_LDFLAGS`.
     nonisolated static func ensureIOSHostLDFlags(checkoutFolder: URL) async throws -> String? {
         let fm = FileManager.default
+        let env = ProcessInfo.processInfo.environment
+        let tools = toolsRoot(checkoutFolder: checkoutFolder, environment: env)
         let libztDir: URL = {
-            if let env = ProcessInfo.processInfo.environment["LIBZT_DIR"], !env.isEmpty {
-                return URL(fileURLWithPath: env, isDirectory: true)
+            if let override = env["LIBZT_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+                return URL(fileURLWithPath: override, isDirectory: true)
             }
-            return toolsRoot(checkoutFolder: checkoutFolder).appending(path: "libzt", directoryHint: .isDirectory)
+            return tools.appending(path: "libzt", directoryHint: .isDirectory)
         }()
+        let hostBuildDir: URL = {
+            if let override = env["NX18_IOS_HOST_BUILD_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+                return URL(fileURLWithPath: override, isDirectory: true)
+            }
+            return tools.appending(path: "nx18-ios-host-build", directoryHint: .isDirectory)
+        }()
+        var childEnv = env
+        childEnv["LIBZT_DIR"] = libztDir.path
+        childEnv["NX18_IOS_HOST_BUILD_DIR"] = hostBuildDir.path
+
         let libztIOS = libztDir.appending(path: "iphoneos/libzt.a").path
         let buildLibzt = checkoutFolder.appending(path: "dm/tools/build_libzt.sh")
         if !fm.fileExists(atPath: libztIOS), fm.fileExists(atPath: buildLibzt.path) {
-            _ = try? await Tool.run("/bin/bash", [buildLibzt.path])
+            _ = try? await Tool.run("/bin/bash", [buildLibzt.path], environment: childEnv)
         }
         let script = checkoutFolder.appending(path: "dm/tools/build_ios_host.py")
         guard fm.fileExists(atPath: script.path) else { return nil }
         let python = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].first {
             fm.isExecutableFile(atPath: $0)
         } ?? "/usr/bin/python3"
-        let r = try await Tool.run(python, [script.path, "--print-lib"])
+        let r = try await Tool.run(python, [script.path, "--print-lib"], environment: childEnv)
         guard r.code == 0 else {
             throw DeviceError.failed("Building universal NX 18 iOS host failed: \(r.err.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
