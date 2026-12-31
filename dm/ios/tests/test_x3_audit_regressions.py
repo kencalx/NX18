@@ -101,6 +101,16 @@ class X3AuditRegressions(unittest.TestCase):
         show = body(pad, '- (void)menuShow')
         self.assertIn('if (wasHidden) [self.superview setNeedsLayout];', show)
 
+    def test_f_game_panel_shown_is_off_main_thread_safe(self):
+        panel = read('dm/ios/Sources/GameMenuPanel.swift')
+        shown = body(panel, 'public func dmGamePanelShown() -> Bool')
+        self.assertNotIn('MainActor.assumeIsolated', shown)
+        self.assertIn('gameMenuPanelShownAtomic.load', shown)
+        open_fn = body(panel, 'public func dmGamePanelOpen(_ anchor: UnsafeMutableRawPointer) -> Bool')
+        self.assertIn('gameMenuPanelShownAtomic.store(true', open_fn)
+        close_fn = body(panel, '@MainActor func gameMenuPanelClose()')
+        self.assertIn('gameMenuPanelShownAtomic.store(false', close_fn)
+
 
 if __name__ == '__main__':
     unittest.main()

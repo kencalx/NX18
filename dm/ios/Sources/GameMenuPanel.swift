@@ -13,6 +13,7 @@
 import GameController
 import SwiftUI
 #if os(iOS)
+import Synchronization
 import UIKit
 typealias GameMenuPad = LauncherGamepad   // LauncherController.swift: polled only while the panel is up
 #else
@@ -968,10 +969,15 @@ private struct GameMenuRowView: View {
 }
 
 @MainActor private var gameMenuPanel: GameMenuPanelHost?
+// Thread-safe atomic mirror of `gameMenuPanel != nil` so graphics threads
+// (`nq_worker` / `present_main` / `nvn-present-link` in `dm/gfx/nvn/nvn_mtl.m`)
+// can poll `dm_game_panel_shown()` without trapping on `MainActor.assumeIsolated`.
+private let gameMenuPanelShownAtomic = Atomic<Bool>(false)
 
 @MainActor func gameMenuPanelClose() {
     guard let host = gameMenuPanel else { return }
     gameMenuPanel = nil
+    gameMenuPanelShownAtomic.store(false, ordering: .releasing)
     host.model.closed = true
     dm_gamepad_panel_closed()   // at once: the game has its controllers back while the panel fades (it takes no touch meanwhile)
     host.hide()
@@ -991,6 +997,7 @@ public func dmGamePanelOpen(_ anchor: UnsafeMutableRawPointer) -> Bool {
         let host = GameMenuPanelHost(model: model)
         model.close = { gameMenuPanelClose() }
         gameMenuPanel = host
+        gameMenuPanelShownAtomic.store(true, ordering: .releasing)
         host.show(in: parent)
         return true
     }
@@ -1000,7 +1007,7 @@ public func dmGamePanelOpen(_ anchor: UnsafeMutableRawPointer) -> Bool {
 public func dmGamePanelClose() { MainActor.assumeIsolated { gameMenuPanelClose() } }
 
 @_cdecl("dm_game_panel_shown")
-public func dmGamePanelShown() -> Bool { MainActor.assumeIsolated { gameMenuPanel != nil } }
+public func dmGamePanelShown() -> Bool { gameMenuPanelShownAtomic.load(ordering: .acquiring) }
 #endif
 
 // The in-game menu's header, left (gate-ui §19.8): "Menu · Game Title · Saved 2 min ago". The save part drops first, then the title truncates; the Vitals line beside it never cuts.
