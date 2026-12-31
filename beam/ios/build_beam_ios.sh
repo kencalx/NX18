@@ -443,7 +443,7 @@ if [[ -n "$APP_GROUP" ]]; then
     codesign --force --sign - --entitlements "$SCRIPT_DIR/Gen/NX18BuildActivity.entitlements" "$ACTIVITY_EXT"
   fi
 fi
-if [[ ( "$MULTICAST_ON" == "1" || "$CLOUDKIT_ON" == "1" || -n "$APP_GROUP" ) && -f "$SCRIPT_DIR/Gen/NX18BeamIOS.entitlements" ]]; then
+if [[ ( "$MULTICAST_ON" == "1" || "$CLOUDKIT_ON" == "1" || "$NFC_ON" == "1" || -n "$APP_GROUP" ) && -f "$SCRIPT_DIR/Gen/NX18BeamIOS.entitlements" ]]; then
   echo "==> Embedding entitlements in unsigned executable ad-hoc signature..."
   codesign --force --sign - --entitlements "$SCRIPT_DIR/Gen/NX18BeamIOS.entitlements" "$APP_BUNDLE/NX 18 Beam"
 fi

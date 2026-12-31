@@ -74,6 +74,15 @@ enum SocialCrypto {
         normalizeFriendCode(raw) != nil
     }
 
+    static func verifyKeyMatchesFriendCode(signingPublicKeyBase64: String, friendCode: String) -> Bool {
+        guard let code = normalizeFriendCode(friendCode),
+              let pkData = Data(base64Encoded: signingPublicKeyBase64),
+              pkData.count == 32 else {
+            return false
+        }
+        return deriveFriendCode(signingPublicKey: pkData) == code
+    }
+
     static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -161,9 +170,36 @@ enum SocialCrypto {
 
     private static func writeRestricted(_ data: Data, to url: URL) {
         let fm = FileManager.default
-        try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: url, options: .atomic)
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let dir = url.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tmp = dir.appending(path: ".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
+        let fd = Darwin.open(tmp.path, O_CREAT | O_WRONLY | O_TRUNC, mode_t(0o600))
+        guard fd >= 0 else { return }
+        var ok = true
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var off = 0
+            while off < data.count {
+                let n = Darwin.write(fd, base.advanced(by: off), data.count - off)
+                if n > 0 {
+                    off += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    ok = false
+                    break
+                }
+            }
+        }
+        _ = Darwin.fchmod(fd, mode_t(0o600))
+        Darwin.close(fd)
+        if ok {
+            if Darwin.rename(tmp.path, url.path) != 0 {
+                try? fm.removeItem(at: tmp)
+            }
+        } else {
+            try? fm.removeItem(at: tmp)
+        }
     }
 
     private static func saveToKeychain(_ data: Data) {
@@ -203,8 +239,8 @@ struct SocialIdentity: Codable, Sendable, Equatable {
     var createdAt: Date
 
     static func make(from bundle: SocialCrypto.KeyBundle, displayName: String) -> SocialIdentity {
-        let sKey = bundle.signingPrivateKey!
-        let aKey = bundle.agreementPrivateKey!
+        let sKey = bundle.signingPrivateKey ?? Curve25519.Signing.PrivateKey()
+        let aKey = bundle.agreementPrivateKey ?? Curve25519.KeyAgreement.PrivateKey()
         let sPub = sKey.publicKey.rawRepresentation
         let aPub = aKey.publicKey.rawRepresentation
         return SocialIdentity(
@@ -648,6 +684,8 @@ struct SocialStateSnapshot: Codable, Sendable, Equatable {
     var updatedAt: Date = .distantPast
     var lastInboxSinceMs: Int64? = nil
     var seenEnvelopeIDs: [UUID] = []
+    var deletedFriends: [String: Int64]? = nil
+    var deletedMessages: [String: Int64]? = nil
 
     static func trimMessagesPerConversation(_ messages: [SocialMessage], limit: Int = SocialMessage.maxMessagesPerConversation) -> [SocialMessage] {
         guard limit > 0, !messages.isEmpty else { return [] }
@@ -669,6 +707,17 @@ struct SocialStateSnapshot: Codable, Sendable, Equatable {
     }
 
     static func merge(local: SocialStateSnapshot, remote: SocialStateSnapshot) -> SocialStateSnapshot {
+        var mergedDeletedFriends: [String: Int64] = local.deletedFriends ?? [:]
+        for (code, ts) in (remote.deletedFriends ?? [:]) {
+            let key = code.uppercased()
+            mergedDeletedFriends[key] = max(mergedDeletedFriends[key] ?? 0, ts)
+        }
+        var mergedDeletedMessages: [String: Int64] = local.deletedMessages ?? [:]
+        for (msgID, ts) in (remote.deletedMessages ?? [:]) {
+            let key = msgID.uppercased()
+            mergedDeletedMessages[key] = max(mergedDeletedMessages[key] ?? 0, ts)
+        }
+
         var friendMap: [String: FriendRecord] = [:]
         for f in local.friends { friendMap[f.friendCode] = f }
         for r in remote.friends {
@@ -690,6 +739,19 @@ struct SocialStateSnapshot: Codable, Sendable, Equatable {
             }
         }
 
+        // Apply friend deletion tombstones (suppress records at or older than the tombstone; clear tombstone on newer re-add).
+        for (code, record) in friendMap {
+            let key = code.uppercased()
+            if let delMs = mergedDeletedFriends[key] {
+                let recMs = Int64((record.updatedAt.timeIntervalSince1970 * 1000.0).rounded())
+                if recMs <= delMs {
+                    friendMap.removeValue(forKey: code)
+                } else {
+                    mergedDeletedFriends.removeValue(forKey: key)
+                }
+            }
+        }
+
         var msgMap: [UUID: SocialMessage] = [:]
         for m in local.messages { msgMap[m.id] = m }
         for m in remote.messages {
@@ -699,6 +761,18 @@ struct SocialStateSnapshot: Codable, Sendable, Equatable {
                 msgMap[m.id] = merged
             } else {
                 msgMap[m.id] = m
+            }
+        }
+
+        // Suppress messages covered by per-message or conversation-level deletion tombstones.
+        for (id, msg) in msgMap {
+            let msgMs = Int64((msg.createdAt.timeIntervalSince1970 * 1000.0).rounded())
+            if let delMsgMs = mergedDeletedMessages[id.uuidString.uppercased()], msgMs <= delMsgMs {
+                msgMap.removeValue(forKey: id)
+                continue
+            }
+            if let delConvMs = mergedDeletedFriends[msg.conversationID.uppercased()], msgMs <= delConvMs {
+                msgMap.removeValue(forKey: id)
             }
         }
 
@@ -719,14 +793,16 @@ struct SocialStateSnapshot: Codable, Sendable, Equatable {
             messages: sortedMessages,
             updatedAt: max(local.updatedAt, remote.updatedAt),
             lastInboxSinceMs: mergedCursor > 0 ? mergedCursor : nil,
-            seenEnvelopeIDs: mergedSeen
+            seenEnvelopeIDs: mergedSeen,
+            deletedFriends: mergedDeletedFriends.isEmpty ? nil : mergedDeletedFriends,
+            deletedMessages: mergedDeletedMessages.isEmpty ? nil : mergedDeletedMessages
         )
     }
 }
 
 extension SocialStateSnapshot {
     private enum CodingKeys: String, CodingKey {
-        case friends, messages, updatedAt, lastInboxSinceMs, seenEnvelopeIDs
+        case friends, messages, updatedAt, lastInboxSinceMs, seenEnvelopeIDs, deletedFriends, deletedMessages
     }
 
     init(from decoder: Decoder) throws {
@@ -736,6 +812,8 @@ extension SocialStateSnapshot {
         self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
         self.lastInboxSinceMs = try c.decodeIfPresent(Int64.self, forKey: .lastInboxSinceMs)
         self.seenEnvelopeIDs = try c.decodeIfPresent([UUID].self, forKey: .seenEnvelopeIDs) ?? []
+        self.deletedFriends = try c.decodeIfPresent([String: Int64].self, forKey: .deletedFriends)
+        self.deletedMessages = try c.decodeIfPresent([String: Int64].self, forKey: .deletedMessages)
     }
 }
 

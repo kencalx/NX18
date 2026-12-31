@@ -71,15 +71,43 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+
+private val streamLifecycleExec = Executors.newSingleThreadExecutor { r ->
+    Thread(r, "nx18-stream-lifecycle").apply { isDaemon = true }
+}
+private val streamSessionActive = AtomicBoolean(false)
+
+private fun stopStreamSessionSerialized() {
+    if (!streamSessionActive.getAndSet(false)) return
+    streamLifecycleExec.execute {
+        try {
+            RayBridge.stopStreamSession()
+        } catch (_: Throwable) {}
+    }
+}
 
 private fun extractFriendLink(intent: Intent?): String? {
     val data = intent?.data ?: return null
     val scheme = data.scheme?.lowercase()
     val host = data.host?.lowercase()
     return if (scheme == "nx18beam" && host == "friend") data.toString() else null
+}
+
+private fun extractNxUri(context: Context, intent: Intent?): Uri? {
+    if (intent == null) return null
+    val action = intent.action
+    if (action != Intent.ACTION_VIEW && action != Intent.ACTION_SEND) return null
+    val data = intent.data ?: return null
+    val scheme = data.scheme?.lowercase() ?: return null
+    if (scheme != "file" && scheme != "content") return null
+    val pathLooksNx = data.path?.lowercase()?.endsWith(".nx") == true
+    val nameLooksNx = queryDisplayName(context, data, "").lowercase().endsWith(".nx")
+    return if (pathLooksNx || nameLooksNx) data else null
 }
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
@@ -143,7 +171,7 @@ private fun rayTextFieldColors() = OutlinedTextFieldDefaults.colors(
 
 class MainActivity : androidx.activity.ComponentActivity() {
     private val pendingFriendLink = mutableStateOf<String?>(null)
-    private var hasActiveStream = false
+    private val pendingNxUri = mutableStateOf<Uri?>(null)
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)
@@ -153,6 +181,7 @@ class MainActivity : androidx.activity.ComponentActivity() {
         )
         RayBridge.initCore(filesDir.absolutePath)
         pendingFriendLink.value = extractFriendLink(intent)
+        pendingNxUri.value = extractNxUri(this, intent)
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
@@ -171,7 +200,8 @@ class MainActivity : androidx.activity.ComponentActivity() {
                     RayRootScreen(
                         friendLink = pendingFriendLink.value,
                         onFriendLinkConsumed = { pendingFriendLink.value = null },
-                        onActiveStreamChanged = { hasActiveStream = it }
+                        nxUri = pendingNxUri.value,
+                        onNxUriConsumed = { pendingNxUri.value = null }
                     )
                 }
             }
@@ -184,12 +214,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
         extractFriendLink(intent)?.let { link ->
             pendingFriendLink.value = link
         }
+        extractNxUri(this, intent)?.let { uri ->
+            pendingNxUri.value = uri
+        }
     }
 
     override fun onDestroy() {
-        if (hasActiveStream) {
-            Thread { RayBridge.stopStreamSession() }.start()
-        }
+        stopStreamSessionSerialized()
         super.onDestroy()
     }
 }
@@ -198,13 +229,21 @@ class MainActivity : androidx.activity.ComponentActivity() {
 fun RayRootScreen(
     friendLink: String?,
     onFriendLinkConsumed: () -> Unit,
-    onActiveStreamChanged: (Boolean) -> Unit
+    nxUri: Uri?,
+    onNxUriConsumed: () -> Unit
 ) {
     val context = LocalContext.current
     val prefs = remember(context) { RayPrefs(context) }
-    var selectedTab by remember { mutableStateOf(if (friendLink != null) RayTab.Friends else RayTab.Stream) }
+    var selectedTab by remember {
+        mutableStateOf(
+            if (friendLink != null) RayTab.Friends
+            else if (nxUri != null) RayTab.Carts
+            else RayTab.Stream
+        )
+    }
     var activeStream by remember { mutableStateOf<JSONObject?>(null) }
     var currentFriendLink by remember { mutableStateOf(friendLink) }
+    var currentNxUri by remember { mutableStateOf(nxUri) }
     val hwCodec = remember { AndroidCodecProbe.preferredCodec().uppercase() }
 
     LaunchedEffect(friendLink) {
@@ -215,13 +254,23 @@ fun RayRootScreen(
         }
     }
 
+    LaunchedEffect(nxUri) {
+        if (nxUri != null) {
+            currentNxUri = nxUri
+            selectedTab = RayTab.Carts
+            onNxUriConsumed()
+        }
+    }
+
     LaunchedEffect(activeStream) {
-        onActiveStreamChanged(activeStream != null)
+        if (activeStream != null) {
+            streamSessionActive.set(true)
+        }
     }
 
     val closeStream = {
         activeStream = null
-        Thread { RayBridge.stopStreamSession() }.start()
+        stopStreamSessionSerialized()
     }
 
     if (activeStream != null) {
@@ -329,6 +378,8 @@ fun RayRootScreen(
                         context = context,
                         prefs = prefs,
                         currentFriendLink = currentFriendLink,
+                        currentNxUri = currentNxUri,
+                        onNxHandled = { currentNxUri = null },
                         onStreamStarted = { activeStream = it }
                     )
                 }
@@ -419,6 +470,8 @@ fun RayRootScreen(
                         context = context,
                         prefs = prefs,
                         currentFriendLink = currentFriendLink,
+                        currentNxUri = currentNxUri,
+                        onNxHandled = { currentNxUri = null },
                         onStreamStarted = { activeStream = it }
                     )
                 }
@@ -433,6 +486,8 @@ private fun RayTabContent(
     context: Context,
     prefs: RayPrefs,
     currentFriendLink: String?,
+    currentNxUri: Uri?,
+    onNxHandled: () -> Unit,
     onStreamStarted: (JSONObject) -> Unit
 ) {
     when (tab) {
@@ -440,7 +495,11 @@ private fun RayTabContent(
             prefs = prefs,
             onStreamStarted = onStreamStarted
         )
-        RayTab.Carts -> CartsToolsScreen(context = context)
+        RayTab.Carts -> CartsToolsScreen(
+            context = context,
+            initialNxUri = currentNxUri,
+            onNxHandled = onNxHandled
+        )
         RayTab.Friends -> FriendsProfileScreen(
             context = context,
             initialFriendLink = currentFriendLink
@@ -1509,7 +1568,11 @@ private fun PadButton(
 }
 
 @Composable
-private fun CartsToolsScreen(context: Context) {
+private fun CartsToolsScreen(
+    context: Context,
+    initialNxUri: Uri? = null,
+    onNxHandled: () -> Unit = {}
+) {
     val scope = rememberCoroutineScope()
     val cartsDir = remember { File(context.filesDir, "carts").apply { mkdirs() } }
     var serverInfo by remember { mutableStateOf<JSONObject?>(null) }
@@ -1524,6 +1587,42 @@ private fun CartsToolsScreen(context: Context) {
     var buildFraction by remember { mutableFloatStateOf(0f) }
     var buildStep by remember { mutableStateOf("") }
     var builtCarts by remember { mutableStateOf<List<File>>(emptyList()) }
+    var inspectedCart by remember { mutableStateOf<JSONObject?>(null) }
+
+    LaunchedEffect(initialNxUri) {
+        val uri = initialNxUri ?: return@LaunchedEffect
+        statusText = "Inspecting Virtual Cart (.nx)…"
+        val result = withContext(Dispatchers.IO) {
+            try {
+                val directFile = if (uri.scheme.equals("file", ignoreCase = true)) {
+                    uri.path?.let { File(it) }?.takeIf { it.isFile && it.canRead() }
+                } else null
+                val targetFile = if (directFile != null) {
+                    directFile
+                } else {
+                    stageUriToCache(context, uri, "opened_nx", "opened_cart.nx")?.let { File(it) }
+                }
+                if (targetFile == null) {
+                    JSONObject().put("ok", false).put("error", "Could not read selected .nx file.")
+                } else {
+                    JSONObject(RayBridge.inspectNxJson(targetFile.absolutePath))
+                        .put("file_name", targetFile.name)
+                }
+            } catch (e: Exception) {
+                JSONObject().put("ok", false).put("error", e.message ?: "Failed to inspect .nx")
+            }
+        }
+        if (result.optBoolean("ok")) {
+            val data = result.optJSONObject("data") ?: JSONObject()
+            data.put("file_name", result.optString("file_name", "cart.nx"))
+            inspectedCart = data
+            val sealed = if (data.optBoolean("is_nx18_sealed")) "N18C Sealed" else "Legacy NXAR"
+            statusText = "Inspected ${data.optString("file_name")} ($sealed)."
+        } else {
+            statusText = "Inspect error: ${result.optString("error", "Unknown error")}"
+        }
+        onNxHandled()
+    }
 
     fun reloadBuiltCarts() {
         builtCarts = cartsDir.listFiles()
@@ -1620,6 +1719,37 @@ private fun CartsToolsScreen(context: Context) {
         contentPadding = PaddingValues(bottom = 20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        inspectedCart?.let { cart ->
+            item {
+                val apps = cart.optJSONArray("applications")
+                val sealed = cart.optBoolean("is_nx18_sealed")
+                val sealedLabel = if (sealed) "N18C Sealed" else "Legacy NXAR"
+                GlassCard {
+                    SectionHeader(
+                        title = "Opened Virtual Cart: ${cart.optString("file_name", "cart.nx")}",
+                        subtitle = "$sealedLabel · ${apps?.length() ?: 0} app(s)",
+                        trailing = {
+                            StatusPill(
+                                label = sealedLabel,
+                                accent = if (sealed) RayEmerald else RayCyan
+                            )
+                        }
+                    )
+                    if (apps != null && apps.length() > 0) {
+                        val first = apps.optJSONObject(0)
+                        if (first != null) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "${first.optString("name", "Unknown")} [${first.optString("title_id", "")}]",
+                                color = TextMuted,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
+                }
+            }
+        }
         item {
             GlassCard {
                 SectionHeader(

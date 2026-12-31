@@ -1007,6 +1007,7 @@ final class BeamLinkClient {
 
     func teardownForGameplay() {
         stopDiscovery()
+        BeamLinkLocalProxy.shared.stop()
         activePollTask?.cancel()
         activePollTask = nil
         activeDownloadTask?.cancel()

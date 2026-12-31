@@ -1057,18 +1057,32 @@ kernel void autohdr_gain_smooth(
         half4 fc = feat0.read(gp);
         half yc = fc.y;
         half cc = fc.z;
-        float num = 0.0f;
-        float den = 0.0f;
+        float k_pull = 3.0f * (1.0f - smoothstep(0.76f, 0.88f, float(yc)));
+        // Center tap (ky == 0, kx == 0): w_sim == 1.0h, reuse already-fetched fc
+        float g0 = float(gain_raw.read(gp).r);
+        float w0 = fma(k_pull, saturate(1.0f - g0), 1.0f);
+        float num = w0 * g0;
+        float den = w0;
+        // Horizontal taps on center row (ky == 0, kx != 0)
+        for (int kx = -2; kx <= 2; kx++) {
+            if (kx == 0) continue;
+            uint sx = uint(clamp(gx + kx, 0, iw - 1));
+            half4 fn = feat0.read(uint2(sx, gp.y));
+            float gn = float(gain_raw.read(uint2(sx, gp.y)).r);
+            half w_sim = exp2(half(-fma(abs(fn.y - yc), 15.867h, abs(fn.z - cc) * 17.3125h)));
+            float w = float(w_sim) * fma(k_pull, saturate(1.0f - gn), 1.0f);
+            num = fma(w, gn, num);
+            den += w;
+        }
+        // Remaining 4 rows (ky != 0)
         for (int ky = -2; ky <= 2; ky++) {
+            if (ky == 0) continue;
             uint sy = uint(clamp(gy + ky, 0, ih - 1));
             for (int kx = -2; kx <= 2; kx++) {
                 uint sx = uint(clamp(gx + kx, 0, iw - 1));
                 half4 fn = feat0.read(uint2(sx, sy));
                 float gn = float(gain_raw.read(uint2(sx, sy)).r);
-                half w_sim = (ky == 0 && kx == 0)
-                    ? exp2(half(-fma(abs(fn.y - yc), 15.867h, abs(fn.z - cc) * 17.3125h)))
-                    : exp2(half(-fma(abs(fn.y - yc), 15.867h, abs(fn.z - cc) * 17.3125h)));
-                float k_pull = 3.0f * (1.0f - smoothstep(0.76f, 0.88f, float(yc)));
+                half w_sim = exp2(half(-fma(abs(fn.y - yc), 15.867h, abs(fn.z - cc) * 17.3125h)));
                 float w = float(w_sim) * fma(k_pull, saturate(1.0f - gn), 1.0f);
                 num = fma(w, gn, num);
                 den += w;

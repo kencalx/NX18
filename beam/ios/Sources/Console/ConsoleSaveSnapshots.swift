@@ -176,6 +176,7 @@ struct ConsoleSaveSnapshotsSheet: View {
                             createManual()
                         }
                         .buttonStyle(.borderedProminent)
+                        .beamControllerFocus(padActive && focusedIndex == 0, cornerRadius: 8)
                     }
                 }
                 Section("Snapshots (\(snapshots.count))") {
@@ -270,10 +271,14 @@ struct ConsoleSaveSnapshotsSheet: View {
     }
 
     private func handlePad(_ action: BeamPadAction) {
+        if pendingRestore != nil {
+            if action == .cancel { pendingRestore = nil }
+            return
+        }
         let maxIdx = snapshots.count
         switch action {
         case .cancel:
-            if pendingRestore != nil { pendingRestore = nil } else { dismiss() }
+            dismiss()
         case .up:
             padActive = true
             focusedIndex = max(0, focusedIndex - 1)

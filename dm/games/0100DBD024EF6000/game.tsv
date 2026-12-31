@@ -20,8 +20,7 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x0
 
-# nnMain starts program 1 before graphics initialization.
-shaderless	on
+# nnMain starts program 1 before graphics initialization (no rendering in program 0).
 
 # No registered shader tables: upstream commits none and NX 18 has not split this game, so each build's own split makes them
 # (scripts/build_ipa_from_nsp.py split_tables, a shader-only derived profile)

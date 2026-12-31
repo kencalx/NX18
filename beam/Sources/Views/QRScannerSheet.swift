@@ -30,13 +30,17 @@ enum NX18QRPayloadParser {
                             agreementPubKey: full.agreementPublicKeyBase64
                         )
                     }
+                    // Reject links carrying unvalidated pk/ek parameters that failed SocialFriendLink.parse.
+                    if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                       let items = comps.queryItems,
+                       items.contains(where: { $0.name.lowercased() == "pk" || $0.name.lowercased() == "ek" }) {
+                        return .unknown(trimmed)
+                    }
                     if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
                        let codeItem = comps.queryItems?.first(where: { $0.name.lowercased() == "code" })?.value,
                        let code = normalizeAnyFriendCode(codeItem) {
                         let name = comps.queryItems?.first(where: { $0.name.lowercased() == "name" })?.value
-                        let pk = comps.queryItems?.first(where: { $0.name.lowercased() == "pk" })?.value
-                        let ek = comps.queryItems?.first(where: { $0.name.lowercased() == "ek" })?.value
-                        return .friend(code: code, name: name, signingPubKey: pk, agreementPubKey: ek)
+                        return .friend(code: code, name: name, signingPubKey: nil, agreementPubKey: nil)
                     }
                 } else if host == "join" {
                     return .roomJoin(url: url)
@@ -69,12 +73,24 @@ enum NX18QRPayloadParser {
         return nil
     }
 
-    nonisolated static func detectQRStrings(in ciImage: CIImage) -> [String] {
-        guard let detector = CIDetector(
+    private static let detectorLock = NSLock()
+    private nonisolated(unsafe) static var cachedDetector: CIDetector?
+
+    private nonisolated static func sharedQRDetector() -> CIDetector? {
+        detectorLock.lock()
+        defer { detectorLock.unlock() }
+        if let existing = cachedDetector { return existing }
+        let created = CIDetector(
             ofType: CIDetectorTypeQRCode,
             context: nil,
             options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
-        ) else {
+        )
+        cachedDetector = created
+        return created
+    }
+
+    nonisolated static func detectQRStrings(in ciImage: CIImage) -> [String] {
+        guard let detector = sharedQRDetector() else {
             return []
         }
         return detector.features(in: ciImage)
@@ -96,23 +112,48 @@ private final class QRCameraController: NSObject, AVCaptureVideoDataOutputSample
     private let lock = NSLock()
     private var lastDetectTime: CFAbsoluteTime = 0
     private var didFinish = false
+    private var cancelled = false
     var onPayload: (@Sendable (String) -> Void)?
     var onStateChange: (@Sendable (String?) -> Void)?
 
     func start() {
+        lock.withLock {
+            cancelled = false
+            didFinish = false
+        }
         queue.async { [weak self] in
             self?.configureAndStart()
         }
     }
 
     func stop() {
+        lock.withLock { cancelled = true }
         queue.async { [weak self] in
             guard let self else { return }
             if self.session.isRunning { self.session.stopRunning() }
         }
     }
 
+    func resumeScanning() {
+        let canResume: Bool = lock.withLock {
+            guard !cancelled else { return false }
+            didFinish = false
+            lastDetectTime = CFAbsoluteTimeGetCurrent()
+            return true
+        }
+        guard canResume else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            let isCancelled = self.lock.withLock { self.cancelled }
+            guard !isCancelled else { return }
+            if !self.session.isRunning && !self.session.inputs.isEmpty {
+                self.session.startRunning()
+            }
+        }
+    }
+
     private func configureAndStart() {
+        if lock.withLock({ cancelled }) { return }
         let auth = AVCaptureDevice.authorizationStatus(for: .video)
         if auth == .denied || auth == .restricted {
             onStateChange?("Camera permission is disabled in System Settings. You can still scan from an image or clipboard.")
@@ -121,6 +162,7 @@ private final class QRCameraController: NSObject, AVCaptureVideoDataOutputSample
         if auth == .notDetermined {
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 guard let self else { return }
+                if self.lock.withLock({ self.cancelled }) { return }
                 if granted {
                     self.queue.async { [weak self] in self?.configureAndStart() }
                 } else {
@@ -129,6 +171,8 @@ private final class QRCameraController: NSObject, AVCaptureVideoDataOutputSample
             }
             return
         }
+
+        if lock.withLock({ cancelled }) { return }
 
         let devices = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.builtInWideAngleCamera, .continuityCamera, .external],
@@ -359,6 +403,7 @@ struct QRScannerSheet: View {
         let parsed = NX18QRPayloadParser.parse(raw)
         if case .unknown = parsed {
             scanError = "Unrecognized QR code: \(raw.prefix(64))"
+            camera.resumeScanning()
             return
         }
         onScanned(parsed)

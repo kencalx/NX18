@@ -1,3 +1,5 @@
+import CommonCrypto
+import CryptoKit
 import Foundation
 import Testing
 @testable import NX_18_Beam
@@ -781,8 +783,8 @@ import Testing
 
         var bytes = [UInt8](repeating: 0, count: totalSize)
 
-        // Header slot 0 (256 bytes, NXAR v0.3)
-        bytes[0] = 0x4E; bytes[1] = 0x58; bytes[2] = 0x41; bytes[3] = 0x52 // "NXAR"
+        // Header slot 0 (256 bytes, sealed NX 18 N18C v0.3)
+        bytes[0] = 0x4E; bytes[1] = 0x31; bytes[2] = 0x38; bytes[3] = 0x43 // "N18C"
         putU16(&bytes, 4, 0)          // major
         putU16(&bytes, 6, 3)          // minor
         putU32(&bytes, 8, 256)        // header_size
@@ -791,7 +793,11 @@ import Testing
         putU64(&bytes, 32, UInt64(catSize))   // cat_size
         putU64(&bytes, 216, 1)        // generation
         putU32(&bytes, 224, 16384)    // check_size
-        let crc = BeamLinkServer.crc32c(bytes[0..<252])
+        let sealTag: [UInt8] = [0x4E, 0x58, 0x31, 0x38, 0x53, 0x30, 0x30, 0x31] // "NX18S001"
+        for i in 0..<8 { bytes[228 + i] = sealTag[i] }
+        let nonce: [UInt8] = (1...16).map { UInt8($0) }
+        for i in 0..<16 { bytes[236 + i] = nonce[i] }
+        let crc = BeamLinkServer.crc32c(bytes[0..<252]) ^ 0x4E58_3138
         putU32(&bytes, 252, crc)
 
         // Catalog header (128 bytes, NXCT v1)
@@ -817,6 +823,32 @@ import Testing
             putU32(&bytes, pr + 8, 0)   // root
             putU32(&bytes, pr + 12, 0)  // rr
         }
+
+        // AES-128-CTR seal payload [8192..EOF) under NX18-EXCLUSIVE-VIRTUAL-CART-V01! + nonce.
+        var kdfIn = Array("NX18-EXCLUSIVE-VIRTUAL-CART-V01!".utf8)
+        kdfIn.append(contentsOf: nonce)
+        let dk = Array(SHA256.hash(data: kdfIn))
+        let key = Array(dk[0..<16])
+        let ivPrefix = Array(dk[16..<24])
+        let blk = UInt64(catOff) >> 4
+        var iv = [UInt8](repeating: 0, count: 16)
+        for i in 0..<8 { iv[i] = ivPrefix[i] }
+        for i in 0..<8 { iv[8 + i] = UInt8((blk >> (56 - 8 * i)) & 0xFF) }
+        var cref: CCCryptorRef?
+        let createSt = CCCryptorCreateWithMode(
+            CCOperation(kCCEncrypt), CCMode(kCCModeCTR), CCAlgorithm(kCCAlgorithmAES),
+            CCPadding(ccNoPadding), iv, key, 16, nil, 0, 0,
+            CCModeOptions(kCCModeOptionCTR_BE), &cref
+        )
+        precondition(createSt == kCCSuccess && cref != nil)
+        defer { if let cref { CCCryptorRelease(cref) } }
+        let payloadLen = totalSize - catOff
+        var moved = 0
+        let updSt = bytes.withUnsafeMutableBytes { raw -> CCCryptorStatus in
+            guard let base = raw.baseAddress?.advanced(by: catOff) else { return CCCryptorStatus(kCCMemoryFailure) }
+            return CCCryptorUpdate(cref, base, payloadLen, base, payloadLen, &moved)
+        }
+        precondition(updSt == kCCSuccess && moved == payloadLen)
 
         let data = Data(bytes)
         try data.write(to: url)

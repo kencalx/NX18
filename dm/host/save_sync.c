@@ -636,10 +636,17 @@ static void *fetch_thread(void *p) {
     if (late) { unlink(j->part); pthread_mutex_destroy(&j->mu); pthread_cond_destroy(&j->cv); free(j); }
     return NULL;
 }
-static void deadline(int ms, struct timespec *ts) {
-    clock_gettime(CLOCK_REALTIME, ts);
-    ts->tv_sec += ms / 1000; ts->tv_nsec += (long)(ms % 1000) * 1000000;
-    if (ts->tv_nsec >= 1000000000) { ts->tv_sec++; ts->tv_nsec -= 1000000000; }
+static uint64_t ss_mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+static int ss_cond_wait_until(pthread_cond_t *cv, pthread_mutex_t *mu, uint64_t end_ns) {
+    uint64_t cur = ss_mono_ns();
+    if (cur >= end_ns) return ETIMEDOUT;
+    uint64_t rem = end_ns - cur;
+    struct timespec rel = { (time_t)(rem / 1000000000ull), (long)(rem % 1000000000ull) };
+    return pthread_cond_timedwait_relative_np(cv, mu, &rel);
 }
 static int fetch_timed(const char *cloud, const char *local, int ms) {   // front_save_sync_fetch's answer, or -1 at the time limit (or with no thread to wait on)
     static _Atomic unsigned seq;
@@ -650,9 +657,9 @@ static int fetch_timed(const char *cloud, const char *local, int ms) {   // fron
     int e = pthread_create(&t, NULL, fetch_thread, j);
     if (e) { pthread_mutex_destroy(&j->mu); pthread_cond_destroy(&j->cv); free(j); SRED("no thread to fetch the cloud's save (error %d)", e); return -1; }   // not fetched on this thread: a download that never finishes would hold the game
     pthread_detach(t);
-    struct timespec ts; deadline(ms, &ts);
+    uint64_t end_ns = ss_mono_ns() + (uint64_t)(ms > 0 ? ms : 0) * 1000000ull;
     pthread_mutex_lock(&j->mu);
-    while (!j->done && pthread_cond_timedwait(&j->cv, &j->mu, &ts) != ETIMEDOUT) {}
+    while (!j->done && ss_cond_wait_until(&j->cv, &j->mu, end_ns) != ETIMEDOUT) {}
     int r = j->done ? j->result : -1, mine = j->done;
     if (!mine) j->abandoned = 1;   // the thread frees it when it ends
     pthread_mutex_unlock(&j->mu);
@@ -1376,7 +1383,7 @@ void save_sync_soon(const char *why) {
 int save_sync_flush(int timeout_ms) {
     if (atomic_load(&g_offline)) return 0;   // the player's offline choice: not in step, and nothing is sent this start
     if (!atomic_load(&g_on)) return 1;
-    struct timespec ts; deadline(timeout_ms, &ts);
+    uint64_t end_ns = ss_mono_ns() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0) * 1000000ull;
     pthread_mutex_lock(&g_mu);
     uint64_t upto = g_commits;
     if (send_owed()) send_ask("a flush");
@@ -1387,7 +1394,7 @@ int save_sync_flush(int timeout_ms) {
             if (own) break;   // its own send ran and did not reach the cloud
             own = 1; send_ask("a flush");   // the send it waited for failed
         }
-        if (pthread_cond_timedwait(&g_cv, &g_mu, &ts) == ETIMEDOUT) break;
+        if (ss_cond_wait_until(&g_cv, &g_mu, end_ns) == ETIMEDOUT) break;
     }
     int ok = !g_want && !g_busy && g_sent >= upto && !g_failed;
     pthread_mutex_unlock(&g_mu);

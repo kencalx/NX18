@@ -1370,6 +1370,21 @@ int dm_sk_setopt(int fd, int level, int option, const void *value, unsigned size
     int s = sk_slot(fd);
     if (s < 0) return sk_error(SK_EBADF);
 
+    // Pre-fetch primary IPv4 outside g_efd_m for multicast options that specify INADDR_ANY.
+    uint32_t pre_lip = 0;
+    int pre_lip_ok = 0;
+    if (level == 0) {
+        if (option == 9 && size >= 4) {
+            struct in_addr ia0;
+            memcpy(&ia0, value, 4);
+            if (ia0.s_addr == 0) pre_lip_ok = (dm_net_primary_ip4(&pre_lip, NULL, NULL) == 0);
+        } else if ((option == 12 || option == 13) && size >= 8) {
+            struct ip_mreq mr0;
+            memcpy(&mr0, value, 8);
+            if (mr0.imr_interface.s_addr == 0) pre_lip_ok = (dm_net_primary_ip4(&pre_lip, NULL, NULL) == 0);
+        }
+    }
+
     dm_host_mutex_lock(&g_efd_m);
     int err = 0, kind = g_efd[s].used, hfd = g_efd[s].host_fd, stype = g_efd[s].sock_type;
     if (!sk_is_net_kind(kind)) err = SK_EBADF;
@@ -1441,9 +1456,8 @@ int dm_sk_setopt(int fd, int level, int option, const void *value, unsigned size
             struct in_addr ia;
             memcpy(&ia, value, 4);
             if (kind == SK_DARWIN) {
-                if (ia.s_addr == 0) {
-                    uint32_t lip = 0;
-                    if (dm_net_primary_ip4(&lip, NULL, NULL) == 0 && lip && (lip >> 24) != 127) ia.s_addr = htonl(lip);
+                if (ia.s_addr == 0 && pre_lip_ok && pre_lip && (pre_lip >> 24) != 127) {
+                    ia.s_addr = htonl(pre_lip);
                 }
                 (void)setsockopt(hfd, IPPROTO_IP, IP_MULTICAST_IF, &ia, sizeof ia);
             }
@@ -1467,11 +1481,9 @@ int dm_sk_setopt(int fd, int level, int option, const void *value, unsigned size
             if (!dm_net_ip_allowed(grp, 0, 1) || ((grp & 0xf0000000u) != 0xe0000000u)) {
                 err = SK_EACCES;
             } else if (kind == SK_DARWIN) {
-                if (mreq.imr_interface.s_addr == 0) {
-                    uint32_t lip = 0;
-                    if (dm_net_primary_ip4(&lip, NULL, NULL) == 0 && lip && (lip >> 24) != 127 && (lip & 0xffff0000u) != 0xa9fe0000u) {
-                        mreq.imr_interface.s_addr = htonl(lip);
-                    }
+                if (mreq.imr_interface.s_addr == 0 && pre_lip_ok && pre_lip &&
+                    (pre_lip >> 24) != 127 && (pre_lip & 0xffff0000u) != 0xa9fe0000u) {
+                    mreq.imr_interface.s_addr = htonl(pre_lip);
                 }
                 // Paid Apple Developer builds with com.apple.developer.networking.multicast join natively on iOS/macOS;
                 // sideloaded builds without the entitlement tolerate EPERM while Bonjour/AWDL handles discovery.
@@ -1519,6 +1531,21 @@ int dm_sk_getopt(int fd, int level, int option, void *value, unsigned *size) {
             } else if (kind == SK_ZT && &dm_zt_geterror) {
                 int he = 0; (void)dm_zt_geterror(hfd, &v, &he);
             } else v = 0;
+            if (g_efd[s].connecting) {
+                if (v != 0) {
+                    g_efd[s].connecting = 0;
+                } else {
+                    int done = (kind != SK_DARWIN);
+                    if (kind == SK_DARWIN) {
+                        struct pollfd pfd = { .fd = hfd, .events = POLLOUT, .revents = 0 };
+                        done = (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP)));
+                    }
+                    if (done) {
+                        g_efd[s].connecting = 0;
+                        g_efd[s].connected = 1;
+                    }
+                }
+            }
         } else if (option == 0x1016) v = stype == SK_SOCK_STREAM ? 6 : 17;
         else if (option == 4 || option == 0x200) v = !!(g_efd[s].reuse & option);
         else if (option == 8) v = g_efd[s].keepalive;

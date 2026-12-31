@@ -562,20 +562,28 @@ static int itemOf(int b) {   // the control a key belongs to
 static const NSTimeInterval k_menu_hide_s = 5;
 static BOOL assistive_running(void) { return UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsSwitchControlRunning(); }   // the menu button stays while either runs
 - (BOOL)inTopBarArea:(CGPoint)p {
-    CGFloat safeTop = MAX(self.safeAreaInsets.top, 12.0);
     CGFloat u = self.u;
     CGFloat band = 76.0 * (u > 0 ? u : 1.0);
+    if (_layout.separated) {
+        CGFloat top = CGRectGetMinY(self.safe);
+        return p.y >= top - 12.0 && p.y <= top + band;
+    }
+    CGFloat safeTop = MAX(self.safeAreaInsets.top, 12.0);
     return p.y <= safeTop + band;
 }
 - (void)menuHideNow {
     ++_menuGen;
     if (_menuOpen || assistive_running() || front_web_touch()) return;
+    BOOL wasVisible = !_menu.hidden;
     [_menu.layer removeAllAnimations];
     _menu.alpha = 0;
     _menu.hidden = YES;
+    if (wasVisible) [self.superview setNeedsLayout];
 }
 - (void)menuShow {
+    BOOL wasHidden = _menu.hidden;
     if (_menu.hidden || _menu.alpha < 1) { _menu.hidden = NO; [UIView animateWithDuration:0.2 animations:^{ self->_menu.alpha = 1; }]; }
+    if (wasHidden) [self.superview setNeedsLayout];
     [self menuScheduleHide];
 }
 - (void)menuScheduleHide {
@@ -1357,16 +1365,17 @@ static int g_menu_block;
 static NSHashTable<GCController *> *g_home_down;
 static NSHashTable<GCController *> *g_info_chord_down;
 static int cp_up(void);
-static void pad_info_bar_toggle(GCExtendedGamepad *g) {
+enum { INFO_CHORD_L3R3 = (1u << B_LS) | (1u << B_RS), INFO_CHORD_MINUSL = (1u << B_MINUS) | (1u << B_L) };
+static uint64_t pad_info_bar_toggle(GCExtendedGamepad *g) {
     GCController *c = g.controller;
     if (!g_info_chord_down) g_info_chord_down = [NSHashTable weakObjectsHashTable];
     BOOL l3r3 = g.leftThumbstickButton.isPressed && g.rightThumbstickButton.isPressed;
     BOOL minusL = g.buttonOptions.isPressed && g.leftShoulder.isPressed;
-    BOOL held = l3r3 || minusL;
-    if (!held) { [g_info_chord_down removeObject:c]; return; }
-    if ([g_info_chord_down containsObject:c]) return;
+    uint64_t chordBits = (l3r3 ? (uint64_t)INFO_CHORD_L3R3 : 0) | (minusL ? (uint64_t)INFO_CHORD_MINUSL : 0);
+    if (!chordBits) { [g_info_chord_down removeObject:c]; return 0; }
+    if ([g_info_chord_down containsObject:c]) return chordBits;
     [g_info_chord_down addObject:c];
-    if (!g_view || cp_up() || g_menu_block) return;
+    if (!g_view || cp_up() || g_menu_block) return chordBits;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!g_view || g_menu_block) return;
         if (dm_vitals_is_peeking()) {
@@ -1377,6 +1386,7 @@ static void pad_info_bar_toggle(GCExtendedGamepad *g) {
             dm_vitals_peek(1);
         }
     });
+    return chordBits;
 }
 static BOOL pad_home(GCExtendedGamepad *g) {   // YES on Home's press, which then opens or closes the panel
     GCControllerButtonInput *h = g.buttonHome; GCController *c = g.controller;
@@ -1397,7 +1407,15 @@ static void pad_capture_press(GCController *c, bool down) {   // press and relea
     if (down && (cp_up() || g_menu_block)) return;
     dm_capture_button(g_view, down);
 }
-static BOOL pads_any_pressed(void) { for (GCController *c in GCController.controllers) if (pad_usable(c) && pad_buttons(c)) return YES; return NO; }
+static void s2pad_read(s2_pad *d);
+static BOOL pads_any_pressed(void) {
+    for (GCController *c in GCController.controllers) if (pad_usable(c) && pad_buttons(c)) return YES;
+    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) {
+        uint64_t m = 0; int32_t st[4] = {0};
+        if (s2_pad_input(&d->st, &m, st) && m) return YES;
+    }
+    return NO;
+}
 static int g_merge_s2_rumble;   // DM_PAD_MERGE: player 1's rumble goes to the Switch 2 pads (merge_rumble_to_s2, upstream PR #1900)
 static void merge_rumble_to_s2(int on);
 // − and + held together for MENU_CHORD_S open the in-game panel, on any controller: iOS keeps Home for Control Center on some pads although NX 18 turns its system gesture
@@ -1444,13 +1462,14 @@ static void read_pad(GCController *c) {
     if (g_editing) { if (g) pad_home(g); edit_pad_b(c); return; }   // Home's press is kept track of (it opens nothing over the editor: panelOpen); nothing reaches the game
     int p = g_merge ? 0 : pad_slot_of(&g_slots, (__bridge const void *)c); if (p < 0 && !g_press_to_join) return;
     if (g && pad_home(g)) return;   // a lone Joy-Con's Home stays with the system (pad_listen)
-    if (g) pad_info_bar_toggle(g);
+    uint64_t info_mask = g ? pad_info_bar_toggle(g) : 0;
     if (g_menu_block == 1 || (g_menu_block == 2 && pads_any_pressed())) return;   // the panel has the controllers, or a button that closed it is still down
     if (g_menu_block == 2) {   // all let go: each controller read as it is now (a stick held over the close)
         g_menu_block = 0;
         for (GCController *o in GCController.controllers) if (o != c && pad_usable(o)) read_pad(o);
+        for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2pad_read(d);
     }
-    uint64_t m = pad_chord(c, pad_buttons(c));
+    uint64_t m = pad_chord(c, pad_buttons(c)) & ~info_mask;
     float lx, ly, rx = 0, ry = 0;
     if (g) { lx = g.leftThumbstick.xAxis.value; ly = g.leftThumbstick.yAxis.value; rx = g.rightThumbstick.xAxis.value; ry = g.rightThumbstick.yAxis.value; }
     else { id<GCDirectionPadElement> stick = pad_live_stick(pad_live_input(c)); lx = stick.xAxis.value; ly = stick.yAxis.value; }
@@ -1550,7 +1569,11 @@ static void pads_start(void) {
 // The panel opens: nothing a controller held stays pressed in the game, and the controllers' input waits until it closes (g_menu_block)
 static void pads_release_game(void) {
     g_menu_block = 1;
-    if (g_merge) dm_pad_set(0, 0, 0, 0, 0); else for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) dm_pad_set_player(p, 0, 0, 0, 0, 0);
+    if (g_merge) dm_pad_set(0, 0, 0, 0, 0);
+    else {
+        uint32_t mask = pad_slot_mask(&g_slots);
+        for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p] || (mask & (1u << p))) dm_pad_set_player(p, 0, 0, 0, 0, 0);
+    }
 }
 // The touch layout editor over the running game (TouchLayoutEditor.swift; TouchLayout.h): the game is paused behind it as behind a system overlay. The touch controls hide and
 // release every key, the controllers are taken from the game as the in-game panel takes them, the game is out of focus as under a library applet (hle_oe.c dm_applet_enter:
@@ -1573,7 +1596,10 @@ void dm_gamepad_edit_end(void) {   // main thread: the layout read again
     dm_state_menu(0); dm_front_menu_set(0, NULL); dm_stall_menu(0);
     [g_view editEnd];
     g_menu_block = pads_any_pressed() ? 2 : 0;   // as the panel's close: a button still down reaches the game only once let go
-    if (!g_menu_block) for (GCController *c in GCController.controllers) if (pad_usable(c)) read_pad(c);
+    if (!g_menu_block) {
+        for (GCController *c in GCController.controllers) if (pad_usable(c)) read_pad(c);
+        for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2pad_read(d);
+    }
 }
 int dm_pad_layout_saved(void) {   // the Gate's editor opens on the layout the game starts with
     if (g_view) return [g_view padLayout];
@@ -1590,7 +1616,10 @@ void dm_gamepad_panel_closed(void) {   // GameMenuPanel.swift, main thread
     dm_state_menu(0); dm_vitals_menu_open(0);
     if (!g_menu_block) return;
     g_menu_block = pads_any_pressed() ? 2 : 0;   // a button that closed it still down (B): read_pad gives the controllers back once nothing is held; else at once
-    if (!g_menu_block) for (GCController *c in GCController.controllers) if (pad_usable(c)) read_pad(c);   // a stick held over the close
+    if (!g_menu_block) {
+        for (GCController *c in GCController.controllers) if (pad_usable(c)) read_pad(c);   // a stick held over the close
+        for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2pad_read(d);
+    }
 }
 // Called at start and on every connect / disconnect (gone: the controller that was just removed, nil otherwise); returns whether a controller is in use
 static BOOL pads_merged(GCController *gone) {
@@ -1740,7 +1769,11 @@ static int cp_poll(void) {
         g_cp_ok = g_cp.ok; dispatch_semaphore_signal(g_cp_done);
         ph = cp_step(&g_cp, joined, 0, a, b, 0, 0);   // nothing held: the game has its input at once
     }
-    if (ph == CP_IDLE) { for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) read_pad(g_held[p]); return 0; }   // each controller read as it is now
+    if (ph == CP_IDLE) {
+        for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) read_pad(g_held[p]);
+        for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2pad_read(d);
+        return 0;
+    }   // each controller read as it is now
     return 1;
 }
 int front_ctrl_support(int min, int max) {
@@ -1749,7 +1782,11 @@ int front_ctrl_support(int min, int max) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (dm_game_panel_shown()) dm_game_panel_close();   // the in-game panel gives way: it holds the controllers (g_menu_block), which the prompt needs
         [g_view reset]; dm_touch_set(NULL, 0);   // nothing the game held stays pressed while the prompt has the input
-        if (g_merge) dm_pad_set(0, 0, 0, 0, 0); else for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) dm_pad_set_player(p, 0, 0, 0, 0, 0);
+        if (g_merge) dm_pad_set(0, 0, 0, 0, 0);
+        else {
+            uint32_t mask = pad_slot_mask(&g_slots);
+            for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p] || (mask & (1u << p))) dm_pad_set_player(p, 0, 0, 0, 0, 0);
+        }
         int a, b; cp_buttons(&a, &b);
         g_cp_done = done; cp_open(&g_cp, min, max, dm_players_reported(), a, b);
         LOG("front end: controller prompt open: %d to %d players wanted, %d in, %d controllers waiting to join", min, max, g_cp.joined, cp_waiting());
@@ -1764,7 +1801,7 @@ static void merge_rumble_to_s2(int on) {
     if (!g_merge || g_merge_s2_rumble == on) return;
     g_merge_s2_rumble = on; dm_haptics_apple_set_sink(0, on ? dm_switch2_rumble : NULL);
 }
-static int s2pad_blocked(void) { return g_s2_off || cp_blocks_input(g_cp.phase); }   // no input to the game (in the background, or the controller prompt up)
+static int s2pad_blocked(void) { return g_s2_off || cp_blocks_input(g_cp.phase) || g_menu_block || g_editing; }   // no input to the game (in the background, menu, touch editor, or controller prompt)
 static const s2_pad *g_s2_capture_down[8];   // the Switch 2 pads whose Capture is held (a pad that goes is dropped in s2pad_detach)
 static int s2_capture_edge(const s2_pad *d, int held) {   // 1 at the press, -1 at the release, 0 otherwise
     int at = -1, free_at = -1;
@@ -1775,10 +1812,16 @@ static int s2_capture_edge(const s2_pad *d, int held) {   // 1 at the press, -1 
     return 1;
 }
 static void s2pad_read(s2_pad *d) {
-    if (g_s2_off) return;
+    if (g_s2_off || g_editing) return;
     int p = s2pad_player(d);
     uint64_t m; int32_t st[4]; if (!s2_pad_input(&d->st, &m, st)) return;
     { int e = s2_capture_edge(d, s2_pad_capture(&d->st)); if (e) pad_capture_press(nil, e > 0); }   // Capture: a screenshot, or held, a recording (pad_capture_press)
+    if (g_menu_block == 1 || (g_menu_block == 2 && (m || pads_any_pressed()))) return;
+    if (g_menu_block == 2) {
+        g_menu_block = 0;
+        for (GCController *o in GCController.controllers) if (pad_usable(o)) read_pad(o);
+        for (s2_pad *o = dm_switch2_pads(); o; o = o->next) if (o != d) s2pad_read(o);
+    }
     if (p < 0) {   // DM_PAD_PRESS_TO_JOIN=1: it joins at its first button, as a GameController one does (pad_report)
         char nb[16];
         if (!g_press_to_join || !m) return;

@@ -45,6 +45,8 @@ typedef struct {
     int dev_ch;                        // channels the AudioUnit takes; six-channel guest/DeviceSink outputs follow the route, other outputs keep their count
     AudioUnit au;
     int start_phase, reset_pending, mute;   // a reset during a start or a stop replaces the unit after the HAL call returns
+    int route_restart_pending;              // route change asked to stop and restart off g_aos_lock (au_stop_device)
+    int buf_busy;                           // watchdog is running au_buffer() off g_aos_lock; Close hands off free
     int unit_lost;                          // a new unit (media services reset, route change) could not be made: the next route change tries again
     int closed;                             // Close returned while a start was in flight: that start's worker frees the output
     uint64_t route_t, route_up;            // under g_aos_lock: a route change restarted the AudioUnit at route_t (au_route_restart), its start returned route_up ns later; the device is then the queue's only consumer
@@ -306,67 +308,7 @@ static void dm_audio_scale_vol_s16(int16_t *s16, uint64_t ns, uint32_t vb) {
     }
 }
 
-// Downmix interleaved 5.1 PCM16 (FL, FR, C, LFE, BL, BR) to stereo using the audio renderer's default Q15 weights.
-// Uses the exact overflow-free identity ((p0*32768 + p2*23167 + p3*8224 + p4*23167) >> 15) == p0 + ((p2*23167 + p3*8224 + p4*23167) >> 15)
-// (|p2*23167 + p3*8224 + p4*23167| <= 32768 * 54558 = 1,787,756,544 < INT32_MAX).
-static void dm_audio_downmix_6to2_s16(int16_t *out, const int16_t *src, uint64_t frames) {
-    enum { CF = 32768, CC = 23167, CL = 8224, CB = 23167 };
-    uint64_t i = 0;
-#if defined(__aarch64__)
-    if ((((uintptr_t)src) & 3u) == 0) {
-        for (; i + 16 <= frames; i += 16) {
-            for (uint64_t h = 0; h < 16; h += 8) {
-                int32x4x3_t qa = vld3q_s32((const int32_t *)(const void *)(src + 6 * (i + h)));
-                int32x4x3_t qb = vld3q_s32((const int32_t *)(const void *)(src + 6 * (i + h + 4)));
-                int16x8_t a0 = vreinterpretq_s16_s32(qa.val[0]), b0 = vreinterpretq_s16_s32(qb.val[0]);
-                int16x8_t a1 = vreinterpretq_s16_s32(qa.val[1]), b1 = vreinterpretq_s16_s32(qb.val[1]);
-                int16x8_t a2 = vreinterpretq_s16_s32(qa.val[2]), b2 = vreinterpretq_s16_s32(qb.val[2]);
-                int16x8_t fl = vuzp1q_s16(a0, b0), fr = vuzp2q_s16(a0, b0);
-                int16x8_t c  = vuzp1q_s16(a1, b1), lfe = vuzp2q_s16(a1, b1);
-                int16x8_t bl = vuzp1q_s16(a2, b2), br = vuzp2q_s16(a2, b2);
-                int32x4_t c_lo = vmlal_n_s16(vmull_n_s16(vget_low_s16(c), (int16_t)CC), vget_low_s16(lfe), (int16_t)CL);
-                int32x4_t c_hi = vmlal_high_n_s16(vmull_high_n_s16(c, (int16_t)CC), lfe, (int16_t)CL);
-                int32x4_t l_lo = vaddw_s16(vshrq_n_s32(vmlal_n_s16(c_lo, vget_low_s16(bl), (int16_t)CB), 15), vget_low_s16(fl));
-                int32x4_t l_hi = vaddw_high_s16(vshrq_n_s32(vmlal_high_n_s16(c_hi, bl, (int16_t)CB), 15), fl);
-                int32x4_t r_lo = vaddw_s16(vshrq_n_s32(vmlal_n_s16(c_lo, vget_low_s16(br), (int16_t)CB), 15), vget_low_s16(fr));
-                int32x4_t r_hi = vaddw_high_s16(vshrq_n_s32(vmlal_high_n_s16(c_hi, br, (int16_t)CB), 15), fr);
-                int16x8_t lo_l = vqmovn_high_s32(vqmovn_s32(l_lo), l_hi);
-                int16x8_t lo_r = vqmovn_high_s32(vqmovn_s32(r_lo), r_hi);
-                int16x8x2_t st = {{ lo_l, lo_r }};
-                vst2q_s16(out + 2 * (i + h), st);
-            }
-        }
-        for (; i + 8 <= frames; i += 8) {
-            int32x4x3_t qa = vld3q_s32((const int32_t *)(const void *)(src + 6 * i));
-            int32x4x3_t qb = vld3q_s32((const int32_t *)(const void *)(src + 6 * (i + 4)));
-            int16x8_t a0 = vreinterpretq_s16_s32(qa.val[0]), b0 = vreinterpretq_s16_s32(qb.val[0]);
-            int16x8_t a1 = vreinterpretq_s16_s32(qa.val[1]), b1 = vreinterpretq_s16_s32(qb.val[1]);
-            int16x8_t a2 = vreinterpretq_s16_s32(qa.val[2]), b2 = vreinterpretq_s16_s32(qb.val[2]);
-            int16x8_t fl = vuzp1q_s16(a0, b0), fr = vuzp2q_s16(a0, b0);
-            int16x8_t c  = vuzp1q_s16(a1, b1), lfe = vuzp2q_s16(a1, b1);
-            int16x8_t bl = vuzp1q_s16(a2, b2), br = vuzp2q_s16(a2, b2);
-            int32x4_t c_lo = vmlal_n_s16(vmull_n_s16(vget_low_s16(c), (int16_t)CC), vget_low_s16(lfe), (int16_t)CL);
-            int32x4_t c_hi = vmlal_high_n_s16(vmull_high_n_s16(c, (int16_t)CC), lfe, (int16_t)CL);
-            int32x4_t l_lo = vaddw_s16(vshrq_n_s32(vmlal_n_s16(c_lo, vget_low_s16(bl), (int16_t)CB), 15), vget_low_s16(fl));
-            int32x4_t l_hi = vaddw_high_s16(vshrq_n_s32(vmlal_high_n_s16(c_hi, bl, (int16_t)CB), 15), fl);
-            int32x4_t r_lo = vaddw_s16(vshrq_n_s32(vmlal_n_s16(c_lo, vget_low_s16(br), (int16_t)CB), 15), vget_low_s16(fr));
-            int32x4_t r_hi = vaddw_high_s16(vshrq_n_s32(vmlal_high_n_s16(c_hi, br, (int16_t)CB), 15), fr);
-            int16x8_t lo_l = vqmovn_high_s32(vqmovn_s32(l_lo), l_hi);
-            int16x8_t lo_r = vqmovn_high_s32(vqmovn_s32(r_lo), r_hi);
-            int16x8x2_t st = {{ lo_l, lo_r }};
-            vst2q_s16(out + 2 * i, st);
-        }
-    }
-#endif
-    for (; i < frames; i++) {
-        const int16_t *p = src + 6 * i;
-        int64_t c = (int64_t)p[2] * CC + (int64_t)p[3] * CL;
-        int64_t l = ((int64_t)p[0] * CF + c + (int64_t)p[4] * CB) >> 15;
-        int64_t r = ((int64_t)p[1] * CF + c + (int64_t)p[5] * CB) >> 15;
-        out[2 * i]     = (int16_t)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
-        out[2 * i + 1] = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
-    }
-}
+// dm_audio_downmix_6to2_s16 is shared via spatial_audio.h.
 
 // Gate Bowser audio underrun telemetry on post-boot gameplay so pre-frame-1 pipeline-prepare stalls
 // and 0-FPS loading screens do not dump thousands of boot underruns into the governor.
@@ -933,12 +875,22 @@ static void *null_sink(void *p) {
     return NULL;
 }
 // Backend changes; callers hold g_aos_lock. pull() takes no lock, so joining a sink under it cannot deadlock
-static void null_start(aout *a) { hold_quiesce(a); atomic_store_explicit(&a->null_run, 1, memory_order_release); pthread_create(&a->null_th, NULL, null_sink, a); a->backend = BK_NULL; }
+static void null_start(aout *a) {
+    hold_quiesce(a);
+    atomic_store_explicit(&a->null_run, 1, memory_order_release);
+    if (pthread_create(&a->null_th, NULL, null_sink, a) == 0) {
+        a->backend = BK_NULL;
+    } else {
+        atomic_store_explicit(&a->null_run, 0, memory_order_release);
+        LOG("[RED] audio #%d: cannot start silent sink thread", a->id);
+    }
+}
 static void null_stop(aout *a) { atomic_store_explicit(&a->null_run, 0, memory_order_release); pthread_join(a->null_th, NULL); a->backend = BK_NONE; }
 static void au_request_stop(aout *a);
 // The device stops consuming here and now: it is held (hold_quiesce: its callbacks output silence, none is still pulling), so the caller may take the queue or start the silent sink at
 // once. The AudioUnit itself is stopped by a worker, off g_aos_lock (au_request_stop): no caller waits for Core Audio's stop
 static void au_halt(aout *a) {
+    a->route_restart_pending = 0;
     if (a->route_t) { hold_quiesce(a); a->route_t = 0; }   // a route restart left the device pulling with no hold: a start this cancels may still call back
     if (a->start_phase == AU_STARTING) a->start_phase = AU_CANCELED;
     if (a->backend == BK_AU || a->start_phase == AU_WAIT_CALLBACK) {
@@ -1025,13 +977,28 @@ static void au_stop_device(void *p) {
     AudioOutputUnitStop(a->au);
     pthread_mutex_lock(&g_aos_lock);
     if (a->closed) {   // unregistered by Close, which no other path reaches: free outside the lock
+        a->start_phase = AU_IDLE;
+        int free_now = !a->buf_busy;
         pthread_mutex_unlock(&g_aos_lock);
-        aout_free(a);
+        if (free_now) aout_free(a);
         return;
     }
     a->start_phase = AU_IDLE;
-    if (a->reset_pending) { (void)dm_audio_output_channels(); au_replace(a, dm_audio_hw_channels()); }
-    if (a->backend == BK_NULL && !a->retry_at) au_request_start(a);
+    if (a->reset_pending && !a->buf_busy) { (void)dm_audio_output_channels(); au_replace(a, dm_audio_hw_channels()); }
+    if (a->route_restart_pending) {
+        a->route_restart_pending = 0;
+        if (a->au && !g_suspended && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED) {
+            uint64_t t = now_ns();
+            a->stalled = a->retry_ms = 0; a->retry_at = 0;
+            a->route_t = t; a->route_up = 0; a->wd_n = atomic_load_explicit(&a->cb_n, memory_order_acquire); a->wd_t = t;
+            if (!dm_audio_io_ms() && dm_audio_io_effective_ms() <= AUDIO_IO_MS_DEFAULT) atomic_store_explicit(&g_io_frames, 0u, memory_order_relaxed);
+            atomic_store_explicit(&a->hold_device, 0, memory_order_release);
+            au_request_start(a);
+            pthread_cond_signal(&g_wd_cv);
+        }
+    } else if (a->backend == BK_NULL && !a->retry_at) {
+        au_request_start(a);
+    }
     pthread_mutex_unlock(&g_aos_lock);
 }
 // Under g_aos_lock, with the device held: the unit's stop goes to a worker
@@ -1047,9 +1014,15 @@ static void au_start_device(void *p) {
     OSStatus st = AudioOutputUnitStart(a->au);
     pthread_mutex_lock(&g_aos_lock);
     if (a->closed) {   // unregistered by Close, which no other path reaches: stop and free outside the lock
+        if (!st) {
+            pthread_mutex_unlock(&g_aos_lock);
+            AudioOutputUnitStop(a->au);
+            pthread_mutex_lock(&g_aos_lock);
+        }
+        a->start_phase = AU_IDLE;
+        int free_now = !a->buf_busy;
         pthread_mutex_unlock(&g_aos_lock);
-        if (!st) AudioOutputUnitStop(a->au);
-        aout_free(a);
+        if (free_now) aout_free(a);
         return;
     }
     if (a->start_phase == AU_CANCELED) {
@@ -1060,7 +1033,7 @@ static void au_start_device(void *p) {
             return;
         }
         a->start_phase = AU_IDLE;
-        if (a->reset_pending) { (void)dm_audio_output_channels(); au_replace(a, dm_audio_hw_channels()); }
+        if (a->reset_pending && !a->buf_busy) { (void)dm_audio_output_channels(); au_replace(a, dm_audio_hw_channels()); }
         if (a->backend == BK_NULL && !a->retry_at) au_request_start(a);   // started again meanwhile (Stop then Start, a suspend and resume): no wait for the watchdog's next pass
     } else if (st) {
         if (a->route_t) { a->route_t = 0; null_start(a); }   // a route restart had no silent sink running: it paces the game while the retries run
@@ -1219,16 +1192,43 @@ static void *au_watchdog(void *p) {
             int io_ms_now = dm_audio_io_effective_ms();
             if (io_ms_now != io_ms_was) {
                 io_ms_was = io_ms_now;
+                aout *targets[AOMAX];
+                AudioUnit aus[AOMAX];
+                int nt = 0;
                 pthread_mutex_lock(&g_aos_lock);
                 if (!g_suspended) {
                     for (int i = 0; i < AOMAX; i++) {
                         aout *a = g_aos[i];
-                        if (a && a->au && a->backend == BK_AU) {
-                            (void)au_buffer(a->au, ", adaptive I/O buffer");
+                        if (a && a->au && a->backend == BK_AU && a->start_phase == AU_IDLE && !a->closed && !a->buf_busy) {
+                            a->buf_busy = 1;
+                            targets[nt] = a;
+                            aus[nt] = a->au;
+                            nt++;
                         }
                     }
                 }
                 pthread_mutex_unlock(&g_aos_lock);
+                for (int k = 0; k < nt; k++) {
+                    (void)au_buffer(aus[k], ", adaptive I/O buffer");
+                }
+                if (nt > 0) {
+                    aout *dead[AOMAX];
+                    int ndead = 0;
+                    pthread_mutex_lock(&g_aos_lock);
+                    for (int k = 0; k < nt; k++) {
+                        aout *a = targets[k];
+                        a->buf_busy = 0;
+                        if (a->closed && a->start_phase != AU_STARTING && a->start_phase != AU_CANCELED && a->start_phase != AU_STOPPING) {
+                            dead[ndead++] = a;
+                        } else if (!a->closed && a->reset_pending && a->start_phase == AU_IDLE) {
+                            (void)dm_audio_output_channels();
+                            au_replace(a, dm_audio_hw_channels());
+                            if (a->backend == BK_NULL && !a->retry_at) au_request_start(a);
+                        }
+                    }
+                    pthread_mutex_unlock(&g_aos_lock);
+                    for (int k = 0; k < ndead; k++) aout_free(dead[k]);
+                }
             }
 #endif
         }
@@ -1414,8 +1414,8 @@ static void au_close(void *g, void *lr) {
     }
     int have_report = stats_take(a, &report), ch = a->ch;
     // A start or a stop the driver still holds keeps using the unit. Waiting for it here held the game's thread as long as the driver blocked: hand the output to that worker instead
-    int in_flight = a->start_phase == AU_CANCELED || a->start_phase == AU_STOPPING;
-    a->closed = in_flight; a->reset_pending = 0;
+    int in_flight = a->start_phase == AU_CANCELED || a->start_phase == AU_STOPPING || a->buf_busy;
+    a->closed = in_flight; a->reset_pending = 0; a->route_restart_pending = 0;
     pthread_mutex_unlock(&g_aos_lock);
     if (have_report) stats_log(&report);
     if (!in_flight) aout_free(a);
@@ -1883,7 +1883,7 @@ void dm_audio_suspend(int on) {
 static void au_reopen(aout *a, int route) {
     au_halt(a);
     if (a->backend == BK_NONE && atomic_load(&a->state) == STATE_STARTED) null_start(a);
-    if (a->start_phase == AU_CANCELED || a->start_phase == AU_STOPPING) a->reset_pending = 1;   // au_halt's stop is on its worker now: the unit is replaced when it returns
+    if (a->start_phase == AU_CANCELED || a->start_phase == AU_STOPPING || a->buf_busy) a->reset_pending = 1;   // au_halt's stop or watchdog au_buffer is off-lock now: the unit is replaced when it returns
     else { au_replace(a, route); if (a->backend == BK_NULL) au_request_start(a); }
 }
 // An output whose new unit could not be made (unit_lost): try again, and start it if it plays on the silent sink. Under g_aos_lock
@@ -1953,7 +1953,14 @@ static int route_enabled(void) { const char *e = getenv("DM_AUDIO_ROUTE"); retur
 static int au_route_restart(aout *a, uint64_t t) {
     if (!a->au || a->closed || g_suspended || atomic_load_explicit(&a->state, memory_order_acquire) != STATE_STARTED) return 0;
     if (a->start_phase == AU_STARTING || a->start_phase == AU_CANCELED || a->start_phase == AU_STOPPING) return 0;   // a stop in flight: its worker starts the output again, on the new route
-    if (a->backend == BK_AU || a->start_phase == AU_WAIT_CALLBACK) AudioOutputUnitStop(a->au);
+    if (a->backend == BK_AU || a->start_phase == AU_WAIT_CALLBACK) {
+        hold_quiesce(a);
+        a->backend = BK_NONE;
+        a->stalled = a->retry_ms = 0; a->retry_at = 0;
+        a->route_restart_pending = 1;
+        au_request_stop(a);   // runs AudioOutputUnitStop off g_aos_lock, then starts on the new route
+        return 1;
+    }
     if (a->backend == BK_NULL) null_stop(a);
     a->backend = BK_NONE; a->start_phase = AU_IDLE;
     while (atomic_load_explicit(&a->in_render, memory_order_seq_cst)) sched_yield();   // a callback of the stopped unit still in flight finishes before the restarted one may pull

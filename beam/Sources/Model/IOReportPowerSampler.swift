@@ -37,12 +37,12 @@ final class IOReportPowerSampler {
     private typealias GetStrFn = @convention(c) (CFDictionary) -> Unmanaged<CFString>?
     private typealias GetSimpleFn = @convention(c) (CFDictionary, Int32) -> Int64
 
-    @ObservationIgnored private var dlHandle: UnsafeMutableRawPointer?
-    @ObservationIgnored private var subscription: UnsafeMutableRawPointer?
+    @ObservationIgnored nonisolated(unsafe) private var dlHandle: UnsafeMutableRawPointer?
+    @ObservationIgnored nonisolated(unsafe) private var subscription: UnsafeMutableRawPointer?
     @ObservationIgnored private var subChannels: CFMutableDictionary?
     @ObservationIgnored private var prevSample: CFDictionary?
     @ObservationIgnored private var prevTime: CFAbsoluteTime = 0
-    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored nonisolated(unsafe) private var timer: Timer?
     @ObservationIgnored private var createSamplesFn: CreateSamplesFn?
     @ObservationIgnored private var createDeltaFn: CreateDeltaFn?
     @ObservationIgnored private var iterateFn: IterateFn?
@@ -51,6 +51,19 @@ final class IOReportPowerSampler {
     @ObservationIgnored private var getSimpleFn: GetSimpleFn?
 
     private init() {}
+
+    deinit {
+        timer?.invalidate()
+        timer = nil
+        if let sub = subscription {
+            Unmanaged<AnyObject>.fromOpaque(sub).release()
+            subscription = nil
+        }
+        if let dl = dlHandle {
+            dlclose(dl)
+            dlHandle = nil
+        }
+    }
 
     static func energyToWatts(rawValue: Int64, unit: String, dtSec: Double) -> Double {
         guard rawValue > 0, dtSec > 0 else { return 0 }
@@ -118,8 +131,12 @@ final class IOReportPowerSampler {
             return false
         }
         var outSubCh: Unmanaged<CFMutableDictionary>?
-        guard let sub = createSub(nil, mutable, &outSubCh, 0, nil),
-              let subCh = outSubCh?.takeRetainedValue() else {
+        guard let sub = createSub(nil, mutable, &outSubCh, 0, nil) else {
+            dlclose(dl)
+            return false
+        }
+        guard let subCh = outSubCh?.takeRetainedValue() else {
+            Unmanaged<AnyObject>.fromOpaque(sub).release()
             dlclose(dl)
             return false
         }

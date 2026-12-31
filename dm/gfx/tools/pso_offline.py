@@ -634,7 +634,7 @@ def parse_mesh_key(text):
     if not dfmt and sfmt == D32S8: dfmt = D32S8
     if not sfmt and dfmt == D32S8: sfmt = D32S8
     ds_ok = (not dfmt or dfmt in (D16, D32, D32S8)) and (not sfmt or sfmt in (S8, D32S8, X32S8)) and (dfmt == sfmt if D32S8 in (dfmt, sfmt) else True)
-    if not vs or vs_stage != 4 or (fs and fs_stage != 1) or merged or fz or vptr or fptr or fsfn or not ds_ok: return None
+    if not vs or vs_stage not in (4, 7) or (fs and fs_stage != 1) or merged or fz or vptr or fptr or fsfn or not ds_ok: return None
     blend = []
     for i, v in enumerate(raw):   # blend_st's bit fields (nvn_obj.h), lowest first; pso_key_norm drops them where blending is off or the target absent
         on = blend_en >> i & 1 and cfmt[i]
@@ -1031,11 +1031,16 @@ def plan_layout(lib_dir, chain, rows, zero, pair_bases=()):
         if other(vf[ventry], plain): left['constants'] += 1; continue
         vlib = k['vs']
         need = has_vin and any(vin_ct(v, k['attr'][v[0]][0], 1) != v[1] for v in ins)
+        z = bool(zero and vj.get('entry_z'))
+        vin_meta = vj.get('vin') if isinstance(vj.get('vin'), dict) else {}
+        vin_entry = vin_meta.get('entry_z' if z else 'entry')
+        if not isinstance(vin_entry, str) or not vin_entry: vin_entry = ventry
         bv = (fn(k['vs'][:-2] + '_bv') if need else None) or {}   # vin_fn: <key less _b>_bv; no library or entry point there keeps the conversion
-        on = ventry in bv
+        on = vin_entry in bv
         if on:
-            if other(bv[ventry], plain): left['constants'] += 1; continue
+            if other(bv[vin_entry], plain): left['constants'] += 1; continue
             vlib = k['vs'][:-2] + '_bv'
+            ventry = vin_entry
         if k['fs']:
             ff = fn(k['fs'])
             if ff is None: left['library'] += 1; continue
@@ -1127,7 +1132,7 @@ def plan_standins(lib_dir, chain, rows, zero, pair_bases=()):
         if not isinstance(vj.get('pull'), dict): left['no pulling library'] += 1; continue   # NvShader.has_pull: pull_fn gives no function
         if vj.get('layer_out'): left['layer'] += 1; continue   # nor to a vertex shader that writes the layer
         if (fj.get('raster') or {}).get('primitive_id'): left['primitive ID'] += 1; continue
-        ventry = vj['entry_z'] if zero and vj.get('entry_z') else vj.get('entry')   # pull_load: the vertex shader's entry for the depth mode, from <key>_bp
+        ventry = vertex_entry(vj, zero)   # pull_load: the vertex shader's pull entry for the depth mode, from <key>_bp
         vlib = k['vs'][:-2] + '_bp'
         vf = fn(vlib)
         if vf is None: left['library'] += 1; continue

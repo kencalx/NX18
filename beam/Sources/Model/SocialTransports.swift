@@ -170,35 +170,50 @@ final class CloudKitSocialTransport: @unchecked Sendable {
         _ = try await publicDB.save(rec)
     }
 
-    func fetchAndConsumeInbox(forCode code: String) async -> [SocialSignedEnvelope] {
+    func fetchInbox(forCode code: String) async -> [(recordID: CKRecord.ID, envelope: SocialSignedEnvelope)] {
         guard let publicDB else { return [] }
         let pred = NSPredicate(format: "recipientCode == %@", code.uppercased())
         let query = CKQuery(recordType: Self.envelopeRecordType, predicate: pred)
         guard let (matches, _) = try? await publicDB.records(matching: query, resultsLimit: 64) else {
             return []
         }
-        var envelopes: [SocialSignedEnvelope] = []
-        var toDelete: [CKRecord.ID] = []
+        var items: [(recordID: CKRecord.ID, envelope: SocialSignedEnvelope)] = []
+        var corruptIDs: [CKRecord.ID] = []
         for (id, res) in matches {
-            guard case .success(let rec) = res,
-                  let jsonStr = rec["envelopeJSON"] as? String,
+            guard case .success(let rec) = res else { continue }
+            guard let jsonStr = rec["envelopeJSON"] as? String,
                   let data = jsonStr.data(using: .utf8),
                   let env = try? JSONDecoder().decode(SocialSignedEnvelope.self, from: data) else {
+                // Clean up undecodable records so they never permanently clog the 64-record inbox query.
+                corruptIDs.append(id)
                 continue
             }
-            envelopes.append(env)
-            toDelete.append(id)
+            items.append((recordID: id, envelope: env))
         }
-        for id in toDelete {
+        for id in corruptIDs {
             _ = try? await publicDB.deleteRecord(withID: id)
         }
-        return envelopes
+        return items
     }
 
-    func mirrorFriendsToPrivateDB(_ friends: [FriendRecord]) async {
+    func deleteInboxRecords(_ ids: [CKRecord.ID]) async {
+        guard let publicDB, !ids.isEmpty else { return }
+        for id in ids {
+            _ = try? await publicDB.deleteRecord(withID: id)
+        }
+    }
+
+    func fetchAndConsumeInbox(forCode code: String) async -> [SocialSignedEnvelope] {
+        let items = await fetchInbox(forCode: code)
+        await deleteInboxRecords(items.map(\.recordID))
+        return items.map(\.envelope)
+    }
+
+    func mirrorFriendsToPrivateDB(_ friends: [FriendRecord], deletedFriendCodes: Set<String> = []) async {
         guard let privateDB else { return }
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .iso8601
+        let activeCodes = Set(friends.map { $0.friendCode.uppercased() })
         for f in friends {
             let recID = CKRecord.ID(recordName: f.friendCode)
             let rec = (try? await privateDB.record(for: recID)) ?? CKRecord(recordType: Self.privateFriendRecordType, recordID: recID)
@@ -206,6 +221,12 @@ final class CloudKitSocialTransport: @unchecked Sendable {
                 rec["json"] = s as CKRecordValue
                 _ = try? await privateDB.save(rec)
             }
+        }
+        for code in deletedFriendCodes {
+            let upper = code.uppercased()
+            guard !activeCodes.contains(upper) else { continue }
+            let recID = CKRecord.ID(recordName: upper)
+            _ = try? await privateDB.deleteRecord(withID: recID)
         }
     }
 
@@ -286,53 +307,62 @@ final class P2PSocialTransport: @unchecked Sendable {
     }
 
     func start(identity: SocialIdentity, presence: FriendPresence, titleID: String?, gameName: String?) {
-        stop()
         lock.withLock {
             lastIdentity = identity
             lastPresence = presence
             lastTitleID = titleID
             lastGameName = gameName
-        }
-        let params = NWParameters.tcp
-        params.includePeerToPeer = true
-        do {
-            let l = try NWListener(using: params)
-            let vPort = lock.withLock { voicePort }
-            l.service = makeService(identity: identity, presence: presence, titleID: titleID, gameName: gameName, port: 0, voicePort: vPort)
-            l.stateUpdateHandler = { [weak self] state in
-                guard let self else { return }
-                switch state {
-                case .ready:
-                    if let p = l.port?.rawValue {
-                        self.lock.withLock { self.listeningPort = p }
-                        self.updateAdvertisement(identity: identity, presence: presence, titleID: titleID, gameName: gameName)
-                    }
-                    self.onStatusChanged?(.active("LAN/AWDL"))
-                case .failed(let err):
-                    self.onStatusChanged?(.error("P2P: \(err.localizedDescription)"))
-                default:
-                    break
-                }
-            }
-            l.newConnectionHandler = { [weak self] conn in
-                self?.handleIncomingConnection(conn)
-            }
-            l.start(queue: queue)
-            self.listener = l
-        } catch {
-            onStatusChanged?(.error("P2P listener failed"))
-        }
-
-        let alreadyPaused = lock.withLock { () -> Bool in
             isStarted = true
-            return browsingPaused
         }
-        if !alreadyPaused {
-            startBrowser()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.listener?.cancel(); self.listener = nil
+            self.browser?.cancel(); self.browser = nil
+            let stillStarted = self.lock.withLock { self.isStarted }
+            guard stillStarted else { return }
+            let params = NWParameters.tcp
+            params.includePeerToPeer = true
+            do {
+                let l = try NWListener(using: params)
+                let vPort = self.lock.withLock { self.voicePort }
+                l.service = self.makeService(identity: identity, presence: presence, titleID: titleID, gameName: gameName, port: 0, voicePort: vPort)
+                l.stateUpdateHandler = { [weak self] state in
+                    guard let self else { return }
+                    switch state {
+                    case .ready:
+                        if let p = l.port?.rawValue {
+                            let snap = self.lock.withLock { () -> (SocialIdentity?, FriendPresence, String?, String?, UInt16?) in
+                                self.listeningPort = p
+                                return (self.lastIdentity, self.lastPresence, self.lastTitleID, self.lastGameName, self.voicePort)
+                            }
+                            if let id = snap.0 {
+                                self.listener?.service = self.makeService(identity: id, presence: snap.1, titleID: snap.2, gameName: snap.3, port: p, voicePort: snap.4)
+                            }
+                        }
+                        self.onStatusChanged?(.active("LAN/AWDL"))
+                    case .failed(let err):
+                        self.onStatusChanged?(.error("P2P: \(err.localizedDescription)"))
+                    default:
+                        break
+                    }
+                }
+                l.newConnectionHandler = { [weak self] conn in
+                    self?.handleIncomingConnection(conn)
+                }
+                l.start(queue: self.queue)
+                self.listener = l
+            } catch {
+                self.onStatusChanged?(.error("P2P listener failed"))
+            }
+
+            let paused = self.lock.withLock { self.browsingPaused }
+            if !paused {
+                self.startBrowserOnQueue()
+            }
         }
     }
 
-    private func startBrowser() {
+    private func startBrowserOnQueue() {
         guard browser == nil else { return }
         let myCode = lock.withLock { lastIdentity?.friendCode }
         guard let myCode else { return }
@@ -346,9 +376,11 @@ final class P2PSocialTransport: @unchecked Sendable {
             var newMap: [String: NWEndpoint] = [:]
             for r in results {
                 guard case .bonjour(let txt) = r.metadata,
-                      let fc = txt["fc"], SocialCrypto.isValidFriendCode(fc),
+                      let rawFC = txt["fc"], let fc = SocialCrypto.normalizeFriendCode(rawFC),
                       fc != myCode,
-                      let pk = txt["pk"], let ek = txt["ek"] else {
+                      let pk = txt["pk"], let ek = txt["ek"],
+                      SocialCrypto.verifyKeyMatchesFriendCode(signingPublicKeyBase64: pk, friendCode: fc),
+                      let ekData = Data(base64Encoded: ek), ekData.count == 32 else {
                     continue
                 }
                 let nm = txt["nm"] ?? "Player"
@@ -379,27 +411,36 @@ final class P2PSocialTransport: @unchecked Sendable {
     }
 
     func setBrowsingPaused(_ paused: Bool) {
-        let shouldRestart = lock.withLock { () -> Bool in
+        let shouldUpdate = lock.withLock { () -> Bool in
             guard browsingPaused != paused else { return false }
             browsingPaused = paused
             return isStarted
         }
-        guard shouldRestart else { return }
+        guard shouldUpdate else { return }
         queue.async { [weak self] in
             guard let self else { return }
-            if paused {
+            let stillStarted = self.lock.withLock { self.isStarted }
+            guard stillStarted else { return }
+            let currentPaused = self.lock.withLock { self.browsingPaused }
+            if currentPaused {
                 self.browser?.cancel()
                 self.browser = nil
             } else {
-                self.startBrowser()
+                self.startBrowserOnQueue()
             }
         }
     }
 
     func stop() {
-        lock.withLock { isStarted = false }
-        listener?.cancel(); listener = nil
-        browser?.cancel(); browser = nil
+        lock.withLock {
+            isStarted = false
+            listeningPort = 0
+        }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.listener?.cancel(); self.listener = nil
+            self.browser?.cancel(); self.browser = nil
+        }
     }
 
     func updateAdvertisement(identity: SocialIdentity, presence: FriendPresence, titleID: String?, gameName: String?) {
@@ -410,7 +451,10 @@ final class P2PSocialTransport: @unchecked Sendable {
             lastGameName = gameName
             return (listeningPort, voicePort)
         }
-        listener?.service = makeService(identity: identity, presence: presence, titleID: titleID, gameName: gameName, port: port, voicePort: vPort)
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.listener?.service = self.makeService(identity: identity, presence: presence, titleID: titleID, gameName: gameName, port: port, voicePort: vPort)
+        }
     }
 
     func setVoicePort(_ port: UInt16?) {
@@ -419,14 +463,17 @@ final class P2PSocialTransport: @unchecked Sendable {
             return (lastIdentity, lastPresence, lastTitleID, lastGameName, listeningPort, port)
         }
         guard let id = snapshot.0 else { return }
-        listener?.service = makeService(
-            identity: id,
-            presence: snapshot.1,
-            titleID: snapshot.2,
-            gameName: snapshot.3,
-            port: snapshot.4,
-            voicePort: snapshot.5
-        )
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.listener?.service = self.makeService(
+                identity: id,
+                presence: snapshot.1,
+                titleID: snapshot.2,
+                gameName: snapshot.3,
+                port: snapshot.4,
+                voicePort: snapshot.5
+            )
+        }
     }
 
     func endpoint(for friendCode: String) -> NWEndpoint? {
@@ -447,7 +494,21 @@ final class P2PSocialTransport: @unchecked Sendable {
         return NWListener.Service(name: identity.friendCode, type: Self.serviceType, domain: "local.", txtRecord: txt)
     }
 
-    func send(envelope: SocialSignedEnvelope, recipientHost: String? = nil, recipientPort: UInt16? = nil) -> Bool {
+    private final class OneShotWorkBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var item: DispatchWorkItem?
+        init(_ item: DispatchWorkItem) { self.item = item }
+        func cancel() {
+            let work = lock.withLock { () -> DispatchWorkItem? in
+                let w = item
+                item = nil
+                return w
+            }
+            work?.cancel()
+        }
+    }
+
+    func send(envelope: SocialSignedEnvelope, recipientHost: String? = nil, recipientPort: UInt16? = nil) async -> Bool {
         guard let frame = try? Self.encodeFrame(envelope) else { return false }
         let discovered = lock.withLock { endpointsByCode[envelope.recipientCode] }
         let endpoint: NWEndpoint
@@ -461,53 +522,102 @@ final class P2PSocialTransport: @unchecked Sendable {
         let params = NWParameters.tcp
         params.includePeerToPeer = true
         let conn = NWConnection(to: endpoint, using: params)
-        conn.stateUpdateHandler = { state in
-            switch state {
-            case .ready:
-                conn.send(content: frame, completion: .contentProcessed { _ in
+        let q = self.queue
+        return await withCheckedContinuation { cont in
+            final class SendResumeBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private var finished = false
+                private var timeout: DispatchWorkItem?
+                private let conn: NWConnection
+                private let cont: CheckedContinuation<Bool, Never>
+                init(conn: NWConnection, cont: CheckedContinuation<Bool, Never>) {
+                    self.conn = conn
+                    self.cont = cont
+                }
+                func setTimeout(_ item: DispatchWorkItem) {
+                    lock.withLock {
+                        if finished {
+                            item.cancel()
+                        } else {
+                            timeout = item
+                        }
+                    }
+                }
+                func finish(_ ok: Bool) {
+                    let itemToCancel: (Bool, DispatchWorkItem?) = lock.withLock {
+                        guard !finished else { return (false, nil) }
+                        finished = true
+                        let t = timeout
+                        timeout = nil
+                        return (true, t)
+                    }
+                    guard itemToCancel.0 else { return }
+                    itemToCancel.1?.cancel()
+                    conn.stateUpdateHandler = nil
                     conn.cancel()
-                })
-            case .failed:
-                conn.cancel()
-            default:
-                break
+                    cont.resume(returning: ok)
+                }
             }
+
+            let box = SendResumeBox(conn: conn, cont: cont)
+            let timer = DispatchWorkItem { box.finish(false) }
+            box.setTimeout(timer)
+            q.asyncAfter(deadline: .now() + .seconds(5), execute: timer)
+
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    conn.send(content: frame, completion: .contentProcessed { err in
+                        box.finish(err == nil)
+                    })
+                case .failed, .cancelled:
+                    box.finish(false)
+                default:
+                    break
+                }
+            }
+            conn.start(queue: q)
         }
-        conn.start(queue: queue)
-        return true
     }
 
     private func handleIncomingConnection(_ conn: NWConnection) {
+        let timeoutItem = DispatchWorkItem { conn.cancel() }
+        let timeout = OneShotWorkBox(timeoutItem)
+        queue.asyncAfter(deadline: .now() + .seconds(15), execute: timeoutItem)
         conn.start(queue: queue)
         conn.receive(minimumIncompleteLength: 4, maximumLength: 4) { [weak self] lenData, _, _, err in
             guard let self, err == nil, let lenData, lenData.count == 4 else {
+                timeout.cancel()
                 conn.cancel()
                 return
             }
             let lenBE: UInt32 = lenData.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
             let length = Int(UInt32(bigEndian: lenBE))
             guard length > 0, length <= Self.maxFrameBytes else {
+                timeout.cancel()
                 conn.cancel()
                 return
             }
             conn.receive(minimumIncompleteLength: length, maximumLength: length) { payload, _, _, err2 in
-                defer { conn.cancel() }
+                defer {
+                    timeout.cancel()
+                    conn.cancel()
+                }
                 guard err2 == nil, let payload, payload.count == length,
                       let env = try? JSONDecoder().decode(SocialSignedEnvelope.self, from: payload) else {
                     return
                 }
                 var remoteHost: String?
-                var remotePort: UInt16?
-                if case .hostPort(let h, let p) = conn.currentPath?.remoteEndpoint {
+                if case .hostPort(let h, _) = conn.currentPath?.remoteEndpoint {
                     switch h {
                     case .ipv4(let v4): remoteHost = v4.debugDescription
                     case .ipv6(let v6): remoteHost = v6.debugDescription
                     case .name(let n, _): remoteHost = n
                     @unknown default: break
                     }
-                    remotePort = p.rawValue
                 }
-                self.onEnvelope?(env, remoteHost, remotePort)
+                // Do not pass the incoming connection's ephemeral TCP source port as lastPortHint.
+                self.onEnvelope?(env, remoteHost, nil)
             }
         }
     }
@@ -566,7 +676,8 @@ final class RelaySocialTransport: Sendable {
             return .error("Bad URL")
         }
         do {
-            let (data, resp) = try await URLSession.shared.data(from: url)
+            let req = URLRequest(url: url, timeoutInterval: 10)
+            let (data, resp) = try await URLSession.shared.data(for: req)
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   (obj["ok"] as? Bool) == true else {
@@ -589,7 +700,8 @@ final class RelaySocialTransport: Sendable {
 
     func lookupProfile(code: String, baseURL: URL) async -> SocialPublicProfile? {
         guard let url = URL(string: baseURL.absoluteString + "/v1/profile/\(code.uppercased())") else { return nil }
-        guard let (data, resp) = try? await URLSession.shared.data(from: url),
+        let req = URLRequest(url: url, timeoutInterval: 10)
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
               let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
             return nil
         }
@@ -606,31 +718,63 @@ final class RelaySocialTransport: Sendable {
     }
 
     func pollInbox(baseURL: URL, identity: SocialIdentity, signingKey: Curve25519.Signing.PrivateKey, sinceMs: Int64? = nil) async -> [SocialSignedEnvelope] {
-        let query: String? = (sinceMs.flatMap { $0 > 0 ? "since=\($0)" : nil })
-        guard let req = try? Self.buildSignedRequest(
-            baseURL: baseURL,
-            method: "GET",
-            path: "/v1/inbox/\(identity.friendCode)",
-            query: query,
-            body: Data(),
-            identity: identity,
-            signingKey: signingKey
-        ),
-        let (data, resp) = try? await URLSession.shared.data(for: req),
-        let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-            return []
+        struct InboxResp: Decodable {
+            let envelopes: [SocialSignedEnvelope]
+            let hasMore: Bool?
+            let nextCursor: String?
         }
-        struct InboxResp: Decodable { let envelopes: [SocialSignedEnvelope] }
-        return (try? JSONDecoder().decode(InboxResp.self, from: data))?.envelopes ?? []
+        var all: [SocialSignedEnvelope] = []
+        var seen = Set<UUID>()
+        var cursor: String? = nil
+        for _ in 0..<20 {
+            var queryParts: [String] = []
+            if let sinceMs, sinceMs > 0 {
+                queryParts.append("since=\(sinceMs)")
+            }
+            if let cursor, !cursor.isEmpty,
+               let encoded = cursor.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+                queryParts.append("cursor=\(encoded)")
+            }
+            let query = queryParts.isEmpty ? nil : queryParts.joined(separator: "&")
+            guard let req = try? Self.buildSignedRequest(
+                baseURL: baseURL,
+                method: "GET",
+                path: "/v1/inbox/\(identity.friendCode)",
+                query: query,
+                body: Data(),
+                identity: identity,
+                signingKey: signingKey
+            ),
+            let (data, resp) = try? await URLSession.shared.data(for: req),
+            let http = resp as? HTTPURLResponse, http.statusCode == 200,
+            let decoded = try? JSONDecoder().decode(InboxResp.self, from: data) else {
+                break
+            }
+            for env in decoded.envelopes where seen.insert(env.id).inserted {
+                all.append(env)
+            }
+            guard decoded.hasMore == true, let next = decoded.nextCursor, !next.isEmpty, next != cursor else {
+                break
+            }
+            cursor = next
+        }
+        return all
     }
 
     func ack(ids: [UUID], baseURL: URL, identity: SocialIdentity, signingKey: Curve25519.Signing.PrivateKey) async {
         guard !ids.isEmpty else { return }
         struct AckBody: Encodable { let code: String; let ids: [String] }
-        guard let body = try? JSONEncoder().encode(AckBody(code: identity.friendCode, ids: ids.map(\.uuidString))),
-              let req = try? Self.buildSignedRequest(baseURL: baseURL, method: "POST", path: "/v1/ack", body: body, identity: identity, signingKey: signingKey) else {
-            return
+        let chunkSize = 20 // Match worker.js MAX_ACK_BATCH = 20
+        var start = 0
+        while start < ids.count {
+            let end = min(start + chunkSize, ids.count)
+            let batch = ids[start..<end].map(\.uuidString)
+            start = end
+            guard let body = try? JSONEncoder().encode(AckBody(code: identity.friendCode, ids: batch)),
+                  let req = try? Self.buildSignedRequest(baseURL: baseURL, method: "POST", path: "/v1/ack", body: body, identity: identity, signingKey: signingKey) else {
+                continue
+            }
+            _ = try? await URLSession.shared.data(for: req)
         }
-        _ = try? await URLSession.shared.data(for: req)
     }
 }

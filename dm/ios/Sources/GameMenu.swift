@@ -235,17 +235,20 @@ let gameMenuTileOrder = ["DM_OPMODE", "DM_FULLSCREEN", "DM_RUMBLE"]   // the Mac
     #if os(iOS)
     if let bench = flat.first(where: { $0.id == "vitals.bench" }) { home.doors.append(bench) }
     #endif
-    let more = flat.filter { gameMenuMoreIDs.contains($0.id) }
-    home.doors.append(GameMenuItem(id: "door.more", title: "More", subtitle: gameMenuMoreSummary, symbol: "ellipsis.circle", kind: .submenu([GameMenuSection(id: "more.all", inline: false, items: more)])))
     #if os(iOS)
-    if NX18GameContext.activeFromRuntime().isBeamMultiGame {
-        home.doors.append(GameMenuExit.make(title: "Exit to Overview", note: "Return to Beam library", yes: "Exit to Overview") { dm_exit_to_gate() })
-    }
+    let promotedExit = NX18GameContext.activeFromRuntime().isBeamMultiGame
     #else
-    if MacExitTarget.of(ProcessInfo.processInfo.environment) == .beam {
-        home.doors.append(GameMenuExit.make(title: "Exit to Overview", note: "Return to NX 18 Beam", yes: "Exit to Overview") { macExitToGate() })
-    }
+    let promotedExit = MacExitTarget.of(ProcessInfo.processInfo.environment) == .beam
     #endif
+    let more = flat.filter { gameMenuMoreIDs.contains($0.id) && (!promotedExit || $0.id != GameMenuExit.rowID) }
+    home.doors.append(GameMenuItem(id: "door.more", title: "More", subtitle: gameMenuMoreSummary, symbol: "ellipsis.circle", kind: .submenu([GameMenuSection(id: "more.all", inline: false, items: more)])))
+    if promotedExit {
+        #if os(iOS)
+        home.doors.append(GameMenuExit.make(title: "Exit to Overview", note: "Return to Beam library", yes: "Exit to Overview") { dm_exit_to_gate() })
+        #else
+        home.doors.append(GameMenuExit.make(title: "Exit to Overview", note: "Return to NX 18 Beam", yes: "Exit to Overview") { macExitToGate() })
+        #endif
+    }
     return home
 }
 
@@ -358,11 +361,11 @@ private func amiiboBucketLabel(for name: String) -> String {
 
 // The More door's rows (gameMenuSections' last section) and its summary
 #if os(iOS)
-let gameMenuMoreIDs: Set<String> = ["screenshot", "clip30", "record", GameMenuExit.rowID, "share"]
-let gameMenuMoreSummary = "Screenshot, 30s Clip, Recording, Exit to Gate, Share log"
+let gameMenuMoreIDs: Set<String> = ["screenshot", "clip30", "record", GameMenuExit.rowID, "share", "discord.help"]
+let gameMenuMoreSummary = "Screenshot, 30s Clip, Recording, Exit to Gate, Share log, Discord"
 #else
-let gameMenuMoreIDs: Set<String> = ["screenshot", "clip30", GameMenuExit.rowID, "log", "quit"]
-let gameMenuMoreSummary = "Screenshot, 30s Clip, Exit, Log, Quit"   // Exit: to the Gate, or to Beam after a start from Beam (macExitRow)
+let gameMenuMoreIDs: Set<String> = ["screenshot", "clip30", GameMenuExit.rowID, "log", "discord.help", "quit"]
+let gameMenuMoreSummary = "Screenshot, 30s Clip, Exit, Log, Discord, Quit"   // Exit: to the Gate, or to Beam after a start from Beam (macExitRow)
 #endif
 
 // A preset change in game (gate-ui §19.3): the launcher's model moves and saves the values (LauncherModel.inGame); the rows the game takes live go into the environment under

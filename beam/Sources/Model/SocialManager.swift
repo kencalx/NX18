@@ -1,5 +1,6 @@
 // Unified @MainActor @Observable coordinator for NX 18 Friends, Presence, E2EE Chat & 1-Tap Game Invites.
 import AppKit
+import CloudKit
 import CryptoKit
 import Foundation
 import Network
@@ -101,20 +102,29 @@ final class SocialManager {
     var relayURLString: String {
         didSet {
             UserDefaults.standard.set(relayURLString.trimmingCharacters(in: .whitespacesAndNewlines), forKey: RelaySocialTransport.defaultsKey)
-            Task { await refreshRelayHealth() }
-            if isStarted { restartPollLoop() }
+            relayDebounceTask?.cancel()
+            relayDebounceTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled, let self else { return }
+                await self.refreshRelayHealth()
+                if self.isStarted { self.restartPollLoop() }
+            }
         }
     }
 
     private var discoveredP2PPeers: [DiscoveredSocialPeer] = []
     private var seenEnvelopeIDs: Set<UUID> = []
     private var seenEnvelopeOrder: [UUID] = []
-    private var lastInboxSinceMs: Int64 = 0
+    private var deletedFriends: [String: Int64] = [:]
+    private var deletedMessages: [String: Int64] = [:]
     private var lastPublishedProfileKey: String?
     private var lastPublishedProfileAt: Date = .distantPast
     private var lastMirroredFriends: [FriendRecord] = []
+    private var lastMirroredDeletedFriends: Set<String> = []
     private var cloudKitMirrorTask: Task<Void, Never>?
+    private var relayDebounceTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
+    private var isRefreshing = false
     private let outboxWatcher = SocialOutboxDirectoryWatcher()
     private var toastDismissTask: Task<Void, Never>?
     private var isStarted = false
@@ -136,7 +146,11 @@ final class SocialManager {
         self.keyBundle = bundle
         let initialName = displayName ?? BeamProfile.load(nx18: ProfileSetup.connectedFolder()).name
         self.identity = SocialIdentity.make(from: bundle, displayName: initialName)
-        self.relayURLString = UserDefaults.standard.string(forKey: RelaySocialTransport.defaultsKey) ?? ""
+        if let savedRelay = UserDefaults.standard.string(forKey: RelaySocialTransport.defaultsKey) {
+            self.relayURLString = savedRelay
+        } else {
+            self.relayURLString = BeamLinkRelayDefaults.defaultBaseURLString
+        }
         if UserDefaults.standard.object(forKey: Self.sharePlayActivityDefaultsKey) == nil {
             self.sharePlayActivity = true
         } else {
@@ -146,9 +160,45 @@ final class SocialManager {
         let snap = store.load()
         self.friends = snap.friends
         self.messages = SocialStateSnapshot.trimMessagesPerConversation(snap.messages)
-        self.lastInboxSinceMs = snap.lastInboxSinceMs ?? 0
+        self.deletedFriends = snap.deletedFriends ?? [:]
+        self.deletedMessages = snap.deletedMessages ?? [:]
         self.restoreSeenEnvelopes(snap.seenEnvelopeIDs)
         for m in self.messages { self.recordSeenEnvelope(m.id) }
+    }
+
+    @discardableResult
+    func applySyncedSnapshot(_ remote: SocialStateSnapshot) -> SocialStateSnapshot {
+        let merged = SocialStateSnapshot.merge(local: snapshot(), remote: remote)
+        friends = merged.friends
+        messages = SocialStateSnapshot.trimMessagesPerConversation(merged.messages)
+        deletedFriends = merged.deletedFriends ?? [:]
+        deletedMessages = merged.deletedMessages ?? [:]
+        restoreSeenEnvelopes(merged.seenEnvelopeIDs)
+        for m in messages { recordSeenEnvelope(m.id) }
+        persist()
+        return merged
+    }
+
+    private func verifiedKeys(
+        friendCode: String,
+        signingPubKey: String,
+        agreementPubKey: String
+    ) -> (pk: String, ek: String)? {
+        guard !signingPubKey.isEmpty, !agreementPubKey.isEmpty,
+              SocialCrypto.verifyKeyMatchesFriendCode(signingPublicKeyBase64: signingPubKey, friendCode: friendCode),
+              let ekData = Data(base64Encoded: agreementPubKey), ekData.count == 32 else {
+            return nil
+        }
+        return (signingPubKey, agreementPubKey)
+    }
+
+    private func nextTimestampAfterTombstone(for code: String) -> Date {
+        let now = Date()
+        if let delMs = deletedFriends[code.uppercased()] {
+            let delDate = Date(timeIntervalSince1970: Double(delMs + 1) / 1000.0)
+            return max(now, delDate)
+        }
+        return now
     }
 
     private func recordSeenEnvelope(_ id: UUID) {
@@ -406,7 +456,7 @@ final class SocialManager {
         )
 
         // Post local macOS notification when Beam is in the background.
-        if !NSApp.isActive {
+        if !(NSApp?.isActive ?? false) {
             let content = UNMutableNotificationContent()
             content.title = event.title
             content.body = event.subtitle
@@ -500,27 +550,40 @@ final class SocialManager {
     }
 
     func refreshNow() async {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
+
         syncProfileFromBeam()
         // Merge any updates from NX18 iCloud Drive folder
         let merged = SocialStateSnapshot.merge(local: snapshot(), remote: store.load())
         friends = merged.friends
         messages = merged.messages
-        if let remoteCursor = merged.lastInboxSinceMs, remoteCursor > lastInboxSinceMs {
-            lastInboxSinceMs = remoteCursor
-        }
+        deletedFriends = merged.deletedFriends ?? [:]
+        deletedMessages = merged.deletedMessages ?? [:]
 
         cloudKitStatus = await cloudKit.checkStatus()
         await refreshRelayHealth()
         await publishProfileEverywhere(force: false)
 
+        var ckRecordsToDelete: [CKRecord.ID] = []
         if cloudKitStatus.isOnline {
             let priv = await cloudKit.loadFriendsFromPrivateDB()
             if !priv.isEmpty {
                 let m = SocialStateSnapshot.merge(local: snapshot(), remote: SocialStateSnapshot(friends: priv, messages: [], updatedAt: .now))
                 friends = m.friends
+                deletedFriends = m.deletedFriends ?? [:]
+                deletedMessages = m.deletedMessages ?? [:]
             }
-            let ckEnvs = await cloudKit.fetchAndConsumeInbox(forCode: identity.friendCode)
-            for env in ckEnvs { handleIncoming(envelope: env, via: .cloudKit, hostHint: nil, portHint: nil) }
+            let ckItems = await cloudKit.fetchInbox(forCode: identity.friendCode)
+            let nowEpoch = Date().timeIntervalSince1970
+            for item in ckItems {
+                let handled = handleIncoming(envelope: item.envelope, via: .cloudKit, hostHint: nil, portHint: nil)
+                let age = nowEpoch - item.envelope.timestamp
+                if handled || item.envelope.envelopeType != "encryptedMessage" || age >= 300 || age < -300 {
+                    ckRecordsToDelete.append(item.recordID)
+                }
+            }
         }
 
         if let base = RelaySocialTransport.normalizedBaseURL(relayURLString),
@@ -536,6 +599,7 @@ final class SocialManager {
                 }
             }
             if !ackIDs.isEmpty {
+                persist()
                 await relay.ack(ids: ackIDs, baseURL: base, identity: identity, signingKey: sKey)
             }
         }
@@ -573,6 +637,9 @@ final class SocialManager {
             }
         }
         persist()
+        if !ckRecordsToDelete.isEmpty {
+            await cloudKit.deleteInboxRecords(ckRecordsToDelete)
+        }
     }
 
     private func publishProfileEverywhere(force: Bool) async {
@@ -649,25 +716,38 @@ final class SocialManager {
         if profile == nil, let base = RelaySocialTransport.normalizedBaseURL(relayURLString) {
             profile = await relay.lookupProfile(code: code, baseURL: base)
         }
-        let now = Date()
+        let verified = profile.flatMap {
+            verifiedKeys(friendCode: code, signingPubKey: $0.signingPublicKeyBase64, agreementPubKey: $0.agreementPublicKeyBase64)
+        }
+        let existing = friends.first(where: { $0.friendCode == code })
+        let pinnedPK = (existing?.state == .accepted && !(existing?.signingPublicKeyBase64.isEmpty ?? true))
+            ? existing!.signingPublicKeyBase64
+            : (verified?.pk ?? existing?.signingPublicKeyBase64 ?? "")
+        let pinnedEK = (existing?.state == .accepted && !(existing?.agreementPublicKeyBase64.isEmpty ?? true))
+            ? existing!.agreementPublicKeyBase64
+            : (verified?.ek ?? existing?.agreementPublicKeyBase64 ?? "")
+        let now = nextTimestampAfterTombstone(for: code)
+        deletedFriends.removeValue(forKey: code)
         let record = FriendRecord(
             friendCode: code,
-            displayName: profile?.displayName ?? "Friend \(code.suffix(4))",
-            signingPublicKeyBase64: profile?.signingPublicKeyBase64 ?? "",
-            agreementPublicKeyBase64: profile?.agreementPublicKeyBase64 ?? "",
-            state: .pendingOutgoing,
-            presence: profile?.presence ?? .offline,
-            currentTitleID: profile?.currentTitleID,
-            currentGameName: profile?.currentGameName,
-            lastSeen: profile.map { Date(timeIntervalSince1970: $0.lastSeen) },
-            unreadCount: 0,
-            addedAt: now,
+            displayName: profile?.displayName ?? existing?.displayName ?? "Friend \(code.suffix(4))",
+            signingPublicKeyBase64: pinnedPK,
+            agreementPublicKeyBase64: pinnedEK,
+            state: existing?.state == .accepted ? .accepted : .pendingOutgoing,
+            presence: profile?.presence ?? existing?.presence ?? .offline,
+            currentTitleID: profile?.currentTitleID ?? existing?.currentTitleID,
+            currentGameName: profile?.currentGameName ?? existing?.currentGameName,
+            lastSeen: profile.map { Date(timeIntervalSince1970: $0.lastSeen) } ?? existing?.lastSeen,
+            unreadCount: existing?.unreadCount ?? 0,
+            addedAt: existing?.addedAt ?? now,
             updatedAt: now
         )
         upsertFriend(record)
         rebuildNearbyPeers()
         persist()
-        await sendControlEnvelope(type: "request", to: code)
+        if record.state == .pendingOutgoing {
+            await sendControlEnvelope(type: "request", to: code)
+        }
         return true
     }
 
@@ -675,6 +755,10 @@ final class SocialManager {
     func sendFriendRequest(to peer: DiscoveredSocialPeer) async -> Bool {
         guard peer.friendCode != identity.friendCode else {
             lastError = "That is your own Friend Code."
+            return false
+        }
+        guard verifiedKeys(friendCode: peer.friendCode, signingPubKey: peer.signingPubKey, agreementPubKey: peer.agreementPubKey) != nil else {
+            lastError = "That peer's identity key did not match its Friend Code."
             return false
         }
         let parsed = ParsedFriendLink(
@@ -703,13 +787,27 @@ final class SocialManager {
             lastError = "That is your own Friend Code."
             return false
         }
-        let now = Date()
-        let existing = friends.first(where: { $0.friendCode == parsed.friendCode })
-        let record = FriendRecord(
+        guard let verified = verifiedKeys(
             friendCode: parsed.friendCode,
+            signingPubKey: parsed.signingPublicKeyBase64,
+            agreementPubKey: parsed.agreementPublicKeyBase64
+        ) else {
+            lastError = "That Friend Link's public key does not match its Friend Code."
+            return false
+        }
+        let code = parsed.friendCode.uppercased()
+        let now = nextTimestampAfterTombstone(for: code)
+        deletedFriends.removeValue(forKey: code)
+        let existing = friends.first(where: { $0.friendCode == code })
+        let pinnedPK = (existing?.state == .accepted && !(existing?.signingPublicKeyBase64.isEmpty ?? true))
+            ? existing!.signingPublicKeyBase64 : verified.pk
+        let pinnedEK = (existing?.state == .accepted && !(existing?.agreementPublicKeyBase64.isEmpty ?? true))
+            ? existing!.agreementPublicKeyBase64 : verified.ek
+        let record = FriendRecord(
+            friendCode: code,
             displayName: parsed.displayName,
-            signingPublicKeyBase64: parsed.signingPublicKeyBase64,
-            agreementPublicKeyBase64: parsed.agreementPublicKeyBase64,
+            signingPublicKeyBase64: pinnedPK,
+            agreementPublicKeyBase64: pinnedEK,
             state: existing?.state == .accepted ? .accepted : .pendingOutgoing,
             presence: existing?.presence ?? .offline,
             currentTitleID: existing?.currentTitleID,
@@ -724,7 +822,7 @@ final class SocialManager {
         upsertFriend(record)
         persist()
         if record.state == .pendingOutgoing {
-            await sendControlEnvelope(type: "request", to: parsed.friendCode)
+            await sendControlEnvelope(type: "request", to: code)
         }
         return true
     }
@@ -732,14 +830,18 @@ final class SocialManager {
     func acceptRequest(code: String) async {
         let upper = code.uppercased()
         guard let idx = friends.firstIndex(where: { $0.friendCode == upper }) else { return }
+        let now = nextTimestampAfterTombstone(for: upper)
+        deletedFriends.removeValue(forKey: upper)
         friends[idx].state = .accepted
-        friends[idx].updatedAt = Date()
+        friends[idx].updatedAt = now
         persist()
         await sendControlEnvelope(type: "accept", to: upper)
     }
 
     func declineRequest(code: String) {
         let upper = code.uppercased()
+        let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+        deletedFriends[upper] = max(deletedFriends[upper] ?? 0, nowMs)
         friends.removeAll { $0.friendCode == upper }
         persist()
     }
@@ -756,12 +858,20 @@ final class SocialManager {
 
     func unblockFriend(code: String) {
         let upper = code.uppercased()
+        let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+        deletedFriends[upper] = max(deletedFriends[upper] ?? 0, nowMs)
         friends.removeAll { $0.friendCode == upper }
         persist()
     }
 
     func removeFriend(code: String) {
         let upper = code.uppercased()
+        let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+        deletedFriends[upper] = max(deletedFriends[upper] ?? 0, nowMs)
+        for m in messages where m.conversationID == upper {
+            let key = m.id.uuidString.uppercased()
+            deletedMessages[key] = max(deletedMessages[key] ?? 0, nowMs)
+        }
         friends.removeAll { $0.friendCode == upper }
         messages.removeAll { $0.conversationID == upper }
         persist()
@@ -920,6 +1030,11 @@ final class SocialManager {
         }
 
         let deliveredVia = await dispatch(envelope: env, friend: friend)
+        if deliveredVia == .local {
+            lastError = "Message saved locally only: peer is offline and no CloudKit or relay transport delivered it."
+        } else {
+            lastError = nil
+        }
         let localMsg = SocialMessage(
             id: msgID,
             conversationID: code,
@@ -968,7 +1083,7 @@ final class SocialManager {
 
     private func dispatch(envelope: SocialSignedEnvelope, friend: FriendRecord?) async -> SocialTransportKind {
         var sentVia: SocialTransportKind = .local
-        if p2p.send(envelope: envelope, recipientHost: friend?.lastHostHint, recipientPort: friend?.lastPortHint) {
+        if await p2p.send(envelope: envelope, recipientHost: friend?.lastHostHint, recipientPort: friend?.lastPortHint) {
             sentVia = .p2p
         }
         if cloudKitStatus.isOnline {
@@ -1013,6 +1128,8 @@ final class SocialManager {
                 .flatMap { try? JSONDecoder().decode(SocialWirePayload.self, from: $0) }?
                 .playActivity
             let becameAccepted = existing?.state == .pendingOutgoing
+            let updatedAt = nextTimestampAfterTombstone(for: senderCode)
+            deletedFriends.removeValue(forKey: senderCode)
             upsertFriend(FriendRecord(
                 friendCode: senderCode,
                 displayName: envelope.senderName,
@@ -1025,7 +1142,7 @@ final class SocialManager {
                 lastPortHint: portHint ?? existing?.lastPortHint,
                 unreadCount: 0,
                 addedAt: existing?.addedAt ?? now,
-                updatedAt: now,
+                updatedAt: updatedAt,
                 playActivity: incomingActivity ?? existing?.playActivity
             ))
             rebuildNearbyPeers()
@@ -1053,6 +1170,8 @@ final class SocialManager {
                 .flatMap { Data(base64Encoded: $0) }
                 .flatMap { try? JSONDecoder().decode(SocialWirePayload.self, from: $0) }?
                 .playActivity
+            let updatedAt = nextTimestampAfterTombstone(for: senderCode)
+            deletedFriends.removeValue(forKey: senderCode)
             upsertFriend(FriendRecord(
                 friendCode: senderCode,
                 displayName: envelope.senderName,
@@ -1065,7 +1184,7 @@ final class SocialManager {
                 lastPortHint: portHint ?? existing?.lastPortHint,
                 unreadCount: existing?.unreadCount ?? 0,
                 addedAt: existing?.addedAt ?? now,
-                updatedAt: now,
+                updatedAt: updatedAt,
                 playActivity: incomingActivity ?? existing?.playActivity
             ))
             rebuildNearbyPeers()
@@ -1199,13 +1318,25 @@ final class SocialManager {
     }
 
     private func applyDiscoveredP2PPeers(_ peers: [DiscoveredSocialPeer]) {
-        discoveredP2PPeers = peers
+        let verifiedPeers = peers.filter {
+            verifiedKeys(friendCode: $0.friendCode, signingPubKey: $0.signingPubKey, agreementPubKey: $0.agreementPubKey) != nil
+        }
+        discoveredP2PPeers = verifiedPeers
         var changed = false
-        for peer in peers {
+        for peer in verifiedPeers {
             if let idx = friends.firstIndex(where: { $0.friendCode == peer.friendCode }), friends[idx].state != .blocked {
+                let existingPK = friends[idx].signingPublicKeyBase64
+                let existingEK = friends[idx].agreementPublicKeyBase64
+                // Pin keys once verified on an accepted friend; ignore unauthenticated broadcasts that mismatch.
+                if friends[idx].state == .accepted && !existingPK.isEmpty && existingPK != peer.signingPubKey {
+                    continue
+                }
+                if friends[idx].state == .accepted && !existingEK.isEmpty && existingEK != peer.agreementPubKey {
+                    continue
+                }
                 friends[idx].displayName = peer.displayName
-                friends[idx].signingPublicKeyBase64 = peer.signingPubKey
-                friends[idx].agreementPublicKeyBase64 = peer.agreementPubKey
+                if existingPK.isEmpty { friends[idx].signingPublicKeyBase64 = peer.signingPubKey }
+                if existingEK.isEmpty { friends[idx].agreementPublicKeyBase64 = peer.agreementPubKey }
                 friends[idx].presence = peer.presence
                 friends[idx].currentTitleID = peer.titleID
                 friends[idx].currentGameName = peer.gameName
@@ -1233,9 +1364,24 @@ final class SocialManager {
 
     private func updateFriendPresence(from profile: SocialPublicProfile) {
         guard let idx = friends.firstIndex(where: { $0.friendCode == profile.friendCode }), friends[idx].state != .blocked else { return }
+        guard let verified = verifiedKeys(
+            friendCode: profile.friendCode,
+            signingPubKey: profile.signingPublicKeyBase64,
+            agreementPubKey: profile.agreementPublicKeyBase64
+        ) else {
+            return
+        }
+        let existingPK = friends[idx].signingPublicKeyBase64
+        let existingEK = friends[idx].agreementPublicKeyBase64
+        if friends[idx].state == .accepted && !existingPK.isEmpty && existingPK != verified.pk {
+            return
+        }
+        if friends[idx].state == .accepted && !existingEK.isEmpty && existingEK != verified.ek {
+            return
+        }
         friends[idx].displayName = profile.displayName
-        friends[idx].signingPublicKeyBase64 = profile.signingPublicKeyBase64
-        friends[idx].agreementPublicKeyBase64 = profile.agreementPublicKeyBase64
+        if existingPK.isEmpty { friends[idx].signingPublicKeyBase64 = verified.pk }
+        if existingEK.isEmpty { friends[idx].agreementPublicKeyBase64 = verified.ek }
         friends[idx].presence = profile.presence
         friends[idx].currentTitleID = profile.currentTitleID
         friends[idx].currentGameName = profile.currentGameName
@@ -1258,8 +1404,10 @@ final class SocialManager {
             friends: friends,
             messages: SocialStateSnapshot.trimMessagesPerConversation(messages),
             updatedAt: Date(),
-            lastInboxSinceMs: lastInboxSinceMs > 0 ? lastInboxSinceMs : nil,
-            seenEnvelopeIDs: seenEnvelopeOrder
+            lastInboxSinceMs: nil,
+            seenEnvelopeIDs: seenEnvelopeOrder,
+            deletedFriends: deletedFriends.isEmpty ? nil : deletedFriends,
+            deletedMessages: deletedMessages.isEmpty ? nil : deletedMessages
         )
     }
 
@@ -1314,15 +1462,18 @@ final class SocialManager {
         syncFriendsWidgetSnapshot()
         if cloudKitStatus.isOnline {
             let list = friends
-            if list != lastMirroredFriends {
+            let deletedCodes = Set(deletedFriends.keys)
+            if list != lastMirroredFriends || deletedCodes != lastMirroredDeletedFriends {
                 cloudKitMirrorTask?.cancel()
                 cloudKitMirrorTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .seconds(2), tolerance: .milliseconds(500))
                     guard !Task.isCancelled, let self, self.cloudKitStatus.isOnline else { return }
                     let current = self.friends
-                    guard current != self.lastMirroredFriends else { return }
-                    await self.cloudKit.mirrorFriendsToPrivateDB(current)
+                    let currentDeleted = Set(self.deletedFriends.keys)
+                    guard current != self.lastMirroredFriends || currentDeleted != self.lastMirroredDeletedFriends else { return }
+                    await self.cloudKit.mirrorFriendsToPrivateDB(current, deletedFriendCodes: currentDeleted)
                     self.lastMirroredFriends = current
+                    self.lastMirroredDeletedFriends = currentDeleted
                 }
             }
         }

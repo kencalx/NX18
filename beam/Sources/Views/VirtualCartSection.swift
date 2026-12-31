@@ -607,7 +607,7 @@ private struct VirtualCartInspectorCard: View {
                                     .font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
                                 Spacer()
-                                Text(ByteCountFormatter.string(fromByteCount: Int64(dlc.logicalSize), countStyle: .file))
+                                Text(ByteCountFormatter.string(fromByteCount: Int64(clamping: dlc.logicalSize), countStyle: .file))
                                     .font(.callout.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
@@ -639,9 +639,7 @@ private struct VirtualCartInspectorCard: View {
                     resolved = nil
                 }
                 if let resolved, VirtualCartUpgradeClassifier.isUpgradePackage(resolved) {
-                    var list = collected.get()
-                    list.append(resolved)
-                    collected.set(list)
+                    collected.withValue { $0.append(resolved) }
                 }
             }
         }
@@ -769,13 +767,19 @@ private struct VirtualCartInspectorCard: View {
         psoStatusIsError = false
         let checkout = settings.checkout
         let targetNX = nxURL
+        let gameID = game.id
         Task {
             defer { psoBusy = false }
             do {
-                let res = try await VirtualCartManager.shared.embedPSOSeed(nxURL: targetNX, psoURL: psoURL, checkout: checkout)
+                let res = try await VirtualCartManager.shared.embedPSOSeed(
+                    nxURL: targetNX,
+                    psoURL: psoURL,
+                    checkout: checkout,
+                    gameID: gameID,
+                    library: library
+                )
                 psoStatusIsError = false
                 psoStatusMessage = "Embedded \(res.psoSeedRows) PSO row(s) (+\(res.psoAddedRows) new) · Gen \(res.generation)"
-                _ = await VirtualCartManager.shared.inspect(game: game, checkout: checkout, verifyIntegrity: false, force: true)
             } catch {
                 psoStatusIsError = true
                 psoStatusMessage = error.localizedDescription
@@ -841,8 +845,9 @@ private struct VirtualCartComponentsStrip: View {
                     chip("Cheats", systemImage: "wand.and.stars", tint: .secondary)
                 }
                 if !payload.signedTeamIDs.isEmpty {
+                    let count = payload.signedTeamIDs.count
                     chip(
-                        "iOS Signed (\(payload.signedTeamIDs.joined(separator: ", ")))",
+                        count == 1 ? "iOS Signed" : "iOS Signed (\(count) teams)",
                         systemImage: "checkmark.seal.fill",
                         tint: NX18Palette.cyan
                     )
@@ -875,13 +880,13 @@ private struct VirtualCartMetricsStrip: View {
         HStack(spacing: 12) {
             metricTile(
                 label: "Virtual Cart Size",
-                value: ByteCountFormatter.string(fromByteCount: Int64(inspection.archiveSize), countStyle: .file),
+                value: ByteCountFormatter.string(fromByteCount: Int64(clamping: inspection.archiveSize), countStyle: .file),
                 detail: "\(inspection.uniqueBlocks.formatted()) deduplicated blocks",
                 accent: NX18Palette.cyan
             )
             metricTile(
                 label: "Logical Content",
-                value: ByteCountFormatter.string(fromByteCount: Int64(inspection.totalLogicalBytes), countStyle: .file),
+                value: ByteCountFormatter.string(fromByteCount: Int64(clamping: inspection.totalLogicalBytes), countStyle: .file),
                 detail: "\(inspection.applications.reduce(0) { $0 + $1.versions.count }) snapshot(s) · \(inspection.applications.reduce(0) { $0 + $1.dlcs.count }) DLC",
                 accent: .primary
             )

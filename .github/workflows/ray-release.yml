@@ -8,6 +8,9 @@ on:
     paths:
       - '.github/workflows/ray-release.yml'
       - 'ray/**'
+      - 'dm/tools/nx18_fast/**'
+      - 'dm/gfx/nvn/dmsh_chain.h'
+      - 'dm/tools/bundle_ios_profiles.py'
   workflow_dispatch:
 
 permissions:
@@ -20,8 +23,11 @@ concurrency:
 jobs:
   windows-x64:
     runs-on: windows-latest
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Build nx18-ray.exe
         shell: bash
         run: |
@@ -37,8 +43,11 @@ jobs:
 
   linux-x64:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Linux build dependencies
         run: |
           set -euo pipefail
@@ -67,8 +76,11 @@ jobs:
 
   android-arm64:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Build Android JNI library and APK
         run: |
           set -euo pipefail
@@ -92,6 +104,7 @@ jobs:
           (cd ray && cargo ndk -t arm64-v8a -p 29 -o android/app/src/main/jniLibs build --release -p nx18-ray-jni)
           test -f ray/android/app/src/main/jniLibs/arm64-v8a/libnx18_ray_jni.so
           curl -fsSL https://services.gradle.org/distributions/gradle-8.10.2-bin.zip -o /tmp/gradle.zip
+          echo "31c55713e40233a8303827ceb42ca48a47267a0ad4bab9177123121e71524c26  /tmp/gradle.zip" | sha256sum -c -
           unzip -q /tmp/gradle.zip -d /tmp
           /tmp/gradle-8.10.2/bin/gradle -p ray/android --no-daemon assembleRelease
           mkdir -p dist

@@ -1136,20 +1136,39 @@ private final class BeamStreamWorker: @unchecked Sendable {
         if let tok = tunnelBearerToken, !tok.isEmpty {
             req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
         }
+        final class PunchResultBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var ip: String?
+            private var port: UInt16 = 0
+            func set(ip: String, port: UInt16) {
+                lock.withLock {
+                    self.ip = ip
+                    self.port = port
+                }
+            }
+            func get() -> (String?, UInt16) {
+                lock.withLock { (ip, port) }
+            }
+        }
         let sema = DispatchSemaphore(value: 0)
-        var hostIP: String?
-        var hostPort: UInt16 = 0
-        URLSession.shared.dataTask(with: req) { data, _, _ in
+        let resultBox = PunchResultBox()
+        let punchTask = URLSession.shared.dataTask(with: req) { data, _, _ in
             if let data,
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let ip = obj["host_ip"] as? String,
                let p = obj["host_port"] as? Int, p > 0 && p <= 65535 {
-                hostIP = ip
-                hostPort = UInt16(p)
+                resultBox.set(ip: ip, port: UInt16(p))
             }
             sema.signal()
-        }.resume()
-        guard sema.wait(timeout: .now() + 1.0) == .success, let targetIP = hostIP, hostPort > 0 else {
+        }
+        punchTask.resume()
+        if sema.wait(timeout: .now() + 1.0) != .success {
+            punchTask.cancel()
+            Darwin.close(fd)
+            return nil
+        }
+        let (hostIP, hostPort) = resultBox.get()
+        guard let targetIP = hostIP, hostPort > 0 else {
             Darwin.close(fd)
             return nil
         }
@@ -1673,6 +1692,9 @@ private final class BeamStreamWorker: @unchecked Sendable {
             kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
             kCVPixelBufferMetalCompatibilityKey: true,
         ]
+        if CMFormatDescriptionGetMediaSubType(fd) == kCMVideoCodecType_AV1 {
+            VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_AV1)
+        }
         var sess: VTDecompressionSession?
         let st = VTDecompressionSessionCreate(
             allocator: kCFAllocatorDefault,
@@ -1996,31 +2018,33 @@ private final class BeamStreamWorker: @unchecked Sendable {
                 }
                 lastHudLeft = dl; lastHudRight = dr; lastHudA = ba; lastHudB = bb
 
-                // Switch HID button bit positions matching DmGamepad.m / hle_hid.c
-                if !interceptHUD {
+                // Switch HID button bit positions matching DmGamepad.m / hle_hid.c.
+                // Suppress all game buttons & analog sticks while HUD navigation or HUD shortcut chords are active.
+                if !interceptHUD && !infoChord && !homeNow {
                     if gp.buttonA.isPressed { pkt.buttons |= 1 << 0 }       // A
                     if gp.buttonB.isPressed { pkt.buttons |= 1 << 1 }       // B
-                }
-                if gp.buttonX.isPressed { pkt.buttons |= 1 << 2 }       // X
-                if gp.buttonY.isPressed { pkt.buttons |= 1 << 3 }       // Y
-                if gp.leftThumbstickButton?.isPressed == true { pkt.buttons |= 1 << 4 }
-                if gp.rightThumbstickButton?.isPressed == true { pkt.buttons |= 1 << 5 }
-                if gp.leftShoulder.isPressed { pkt.buttons |= 1 << 6 }  // L
-                if gp.rightShoulder.isPressed { pkt.buttons |= 1 << 7 } // R
-                if gp.leftTrigger.value > 0.35 { pkt.buttons |= 1 << 8 }  // ZL
-                if gp.rightTrigger.value > 0.35 { pkt.buttons |= 1 << 9 } // ZR
-                if gp.buttonMenu.isPressed { pkt.buttons |= 1 << 10 }     // Plus
-                if gp.buttonOptions?.isPressed == true { pkt.buttons |= 1 << 11 } // Minus
-                if !interceptHUD {
+                    if gp.buttonX.isPressed { pkt.buttons |= 1 << 2 }       // X
+                    if gp.buttonY.isPressed { pkt.buttons |= 1 << 3 }       // Y
+                    if gp.leftThumbstickButton?.isPressed == true { pkt.buttons |= 1 << 4 }
+                    if gp.rightThumbstickButton?.isPressed == true { pkt.buttons |= 1 << 5 }
+                    if gp.leftShoulder.isPressed { pkt.buttons |= 1 << 6 }  // L
+                    if gp.rightShoulder.isPressed { pkt.buttons |= 1 << 7 } // R
+                    if gp.leftTrigger.value > 0.35 { pkt.buttons |= 1 << 8 }  // ZL
+                    if gp.rightTrigger.value > 0.35 { pkt.buttons |= 1 << 9 } // ZR
+                    if gp.buttonMenu.isPressed { pkt.buttons |= 1 << 10 }     // Plus
+                    if gp.buttonOptions?.isPressed == true { pkt.buttons |= 1 << 11 } // Minus
                     if gp.dpad.left.isPressed { pkt.buttons |= 1 << 12 }
                     if gp.dpad.up.isPressed { pkt.buttons |= 1 << 13 }
                     if gp.dpad.right.isPressed { pkt.buttons |= 1 << 14 }
                     if gp.dpad.down.isPressed { pkt.buttons |= 1 << 15 }
+                    pkt.lx = Int32(max(-32767, min(32767, gp.leftThumbstick.xAxis.value * 32767)))
+                    pkt.ly = Int32(max(-32767, min(32767, gp.leftThumbstick.yAxis.value * 32767)))
+                    pkt.rx = Int32(max(-32767, min(32767, gp.rightThumbstick.xAxis.value * 32767)))
+                    pkt.ry = Int32(max(-32767, min(32767, gp.rightThumbstick.yAxis.value * 32767)))
+                } else {
+                    pkt.buttons = 0
+                    pkt.lx = 0; pkt.ly = 0; pkt.rx = 0; pkt.ry = 0
                 }
-                pkt.lx = Int32(max(-32767, min(32767, gp.leftThumbstick.xAxis.value * 32767)))
-                pkt.ly = Int32(max(-32767, min(32767, gp.leftThumbstick.yAxis.value * 32767)))
-                pkt.rx = Int32(max(-32767, min(32767, gp.rightThumbstick.xAxis.value * 32767)))
-                pkt.ry = Int32(max(-32767, min(32767, gp.rightThumbstick.yAxis.value * 32767)))
             }
             if let dm = motion.deviceMotion {
                 pkt.hasMotion = true

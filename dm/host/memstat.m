@@ -163,10 +163,14 @@ static void sample(FILE *f, double t, id<MTLDevice> dev) {
         if (!in.external_pager) {                             // File pages are reclaimable and do not count toward footprint
             static uint64_t key[1 << 16];                     // Key = (object id, offset within the object): the pieces of one object split apart by mprotect cover different pages and must not be merged
             uint64_t k = (uint64_t)in.object_id << 32 ^ (in.offset >> 14);
-            uint32_t h = (uint32_t)((k * 0x9E3779B97F4A7C15ull) >> 48), dup = 0;
-            while (seen[h] == gen) { if (key[h] == k) { dup = 1; break; } h = (h + 1) & 0xFFFF; }
-            if (!dup) { seen[h] = gen; key[h] = k; bill[c] += ((uint64_t)in.pages_dirtied + in.pages_swapped_out) * pg; }
+            uint32_t h = (uint32_t)((k * 0x9E3779B97F4A7C15ull) >> 48), dup = 0, probes = 0;
+            while (seen[h] == gen && probes < (1u << 16)) { if (key[h] == k) { dup = 1; break; } h = (h + 1) & 0xFFFF; probes++; }
+            if (!dup) {
+                if (probes < (1u << 16)) { seen[h] = gen; key[h] = k; }
+                bill[c] += ((uint64_t)in.pages_dirtied + in.pages_swapped_out) * pg;
+            }
         }
+        if (!sz || sz > UINT64_MAX - a) break;
         a += sz; continue;
     }
     uint64_t sum = 0; for (int c = 0; c < NC; c++) sum += bill[c];
@@ -254,24 +258,30 @@ static void *thrcpu_thread(void *p) {
     free(p);
     FILE *f = fopen(path, "w"); if (!f) return NULL;
     fprintf(f, "seconds\tthread ID\tthread name\tCPU%%\n"); fflush(f);
-    static uint64_t ids[THR_MAX], last[THR_MAX]; int n = 0; uint64_t t0 = now_ns(), tl = t0;
+    static uint64_t ids[THR_MAX], last[THR_MAX]; static uint8_t alive[THR_MAX]; int n = 0; uint64_t t0 = now_ns(), tl = t0;
     for (;;) {
         sleep(iv); uint64_t t = now_ns(); double dt = (t - tl) / 1e9, tot = 0; tl = t;
         thread_act_array_t th; mach_msg_type_number_t nt = 0;
         if (task_threads(mach_task_self(), &th, &nt) != KERN_SUCCESS) continue;
+        memset(alive, 0, (size_t)n);
         for (mach_msg_type_number_t i = 0; i < nt; i++) {
             thread_extended_info_data_t ei; mach_msg_type_number_t c1 = THREAD_EXTENDED_INFO_COUNT;
             thread_identifier_info_data_t ii; mach_msg_type_number_t c2 = THREAD_IDENTIFIER_INFO_COUNT;
             if (thread_info(th[i], THREAD_EXTENDED_INFO, (thread_info_t)&ei, &c1) == KERN_SUCCESS && thread_info(th[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&ii, &c2) == KERN_SUCCESS) {
                 uint64_t cpu = ei.pth_user_time + ei.pth_system_time; int k = 0; while (k < n && ids[k] != ii.thread_id) k++;
-                if (k == n && n < THR_MAX) { ids[n] = ii.thread_id; last[n] = cpu; n++; }   // New thread: only record the baseline this round
-                else if (k < n) { double pct = (cpu - last[k]) / 1e9 / dt * 100; last[k] = cpu; tot += pct;
+                if (k == n && n < THR_MAX) { ids[n] = ii.thread_id; last[n] = cpu; alive[n] = 1; n++; }   // New thread: only record the baseline this round
+                else if (k < n) { alive[k] = 1; double pct = (cpu - last[k]) / 1e9 / dt * 100; last[k] = cpu; tot += pct;
                     if (pct >= 0.5) { char gn[96]; int thr_name_of(pthread_t, char *, size_t); pthread_t pt = pthread_from_mach_thread_np(th[i]);
                         const char *nm = pt && thr_name_of(pt, gn, sizeof gn) ? gn : ei.pth_name[0] ? ei.pth_name : "-";   // Guest thread: handle + guest name; host thread: pthread name
                         fprintf(f, "%.0f\t%llu\t%s\t%.1f\n", (t - t0) / 1e9, ii.thread_id, nm, pct); } }
             }
             mach_port_deallocate(mach_task_self(), th[i]);
         }
+        int wn = 0;
+        for (int k = 0; k < n; k++) {
+            if (alive[k]) { ids[wn] = ids[k]; last[wn] = last[k]; wn++; }
+        }
+        n = wn;
         vm_deallocate(mach_task_self(), (vm_address_t)th, nt * sizeof *th);
         fprintf(f, "%.0f\t-\ttotal\t%.1f\n", (t - t0) / 1e9, tot); fflush(f);
     }

@@ -1,9 +1,10 @@
 // NX 18 Beam Link client for Apple TV (tvOS 27.2+).
 // Handles Bonjour (_nx18beam._tcp) discovery, 6-digit pairing, library/art fetching,
-// Beam Stream v1 launch/stop, GameShare party joining, and UserDefaults persistence.
+// Beam Stream v1 launch/stop, GameShare party joining, and Keychain-backed persistence.
 import Foundation
 import Network
 import Observation
+import Security
 import UIKit
 
 struct TVDiscoveredMac: Identifiable, Hashable, Sendable {
@@ -204,13 +205,62 @@ struct TVPairedMacRecord: Codable, Equatable, Sendable {
     var hostID: String?
 }
 
+private struct TVPairedMacMetadata: Codable, Equatable, Sendable {
+    let host: String
+    let port: UInt16
+    let macName: String
+    var hostID: String?
+}
+
+private enum TVMacTokenKeychain {
+    private static let service = "org.nx18.beam.tvos.mac-token"
+    private static let account = "paired-mac-bearer-token"
+
+    private static var baseQuery: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+    }
+
+    @discardableResult
+    static func save(_ token: String) -> Bool {
+        guard let data = token.data(using: .utf8) else { return false }
+        SecItemDelete(baseQuery as CFDictionary)
+        var addQuery = baseQuery
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func load() -> String? {
+        var query = baseQuery
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data,
+              let token = String(data: data, encoding: .utf8),
+              !token.isEmpty else {
+            return nil
+        }
+        return token
+    }
+
+    static func delete() {
+        SecItemDelete(baseQuery as CFDictionary)
+    }
+}
+
 @Observable
 @MainActor
 final class TVMacClient {
     static let serviceType = "_nx18beam._tcp"
     static let defaultPort: UInt16 = 41818
 
-    private static let pairedMacKey = "nx18.tv.pairedMac"
+    private static let legacyPairedMacKey = "nx18.tv.pairedMac"
+    private static let pairedMacMetaKey = "nx18.tv.pairedMacMeta"
     private static let settingsKey = "nx18.tv.streamSettings"
 
     var discoveredMacs: [TVDiscoveredMac] = []
@@ -240,9 +290,32 @@ final class TVMacClient {
     }()
 
     init() {
-        if let raw = UserDefaults.standard.data(forKey: Self.pairedMacKey),
-           let rec = try? JSONDecoder().decode(TVPairedMacRecord.self, from: raw) {
-            pairedMac = rec
+        if let legacyRaw = UserDefaults.standard.data(forKey: Self.legacyPairedMacKey),
+           let legacy = try? JSONDecoder().decode(TVPairedMacRecord.self, from: legacyRaw),
+           !legacy.token.isEmpty {
+            // One-time transparent migration from plaintext UserDefaults to Keychain.
+            let migrated = TVMacTokenKeychain.save(legacy.token)
+            let meta = TVPairedMacMetadata(
+                host: legacy.host,
+                port: legacy.port,
+                macName: legacy.macName,
+                hostID: legacy.hostID
+            )
+            if migrated, let encodedMeta = try? JSONEncoder().encode(meta) {
+                UserDefaults.standard.set(encodedMeta, forKey: Self.pairedMacMetaKey)
+                UserDefaults.standard.removeObject(forKey: Self.legacyPairedMacKey)
+            }
+            pairedMac = legacy
+        } else if let metaRaw = UserDefaults.standard.data(forKey: Self.pairedMacMetaKey),
+                  let meta = try? JSONDecoder().decode(TVPairedMacMetadata.self, from: metaRaw),
+                  let token = TVMacTokenKeychain.load() {
+            pairedMac = TVPairedMacRecord(
+                host: meta.host,
+                port: meta.port,
+                macName: meta.macName,
+                token: token,
+                hostID: meta.hostID
+            )
         }
         if let raw = UserDefaults.standard.data(forKey: Self.settingsKey),
            let saved = try? JSONDecoder().decode(TVStreamSettings.self, from: raw) {
@@ -346,6 +419,14 @@ final class TVMacClient {
             }
         }
         conn.start(queue: browserQueue)
+        browserQueue.asyncAfter(deadline: .now() + 5) { [weak self, weak conn] in
+            guard let conn else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.activeResolvers[id] === conn else { return }
+                self.activeResolvers.removeValue(forKey: id)
+                conn.cancel()
+            }
+        }
     }
 
     nonisolated private static func extractHostPort(from endpoint: NWEndpoint?) -> (host: String, port: UInt16)? {
@@ -441,7 +522,9 @@ final class TVMacClient {
         artCache.removeAll()
         iconCache.removeAll()
         lastError = nil
-        UserDefaults.standard.removeObject(forKey: Self.pairedMacKey)
+        TVMacTokenKeychain.delete()
+        UserDefaults.standard.removeObject(forKey: Self.pairedMacMetaKey)
+        UserDefaults.standard.removeObject(forKey: Self.legacyPairedMacKey)
     }
 
     // MARK: - Library & Artwork
@@ -463,8 +546,12 @@ final class TVMacClient {
                 lastError = Self.extractErrorMessage(from: data, status: http.statusCode)
                 return
             }
-            let list = try JSONDecoder().decode([TVRemoteGame].self, from: data)
-            games = list
+            struct GamesWrapper: Decodable { let games: [TVRemoteGame] }
+            if let wrapped = try? JSONDecoder().decode(GamesWrapper.self, from: data) {
+                games = wrapped.games
+            } else {
+                games = try JSONDecoder().decode([TVRemoteGame].self, from: data)
+            }
         } catch {
             lastError = "Could not reach \(pairedMac?.macName ?? "Mac"): \(error.localizedDescription)"
         }
@@ -608,6 +695,30 @@ final class TVMacClient {
         return TVActiveStreamLaunch(host: cleanHost, port: port, session: join.asStreamSession(), isGuest: true)
     }
 
+    func leaveGameShare(
+        host: String,
+        port: UInt16,
+        joinCode: String,
+        assignedPlayer: Int
+    ) async {
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCode = joinCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !cleanHost.isEmpty, port > 0, !cleanCode.isEmpty,
+              let url = Self.buildURL(host: cleanHost, port: port, path: "/api/v1/stream/leave") else {
+            return
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 5
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let payload: [String: Any] = [
+            "join_code": cleanCode,
+            "assigned_player": assignedPlayer,
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        _ = try? await urlSession.data(for: req)
+    }
+
     func stopStream() async {
         guard var req = authorizedRequest(path: "/api/v1/stream/stop", method: "POST") else { return }
         req.timeoutInterval = 5
@@ -645,8 +756,17 @@ final class TVMacClient {
     }
 
     private func persistPairedMac() {
-        if let rec = pairedMac, let encoded = try? JSONEncoder().encode(rec) {
-            UserDefaults.standard.set(encoded, forKey: Self.pairedMacKey)
+        guard let rec = pairedMac else { return }
+        let meta = TVPairedMacMetadata(
+            host: rec.host,
+            port: rec.port,
+            macName: rec.macName,
+            hostID: rec.hostID
+        )
+        if TVMacTokenKeychain.save(rec.token),
+           let encodedMeta = try? JSONEncoder().encode(meta) {
+            UserDefaults.standard.set(encodedMeta, forKey: Self.pairedMacMetaKey)
+            UserDefaults.standard.removeObject(forKey: Self.legacyPairedMacKey)
         }
     }
 

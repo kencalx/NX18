@@ -38,25 +38,12 @@ int dm_apply_saved_game_settings(const char * _Nonnull title_id, const char * _N
 // Dual-mode boot state exported to Swift Console UI.
 int beam_ios_is_gameplay_mode(void);
 int beam_ios_has_real_host(void);
-const char * _Nonnull beam_ios_active_title_id(void);
 const char * _Nonnull beam_ios_boot_diagnostic(void);
 
 // Tears down Console Mode UI and launches the specified cartridge immediately in-process on the main thread
 // with zero Console UI resident overhead. Returns 0 on transition (even if cartridge shows boot diagnostic),
 // or negative error code if arguments/thread/window state prevented transition.
 int beam_ios_launch_cartridge_now(const char * _Nonnull title_id, int skip_gate, int program_index);
-
-// Writes Documents/active_cartridge.json atomically for zero-overhead Gameplay Mode handoff.
-// Returns 0 on success, non-zero on error.
-int beam_ios_write_active_cartridge(const char * _Nonnull title_id, int skip_gate, int program_index);
-
-// Writes Documents/active_cartridge.json, schedules a local handoff notification,
-// and optionally terminates cleanly after a brief delay so the next launch cold-boots Gameplay Mode.
-int beam_ios_request_cartridge_handoff(const char * _Nonnull title_id,
-                                       const char * _Nullable game_title,
-                                       int skip_gate,
-                                       int program_index,
-                                       int exit_after_schedule);
 
 // Embedded ZeroTier (libzt) offline identity provisioning for Console Settings UI.
 int dm_zt_compiled(void);

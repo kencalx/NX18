@@ -600,11 +600,79 @@ def _vsoa_region_unread(pre, body_rest, mem, words, out_w, inp_w, prim_w, shared
         n_bs = len(bstore.findall(hbody))
         if n_bs == 0 or len(re.findall(r'\b%s\b' % re.escape(harg), hbody)) != n_bs:
             return False
-    # Collect single-assignment defs for task-payload index verification
+    # Collect strictly single-assignment, non-address-taken defs for task-payload index verification
     defs = {}
+    ssa_writes = {}
+    ssa_addr = set()
     if is_task:
+        for wm in re.finditer(
+            r'(?<![\w.])(_\d+)\s*(?:<<|>>|[-+*/%&|^])?=(?!=)|(?<![\w.])(_\d+)\s*(?:\+\+|--)|(?:\+\+|--)\s*(_\d+)\b',
+            body_rest,
+        ):
+            v = wm.group(1) or wm.group(2) or wm.group(3)
+            ssa_writes[v] = ssa_writes.get(v, 0) + 1
+        for am in re.finditer(r'(?<![&\w])&\s*(_\d+)\b', body_rest):
+            ssa_addr.add(am.group(1))
         for dm in re.finditer(r'^\s*(?:const\s+)?(?:u?int|float)\s+(_\d+)\s*=\s*([^;\n]+);', body_rest, re.M):
-            defs.setdefault(dm.group(1), dm.group(2).strip())
+            v = dm.group(1)
+            if ssa_writes.get(v) == 1 and v not in ssa_addr and v not in defs:
+                defs[v] = dm.group(2).strip()
+
+    def _term_range(expr, depth=0):
+        """Conservative non-negative interval [lo, hi] for a task-payload byte-offset expression, or None."""
+        if depth > 16: return None
+        import ast as _ast
+        s = re.sub(r'\b(?:as_type<\s*u?int\s*>|u?int)\s*\(', '_c(', expr.strip())
+        s = re.sub(r'\b(0[xX][0-9a-fA-F]+|\d+)[uU]\b', r'\1', s)
+        try:
+            tree = _ast.parse(s, mode='eval')
+        except SyntaxError:
+            return None
+
+        def ev(n, d):
+            if d > 16: return None
+            if isinstance(n, _ast.Constant) and isinstance(n.value, int) and not isinstance(n.value, bool):
+                return (n.value, n.value) if 0 <= n.value < (1 << 31) else None
+            if isinstance(n, _ast.Name):
+                if n.id == 'gl_SubgroupInvocationID': return (0, BLOCK - 1)
+                if n.id in defs: return _term_range(defs[n.id], d + 1)
+                return None
+            if isinstance(n, _ast.Call) and isinstance(n.func, _ast.Name):
+                fn = n.func.id
+                if fn == '_c' and len(n.args) == 1 and not n.keywords:
+                    return ev(n.args[0], d + 1)
+                if fn == 'min' and len(n.args) == 2 and not n.keywords:
+                    a, b = ev(n.args[0], d + 1), ev(n.args[1], d + 1)
+                    if a is not None and b is not None:
+                        return (min(a[0], b[0]), min(a[1], b[1]))
+                    k = a if a is not None else b
+                    return (0, k[1]) if k is not None and k[0] >= 0 else None
+                if fn == 'clamp' and len(n.args) == 3 and not n.keywords:
+                    lo, hi = ev(n.args[1], d + 1), ev(n.args[2], d + 1)
+                    if lo is not None and hi is not None and 0 <= lo[0] <= hi[1]:
+                        return (lo[0], hi[1])
+                return None
+            if isinstance(n, _ast.BinOp):
+                op = type(n.op)
+                a, b = ev(n.left, d + 1), ev(n.right, d + 1)
+                if op is _ast.BitAnd:
+                    if a is not None and b is not None: return (0, min(a[1], b[1]))
+                    k = a if a is not None else b
+                    return (0, k[1]) if k is not None and k[0] >= 0 else None
+                if op is _ast.Mod and b is not None and b[0] == b[1] and b[0] > 0:
+                    return (0, min(a[1], b[0] - 1) if a is not None else b[0] - 1)
+                if a is None or b is None: return None
+                if op is _ast.Add: r = (a[0] + b[0], a[1] + b[1])
+                elif op is _ast.Sub: r = (a[0] - b[1], a[1] - b[0])
+                elif op is _ast.Mult: r = (a[0] * b[0], a[1] * b[1])
+                elif op is _ast.LShift and b[0] == b[1] and 0 <= b[0] < 31: r = (a[0] << b[0], a[1] << b[0])
+                elif op is _ast.RShift and b[0] == b[1] and 0 <= b[0] < 32: r = (a[0] >> b[0], a[1] >> b[0])
+                elif op in (_ast.BitOr, _ast.BitXor): r = (0, (1 << max(a[1], b[1]).bit_length()) - 1)
+                else: return None
+                return r if 0 <= r[0] <= r[1] < (1 << 31) else None
+            return None
+
+        return ev(tree.body, depth)
 
     def is_safe_task_payload_read(idx_s):
         if not is_task: return False
@@ -612,15 +680,19 @@ def _vsoa_region_unread(pre, body_rest, mem, words, out_w, inp_w, prim_w, shared
         if not m_pr: return False
         term, c_b = m_pr.group(1).strip(), int(m_pr.group(2))
         if not (inp_w * 4 <= c_b < out_w * 4): return False
-        # Form 1: `(as_type<int>(_v) << 2)` or `(as_type<int>(_v) * 4)` or `(_v << 2)`
-        if re.fullmatch(r'\((?:as_type<int>\()?_\d+\)?\s*(?:<<\s*2|\*\s*4)\)', term):
-            return True
-        # Form 2: single-assignment `_v` defined as `int(...) << 2` or `... * 4`
-        if re.fullmatch(r'_\d+', term) and term in defs:
+        ok_form = False
+        # Form 1: `(as_type<int>(_v) << 2)` or `((as_type<int>(_v) & M) << 2)` or `(_v * 4)` with single-assignment vars
+        if re.fullmatch(r'\(.+?\s*(?:<<\s*2|\*\s*4)\)', term):
+            ok_form = all(ssa_writes.get(v) == 1 and v not in ssa_addr for v in re.findall(r'\b(_\d+)\b', term))
+        # Form 2: strictly single-assignment `_v` defined as `... << 2` or `... * 4`
+        elif re.fullmatch(r'_\d+', term) and term in defs:
             rhs = defs[term]
             if re.search(r'(?:<<\s*2|\*\s*4)$', rhs):
-                return True
-        return False
+                ok_form = True
+        if not ok_form:
+            return False
+        r = _term_range(term)
+        return r is not None and r[0] >= 0 and c_b + r[1] < out_w * 4
 
     written_comps = set()
     bp = 0

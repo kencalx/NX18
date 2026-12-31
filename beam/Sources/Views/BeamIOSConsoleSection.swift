@@ -282,20 +282,40 @@ struct BeamIOSInstallerSettingsSection: View {
     @Environment(Library.self) private var library
     @Environment(BeamSettings.self) private var settings
     @Binding var deviceID: String?
+    @State private var builtIOSGames: [LibraryGame] = []
+
+    private struct BuiltGamesKey: Equatable {
+        let revision: UInt64
+        let gameCount: Int
+        let installCount: Int
+        let buildSpace: URL?
+    }
 
     private var chosenDevice: DeviceInfo? {
         library.devices.first { $0.id == deviceID } ?? library.devices.first
     }
 
-    private var builtIOSGames: [LibraryGame] {
-        HomeShelf.order(library.games, installs: library.installs).filter { g in
-            BeamIOSInstaller.hasIOSBuild(for: g, settings: settings, installs: library.installs)
-        }
-    }
-
     var body: some View {
         beamIOSAppSection
         singleAppCartridgesSection
+            .task(id: BuiltGamesKey(
+                revision: library.statusRevision,
+                gameCount: library.games.count,
+                installCount: library.installs.count,
+                buildSpace: settings.buildSpace
+            )) {
+                let ordered = HomeShelf.order(library.games, installs: library.installs)
+                let buildSpace = settings.buildSpace
+                let installs = library.installs
+                let filtered = await Task.detached(priority: .userInitiated) {
+                    ordered.filter { g in
+                        BeamIOSInstaller.hasIOSBuildSync(game: g, buildSpace: buildSpace, installs: installs)
+                    }
+                }.value
+                if !Task.isCancelled {
+                    builtIOSGames = filtered
+                }
+            }
     }
 
     private var beamIOSAppSection: some View {
@@ -406,15 +426,5 @@ struct BeamIOSInstallerSettingsSection: View {
         } footer: {
             Text("Pushes built games into NX 18 Beam for iOS (1 App Slot) so multiple games live inside one app container. Separate Per-Game App installs remain available on each game's page.")
         }
-    }
-}
-
-/// Backwards-compatible composite wrapper combining installer and sync sections.
-struct BeamIOSConsoleSection: View {
-    @Binding var deviceID: String?
-
-    var body: some View {
-        BeamIOSInstallerSettingsSection(deviceID: $deviceID)
-        BeamSyncMacSettingsSection()
     }
 }

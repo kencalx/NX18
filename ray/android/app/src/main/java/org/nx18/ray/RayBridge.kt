@@ -53,6 +53,8 @@ object RayBridge {
     external fun requestStreamIdr()
     external fun pollAudioPacket(): ByteArray?
     external fun isNativeAAudioActive(): Boolean
+    external fun setNativeAudioActive(active: Boolean): Boolean
+    external fun requestIdr()
     external fun pollHapticsJson(): String?
     external fun sendInputState(
         buttons: Long,

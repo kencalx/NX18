@@ -350,6 +350,11 @@ static struct {
     dm_zlib_inflateEnd_fn inflateEnd;
     dm_zlib_uncompress_fn uncompress;
     dm_zlib_uncompress2_fn uncompress2;
+    int (*inflateSetDictionary)(z_streamp, const Bytef *, uInt);
+    int (*inflateGetHeader)(z_streamp, gz_headerp);
+    int (*inflateCopy)(z_streamp, z_streamp);
+    int (*inflateSync)(z_streamp);
+    int (*inflatePrime)(z_streamp, int, int);
     int ready;
 } g_dm_zlib;
 static pthread_once_t g_dm_zlib_once = PTHREAD_ONCE_INIT;
@@ -371,6 +376,11 @@ static void dm_zlib_load(void) {
     g_dm_zlib.inflateEnd = (dm_zlib_inflateEnd_fn)dlsym(h, "inflateEnd");
     g_dm_zlib.uncompress = (dm_zlib_uncompress_fn)dlsym(h, "uncompress");
     g_dm_zlib.uncompress2 = (dm_zlib_uncompress2_fn)dlsym(h, "uncompress2");
+    g_dm_zlib.inflateSetDictionary = (int (*)(z_streamp, const Bytef *, uInt))dlsym(h, "inflateSetDictionary");
+    g_dm_zlib.inflateGetHeader = (int (*)(z_streamp, gz_headerp))dlsym(h, "inflateGetHeader");
+    g_dm_zlib.inflateCopy = (int (*)(z_streamp, z_streamp))dlsym(h, "inflateCopy");
+    g_dm_zlib.inflateSync = (int (*)(z_streamp))dlsym(h, "inflateSync");
+    g_dm_zlib.inflatePrime = (int (*)(z_streamp, int, int))dlsym(h, "inflatePrime");
     g_dm_zlib.ready = g_dm_zlib.inflateInit_ && g_dm_zlib.inflateInit2_ && g_dm_zlib.inflate &&
                       g_dm_zlib.inflateReset && g_dm_zlib.inflateReset2 && g_dm_zlib.inflateEnd &&
                       g_dm_zlib.uncompress && g_dm_zlib.uncompress2;
@@ -746,6 +756,142 @@ HLE_FORCE_BIG("inflateEnd", "shadow-mapped native host libz inflateEnd on big ho
     int hrc = dm_zlib_shadow_detach(strm);
     orig_fn orig = (orig_fn)guest_sym("inflateEnd");
     return orig ? orig(strm) : hrc;
+}
+
+HLE_FORCE_BIG("inflateSetDictionary", "shadow-mapped native host libz inflateSetDictionary on big host stack",
+              int, h_zlib_inflateSetDictionary, z_streamp strm, const Bytef *dictionary, uInt dictLength) {
+    typedef int (*orig_fn)(z_streamp, const Bytef *, uInt);
+    pthread_once(&g_dm_zlib_once, dm_zlib_load);
+    dm_zlib_shadow_t *s = dm_zlib_shadow_acquire(strm);
+    if (s && !s->tainted && g_dm_zlib.ready && g_dm_zlib.inflateSetDictionary) {
+        int rc = g_dm_zlib.inflateSetDictionary(&s->hz, dictionary, dictLength);
+        if (strm) strm->adler = s->hz.adler;
+        dm_zlib_shadow_release(s);
+        return rc;
+    }
+    if (s) dm_zlib_shadow_release(s);
+    orig_fn orig = (orig_fn)guest_sym("inflateSetDictionary");
+    return orig ? orig(strm, dictionary, dictLength) : Z_STREAM_ERROR;
+}
+
+HLE_FORCE_BIG("inflateGetHeader", "keep shadow-mapped zlib in sync when guest registers gz_header",
+              int, h_zlib_inflateGetHeader, z_streamp strm, gz_headerp head) {
+    typedef int (*orig_fn)(z_streamp, gz_headerp);
+    pthread_once(&g_dm_zlib_once, dm_zlib_load);
+    orig_fn orig = (orig_fn)guest_sym("inflateGetHeader");
+    dm_zlib_shadow_t *s = dm_zlib_shadow_acquire(strm);
+    if (s) {
+        if (orig && !s->ever_produced) {
+            s->tainted = 1;
+            dm_zlib_shadow_release(s);
+            return orig(strm, head);
+        }
+        if (!s->tainted && g_dm_zlib.ready && g_dm_zlib.inflateGetHeader) {
+            int rc = g_dm_zlib.inflateGetHeader(&s->hz, head);
+            dm_zlib_shadow_release(s);
+            return rc;
+        }
+        dm_zlib_shadow_release(s);
+    }
+    return orig ? orig(strm, head) : Z_STREAM_ERROR;
+}
+
+HLE_FORCE_BIG("inflateCopy", "shadow-mapped native host libz inflateCopy on big host stack",
+              int, h_zlib_inflateCopy, z_streamp dest, z_streamp source) {
+    typedef int (*orig_fn)(z_streamp, z_streamp);
+    pthread_once(&g_dm_zlib_once, dm_zlib_load);
+    orig_fn orig = (orig_fn)guest_sym("inflateCopy");
+    dm_zlib_shadow_t *src = dm_zlib_shadow_acquire(source);
+    if (src && !src->tainted && g_dm_zlib.ready && g_dm_zlib.inflateCopy && dest) {
+        (void)dm_zlib_shadow_detach(dest);
+        int rc = Z_MEM_ERROR;
+        pthread_mutex_lock(&g_zlib_shadow_mu);
+        dm_zlib_shadow_t *slot = NULL;
+        for (int i = 0; i < DM_ZLIB_SHADOW_MAX; i++) {
+            if (!g_zlib_shadows[i].guest && g_zlib_shadows[i].in_use == 0 && !g_zlib_shadows[i].pending_free) {
+                slot = &g_zlib_shadows[i];
+                slot->in_use = 1;
+                if (i + 1 > g_zlib_shadow_hw) g_zlib_shadow_hw = i + 1;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_zlib_shadow_mu);
+        if (slot) {
+            src->hz.next_in = source->next_in;
+            src->hz.avail_in = source->avail_in;
+            src->hz.next_out = source->next_out;
+            src->hz.avail_out = source->avail_out;
+            memset(&slot->hz, 0, sizeof slot->hz);
+            rc = g_dm_zlib.inflateCopy(&slot->hz, &src->hz);
+            if (rc == Z_OK) {
+                dest->next_in = slot->hz.next_in;
+                dest->avail_in = slot->hz.avail_in;
+                dest->total_in = slot->hz.total_in;
+                dest->next_out = slot->hz.next_out;
+                dest->avail_out = slot->hz.avail_out;
+                dest->total_out = slot->hz.total_out;
+                dest->adler = slot->hz.adler;
+                dest->data_type = slot->hz.data_type;
+                dest->msg = slot->hz.msg;
+            }
+            pthread_mutex_lock(&g_zlib_shadow_mu);
+            if (rc == Z_OK) {
+                slot->guest = dest;
+                slot->tainted = 0;
+                slot->ever_produced = src->ever_produced;
+                slot->pending_free = 0;
+                slot->in_use = 0;
+                atomic_fetch_add_explicit(&g_zlib_shadow_cnt, 1, memory_order_release);
+            } else {
+                memset(slot, 0, sizeof *slot);
+            }
+            pthread_mutex_unlock(&g_zlib_shadow_mu);
+            dm_zlib_shadow_release(src);
+            return rc;
+        }
+        dm_zlib_shadow_release(src);
+        return orig ? orig(dest, source) : Z_MEM_ERROR;
+    }
+    if (src) dm_zlib_shadow_release(src);
+    if (dest) (void)dm_zlib_shadow_detach(dest);
+    return orig ? orig(dest, source) : Z_STREAM_ERROR;
+}
+
+HLE_FORCE_BIG("inflateSync", "shadow-mapped native host libz inflateSync on big host stack",
+              int, h_zlib_inflateSync, z_streamp strm) {
+    typedef int (*orig_fn)(z_streamp);
+    pthread_once(&g_dm_zlib_once, dm_zlib_load);
+    dm_zlib_shadow_t *s = dm_zlib_shadow_acquire(strm);
+    if (s && !s->tainted && g_dm_zlib.ready && g_dm_zlib.inflateSync) {
+        s->hz.next_in = strm->next_in;
+        s->hz.avail_in = strm->avail_in;
+        int rc = g_dm_zlib.inflateSync(&s->hz);
+        strm->next_in = s->hz.next_in;
+        strm->avail_in = s->hz.avail_in;
+        strm->total_in = s->hz.total_in;
+        strm->data_type = s->hz.data_type;
+        strm->msg = s->hz.msg;
+        dm_zlib_shadow_release(s);
+        return rc;
+    }
+    if (s) dm_zlib_shadow_release(s);
+    orig_fn orig = (orig_fn)guest_sym("inflateSync");
+    return orig ? orig(strm) : Z_STREAM_ERROR;
+}
+
+HLE_FORCE_BIG("inflatePrime", "shadow-mapped native host libz inflatePrime on big host stack",
+              int, h_zlib_inflatePrime, z_streamp strm, int bits, int value) {
+    typedef int (*orig_fn)(z_streamp, int, int);
+    pthread_once(&g_dm_zlib_once, dm_zlib_load);
+    dm_zlib_shadow_t *s = dm_zlib_shadow_acquire(strm);
+    if (s && !s->tainted && g_dm_zlib.ready && g_dm_zlib.inflatePrime) {
+        int rc = g_dm_zlib.inflatePrime(&s->hz, bits, value);
+        dm_zlib_shadow_release(s);
+        return rc;
+    }
+    if (s) dm_zlib_shadow_release(s);
+    orig_fn orig = (orig_fn)guest_sym("inflatePrime");
+    return orig ? orig(strm, bits, value) : Z_STREAM_ERROR;
 }
 
 // Bounds-checked NEON 16 B wild-copy + overlapping match-copy LZ4 block decoder (with optional prefix/external dictionary).
@@ -1173,10 +1319,11 @@ static dm_zstd_dctx_shadow_t *dm_zstd_dctx_acquire(const void *gd) {
     return found;
 }
 
-static void dm_zstd_dctx_release(dm_zstd_dctx_shadow_t *s) {
+static void dm_zstd_dctx_release_stream(dm_zstd_dctx_shadow_t *s, int in_stream) {
     if (!s) return;
     ZSTD_DCtx *dead = NULL;
     pthread_mutex_lock(&g_zstd_shadow_mu);
+    if (in_stream >= 0) s->in_stream = in_stream;
     if (s->in_use > 0) s->in_use--;
     if (s->pending_free && s->in_use == 0) {
         dead = s->hdctx;
@@ -1184,6 +1331,10 @@ static void dm_zstd_dctx_release(dm_zstd_dctx_shadow_t *s) {
     }
     pthread_mutex_unlock(&g_zstd_shadow_mu);
     if (dead) ZSTD_freeDCtx(dead);
+}
+
+static void dm_zstd_dctx_release(dm_zstd_dctx_shadow_t *s) {
+    dm_zstd_dctx_release_stream(s, -1);
 }
 
 static void dm_zstd_dctx_detach(const void *gd) {
@@ -1327,6 +1478,7 @@ HLE_FORCE_BIG("_ZN2nn4util14DecompressZstdEPvmPKvmS1_m", "native host libzstd De
     if (ctx) {
         (void)ZSTD_DCtx_reset(ctx, ZSTD_reset_session_and_parameters);
         r = ZSTD_decompressDCtx(ctx, dst, dstSz, src, srcSz);
+        dm_zstd_tls_dctx_release();
     } else {
         r = ZSTD_decompress(dst, dstSz, src, srcSz);
     }
@@ -1355,11 +1507,11 @@ HLE_FORCE_BIG("ZSTD_decompress_usingDict", "native host libzstd ZSTD_decompress_
         if (hctx) {
             if (!s) (void)ZSTD_DCtx_reset(hctx, ZSTD_reset_session_and_parameters);
             r = ZSTD_decompress_usingDict(hctx, dst, dstCapacity, src, srcSize, dict, dictSize);
+            if (!s) dm_zstd_tls_dctx_release();
         }
         dm_fs_zstd_qos_scope_leave(qg);
         if (s) {
-            s->in_stream = 0;
-            dm_zstd_dctx_release(s);
+            dm_zstd_dctx_release_stream(s, 0);
         }
         if (!ZSTD_isError(r)) {
             if (r > 0) hle_note_decomp_bytes((uint64_t)r);
@@ -1488,14 +1640,15 @@ HLE_FORCE_BIG("ZSTD_DCtx_reset", "shadow-mapped native host libzstd ZSTD_DCtx_re
     size_t r = orig ? orig(dctx, reset) : 0;
     dm_zstd_dctx_shadow_t *s = dm_zstd_dctx_acquire(dctx);
     if (s) {
+        int next_stream = -1;
         size_t hr = ZSTD_DCtx_reset(s->hdctx, reset);
         if (ZSTD_isError(hr)) {
             s->tainted = 1;
         } else {
-            if (reset == ZSTD_reset_session_only || reset == ZSTD_reset_session_and_parameters) s->in_stream = 0;
+            if (reset == ZSTD_reset_session_only || reset == ZSTD_reset_session_and_parameters) next_stream = 0;
             if (reset == ZSTD_reset_session_and_parameters && (!orig || !ZSTD_isError(r))) s->tainted = 0;
         }
-        dm_zstd_dctx_release(s);
+        dm_zstd_dctx_release_stream(s, next_stream);
         if (!orig) return hr;
     }
     return r;
@@ -1508,10 +1661,11 @@ HLE_FORCE_BIG("ZSTD_initDStream", "shadow-mapped native host libzstd ZSTD_initDS
     size_t r = orig ? orig(zds) : 0;
     dm_zstd_dctx_shadow_t *s = dm_zstd_dctx_acquire(zds);
     if (s) {
+        int next_stream = -1;
         size_t hr = ZSTD_initDStream(s->hdctx);
         if (ZSTD_isError(hr)) s->tainted = 1;
-        else s->in_stream = 0;
-        dm_zstd_dctx_release(s);
+        else next_stream = 0;
+        dm_zstd_dctx_release_stream(s, next_stream);
         if (!orig) return hr;
     }
     return r;
@@ -1524,10 +1678,11 @@ HLE_FORCE_BIG("ZSTD_initDStream_usingDict", "shadow-mapped native host libzstd Z
     size_t r = orig ? orig(zds, dict, dictSize) : 0;
     dm_zstd_dctx_shadow_t *s = dm_zstd_dctx_acquire(zds);
     if (s) {
+        int next_stream = -1;
         size_t hr = ZSTD_initDStream_usingDict(s->hdctx, dict, dictSize);
         if (ZSTD_isError(hr)) s->tainted = 1;
-        else s->in_stream = 0;
-        dm_zstd_dctx_release(s);
+        else next_stream = 0;
+        dm_zstd_dctx_release_stream(s, next_stream);
         if (!orig) return hr;
     }
     return r;
@@ -1540,17 +1695,18 @@ HLE_FORCE_BIG("ZSTD_initDStream_usingDDict", "shadow-mapped native host libzstd 
     size_t r = orig ? orig(zds, ddict) : 0;
     dm_zstd_dctx_shadow_t *s = dm_zstd_dctx_acquire(zds);
     if (s) {
+        int next_stream = -1;
         dm_zstd_ddict_shadow_t *ds = ddict ? dm_zstd_ddict_acquire(ddict) : NULL;
         size_t hr = (size_t)-ZSTD_error_GENERIC;
         if (!ddict || ds) {
             hr = ZSTD_initDStream_usingDDict(s->hdctx, ds ? ds->hdd : NULL);
             if (ZSTD_isError(hr)) s->tainted = 1;
-            else s->in_stream = 0;
+            else next_stream = 0;
         } else {
             s->tainted = 1;
         }
         if (ds) dm_zstd_ddict_release(ds);
-        dm_zstd_dctx_release(s);
+        dm_zstd_dctx_release_stream(s, next_stream);
         if (!orig) return hr;
     }
     return r;
@@ -1711,8 +1867,7 @@ HLE_FORCE_BIG("ZSTD_decompressDCtx", "shadow-mapped native host libzstd ZSTD_dec
         dm_fs_zstd_qos_guard_t qg = dm_fs_zstd_qos_scope_enter(dstCapacity);
         size_t r = ZSTD_decompressDCtx(s->hdctx, dst, dstCapacity, src, srcSize);
         dm_fs_zstd_qos_scope_leave(qg);
-        s->in_stream = 0;
-        dm_zstd_dctx_release(s);
+        dm_zstd_dctx_release_stream(s, 0);
         if (!ZSTD_isError(r)) {
             if (r > 0) hle_note_decomp_bytes((uint64_t)r);
             return r;
@@ -1736,9 +1891,8 @@ HLE_FORCE_BIG("ZSTD_decompress_usingDDict", "shadow-mapped native host libzstd Z
         dm_fs_zstd_qos_guard_t qg = dm_fs_zstd_qos_scope_enter(dstCapacity);
         size_t r = ZSTD_decompress_usingDDict(s->hdctx, dst, dstCapacity, src, srcSize, ds ? ds->hdd : NULL);
         dm_fs_zstd_qos_scope_leave(qg);
-        s->in_stream = 0;
         if (ds) dm_zstd_ddict_release(ds);
-        dm_zstd_dctx_release(s);
+        dm_zstd_dctx_release_stream(s, 0);
         if (!ZSTD_isError(r)) {
             if (r > 0) hle_note_decomp_bytes((uint64_t)r);
             return r;
@@ -1764,10 +1918,9 @@ HLE_FORCE_BIG("ZSTD_decompressStream", "shadow-mapped native host libzstd ZSTD_d
         }
         size_t r = ZSTD_decompressStream(s->hdctx, output, input);
         if (!ZSTD_isError(r)) {
-            s->in_stream = (r > 0) ? 1 : 0;
             size_t produced = output->pos >= out_pos0 ? (output->pos - out_pos0) : 0;
             if (produced > 0) hle_note_decomp_bytes((uint64_t)produced);
-            dm_zstd_dctx_release(s);
+            dm_zstd_dctx_release_stream(s, (r > 0) ? 1 : 0);
             return r;
         }
         orig_fn orig = (orig_fn)guest_sym("ZSTD_decompressStream");
@@ -1775,12 +1928,10 @@ HLE_FORCE_BIG("ZSTD_decompressStream", "shadow-mapped native host libzstd ZSTD_d
             output->pos = out_pos0;
             input->pos = in_pos0;
             s->tainted = 1;
-            s->in_stream = 0;
-            dm_zstd_dctx_release(s);
+            dm_zstd_dctx_release_stream(s, 0);
             return orig(zds, output, input);
         }
-        s->in_stream = 0;
-        dm_zstd_dctx_release(s);
+        dm_zstd_dctx_release_stream(s, 0);
         return r;
     }
     if (s) dm_zstd_dctx_release(s);
@@ -1806,10 +1957,9 @@ HLE_FORCE_BIG("ZSTD_decompressStream_simpleArgs", "shadow-mapped native host lib
         if (!ZSTD_isError(r)) {
             *dstPos = out.pos;
             *srcPos = in.pos;
-            s->in_stream = (r > 0) ? 1 : 0;
             size_t produced = out.pos >= out_pos0 ? (out.pos - out_pos0) : 0;
             if (produced > 0) hle_note_decomp_bytes((uint64_t)produced);
-            dm_zstd_dctx_release(s);
+            dm_zstd_dctx_release_stream(s, (r > 0) ? 1 : 0);
             return r;
         }
         orig_fn orig = (orig_fn)guest_sym("ZSTD_decompressStream_simpleArgs");
@@ -1817,12 +1967,10 @@ HLE_FORCE_BIG("ZSTD_decompressStream_simpleArgs", "shadow-mapped native host lib
             *dstPos = out_pos0;
             *srcPos = in_pos0;
             s->tainted = 1;
-            s->in_stream = 0;
-            dm_zstd_dctx_release(s);
+            dm_zstd_dctx_release_stream(s, 0);
             return orig(dctx, dst, dstCapacity, dstPos, src, srcSize, srcPos);
         }
-        s->in_stream = 0;
-        dm_zstd_dctx_release(s);
+        dm_zstd_dctx_release_stream(s, 0);
         return r;
     }
     if (s) dm_zstd_dctx_release(s);

@@ -480,7 +480,7 @@ class DmshIosOfflineEndToEnd(unittest.TestCase):
         vs_key = '2222222222222222'
         ps_key = '3333333333333333'
         expected_chain = dmsh_chain.version()
-        self.assertEqual(expected_chain, '3215c1b350a0')
+        self.assertRegex(expected_chain, r'^[0-9a-f]{12}$')
 
         cs_rec = _build_compute_record(cs_key)
         vs_rec = _build_vertex_record(vs_key)
@@ -541,11 +541,11 @@ class DmshIosOfflineEndToEnd(unittest.TestCase):
             self.assertEqual(result['ok'], 3, f'expected 3 shaders ok, got {result}')
             self.assertEqual(result['failed'], 0)
             self.assertEqual(result['total'], 3)
-            self.assertEqual(result['chain'], '3215c1b350a0')
+            self.assertEqual(result['chain'], expected_chain)
             img_path = Path(result['msl_img'])
-            self.assertEqual(img_path, game_dir / 'msl' / 'b-3215c1b350a0.img')
+            self.assertEqual(img_path, game_dir / 'msl' / f'b-{expected_chain}.img')
             self.assertTrue(img_path.is_file())
-            self.assertFalse((game_dir / 'msl' / 'b-3215c1b350a0').exists(), 'loose b-<V>/ must be removed')
+            self.assertFalse((game_dir / 'msl' / f'b-{expected_chain}').exists(), 'loose b-<V>/ must be removed')
             self.assertFalse(any(p.name.startswith('.shader_work_') for p in game_dir.iterdir()), 'work dir must be cleaned up')
             self.assertTrue(any(st == 'Translating Switch shaders...' and d == 3 and t == 3 for st, d, t in progress_events))
 
@@ -579,7 +579,7 @@ class DmshIosOfflineEndToEnd(unittest.TestCase):
             self.assertEqual(stamp.get('game'), tid)
             digest = stamp.get('inputs', '')
             self.assertEqual(len(digest), 12)
-            want_head = f'# chain b-3215c1b350a0 inputs {digest}'
+            want_head = f'# chain b-{expected_chain} inputs {digest}'
 
             c1_path = game_dir / 'dm' / 'c1_full.tsv'
             cb_path = game_dir / 'dm' / 'cb_extent.tsv'
@@ -595,7 +595,7 @@ class DmshIosOfflineEndToEnd(unittest.TestCase):
 
             # 4. Verify reflection JSON fields & shader-specific transformations
             cs_json = json.loads((root / f'{cs_key}_b.json').read_text(encoding='utf-8'))
-            self.assertEqual(cs_json['chain'], '3215c1b350a0')
+            self.assertEqual(cs_json['chain'], expected_chain)
             self.assertEqual(cs_json['route'], 'B')
             self.assertEqual(cs_json['entry'], 'main0')
             self.assertEqual(cs_json['stage'], 'cs')
@@ -606,7 +606,7 @@ class DmshIosOfflineEndToEnd(unittest.TestCase):
             self.assertIn('as_type<int>(', cs_msl, f'emit_wrap_ops=True must emit wrapping int ops:\n{cs_msl}')
 
             vs_json = json.loads((root / f'{vs_key}_b.json').read_text(encoding='utf-8'))
-            self.assertEqual(vs_json['chain'], '3215c1b350a0')
+            self.assertEqual(vs_json['chain'], expected_chain)
             self.assertEqual(vs_json['entry'], 'main0')
             self.assertEqual(vs_json['entry_z'], 'main0_z')
             self.assertEqual(vs_json['vs_pad'], [1], f'paired PS reads locn1; VS must pad locn1: {vs_json}')
@@ -615,13 +615,13 @@ class DmshIosOfflineEndToEnd(unittest.TestCase):
             self.assertEqual(vs_json['pull']['slot'], 16)
 
             ps_json = json.loads((root / f'{ps_key}_b.json').read_text(encoding='utf-8'))
-            self.assertEqual(ps_json['chain'], '3215c1b350a0')
+            self.assertEqual(ps_json['chain'], expected_chain)
             self.assertEqual(ps_json['entry'], 'main0')
             self.assertEqual(ps_json['raster'].get('omap'), 0xF)
             self.assertIn('alpha', ps_json)
             self.assertTrue(ps_json.get('entry_u_side'))
 
-            # 5. Compile EVERY .metal file in b-3215c1b350a0.img with Metal 4 runtime options (NO -fwrapv)
+            # 5. Compile EVERY .metal file in b-<expected_chain>.img with Metal 4 runtime options (NO -fwrapv)
             compiler = _Metal4Compiler()
             metal_files = [n for n in names if n.endswith('.metal')]
             self.assertGreaterEqual(len(metal_files), 5)

@@ -44,29 +44,39 @@ import SwiftUI
                     if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
                         && ProcessInfo.processInfo.environment["XCTestBundlePath"] == nil {
                         SocialManager.shared.start()
+                        VoicePartyManager.shared.installSignalHandler()
                         if !settings.hasExplicitBeamSyncPreference && !BeamLinkServer.shared.pairedDevices.isEmpty {
                             settings.beamSyncEnabled = true
                         }
                         if settings.beamSyncEnabled && !BeamLinkServer.shared.isRunning {
                             BeamLinkServer.shared.start(library: library)
                         }
-                        DistributedNotificationCenter.default().addObserver(
-                            forName: Notification.Name("org.nx18.beam.returnToOverview"),
-                            object: nil,
-                            queue: .main
-                        ) { _ in
-                            MainActor.assumeIsolated {
-                                library.settingsRequest = nil
-                                NSApp.activate(ignoringOtherApps: true)
-                                NSApp.windows.first(where: { $0.isVisible || $0.isMiniaturized })?.makeKeyAndOrderFront(nil)
-                            }
-                        }
+                        delegate.installReturnToOverviewObserver(library: library)
                     }
                     delegate.open = { urls in
                         for u in urls {
-                            if u.scheme?.lowercased() == "nx18beam" {
+                            let scheme = u.scheme?.lowercased()
+                            if scheme == "nx18link" {
+                                library.settings.welcomed = true
+                                library.settings.beamSyncEnabled = true
+                                if !BeamLinkServer.shared.isRunning {
+                                    BeamLinkServer.shared.start(library: library)
+                                }
+                                library.requestedSettingsTab = .multiplayerLAN
+                                NSApp.activate(ignoringOtherApps: true)
+                                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+                            } else if scheme == "nx18beam" {
                                 let host = u.host?.lowercased()
-                                if host == "friends" {
+                                if host == "link" || host == "pair" {
+                                    library.settings.welcomed = true
+                                    library.settings.beamSyncEnabled = true
+                                    if !BeamLinkServer.shared.isRunning {
+                                        BeamLinkServer.shared.start(library: library)
+                                    }
+                                    library.requestedSettingsTab = .multiplayerLAN
+                                    NSApp.activate(ignoringOtherApps: true)
+                                    NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+                                } else if host == "friends" {
                                     library.settings.welcomed = true
                                     let rawCode = u.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                                     if let code = SocialCrypto.normalizeFriendCode(rawCode) {
@@ -80,15 +90,7 @@ import SwiftUI
                                     openWindow(id: "friends")
                                 } else if host == "join", let invite = BeamMultiplayerInvite.parse(u) {
                                     library.settings.welcomed = true
-                                    if invite.mode == .zerotier, let net = invite.zeroTierNetworkID, !library.settings.isZeroTierNetworkIDValid {
-                                        library.settings.zeroTierNetworkID = net
-                                    }
-                                    if let match = library.games.first(where: { $0.identity?.titleId.uppercased() == invite.titleID }) {
-                                        library.openPage(match.id)
-                                        if library.macApp(match.id) != nil {
-                                            library.play(match.id, multiplayerOverride: invite.launchOverride)
-                                        }
-                                    }
+                                    library.joinMultiplayerInvite(invite)
                                 } else {
                                     let rawID = u.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                                     if let id = UUID(uuidString: rawID), library.games.contains(where: { $0.id == id }) {
@@ -192,10 +194,36 @@ import SwiftUI
     weak var library: Library?
     var open: (([URL]) -> Void)? { didSet { if let open, !waiting.isEmpty { open(waiting); waiting = [] } } }
     private var waiting: [URL] = []   // opened before the window was there
+    private var returnToOverviewObserver: NSObjectProtocol?
 
     override init() {
         super.init()
         Self.shared = self
+    }
+
+    func installReturnToOverviewObserver(library: Library) {
+        if let existing = returnToOverviewObserver {
+            DistributedNotificationCenter.default().removeObserver(existing)
+            returnToOverviewObserver = nil
+        }
+        returnToOverviewObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("org.nx18.beam.returnToOverview"),
+            object: nil,
+            queue: .main
+        ) { [weak library] _ in
+            MainActor.assumeIsolated {
+                library?.settingsRequest = nil
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.windows.first(where: { $0.isVisible || $0.isMiniaturized })?.makeKeyAndOrderFront(nil)
+            }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let existing = returnToOverviewObserver {
+            DistributedNotificationCenter.default().removeObserver(existing)
+            returnToOverviewObserver = nil
+        }
     }
 
     func routeURL(_ url: URL) {
@@ -283,17 +311,10 @@ private enum BeamUIFont {
 
 private struct OpenWindowButton: View {
     let title: String, id: String
-    var fullScreen = false
     @Environment(\.openWindow) private var openWindow
     var body: some View {
         Button(title) {
             openWindow(id: id)
-            if fullScreen {   // Beam Home fills the screen, as a console's home does
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(250))
-                    if let w = NSApp.windows.first(where: { $0.title == title }), !w.styleMask.contains(.fullScreen) { w.toggleFullScreen(nil) }
-                }
-            }
         }
     }
 }

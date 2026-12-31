@@ -14,10 +14,6 @@ import c1_guard, dmsh_abi as abi, dmsh_side
 def precise(msl):
     if 'fast::' in msl:
         msl = re.sub(r'\bfast::(min|max|clamp)\(', r'precise::\1(', msl)
-    if 'spvSubgroupShuffle' in msl:
-        msl = shfl_native(msl)[0]
-    if 'gl_SubgroupInvocationID' in msl and 'float4(' in msl:
-        msl = fswzadd_fold(msl)[0]
     return msl
 
 POS_NO_CONTRACT = '#pragma clang fp contract(off)\n'
@@ -2663,18 +2659,65 @@ def _fswzadd_fold_body(body, global_luts=None):
         folded_count += len(edits)
 
     # Pass B: split-temporary form (`float _pa = a * lutA[idx]; float _pb = b * lutB[idx]; ... _pa + _pb ...`)
+    def _op_is_immutable(op_s):
+        cleaned = re.sub(r'\bas_type<\s*[^<>]+\s*>', '', op_s)
+        if '[' in cleaned or '->' in cleaned:
+            return False
+        for id_m in re.finditer(r'(?<!\.)\b([A-Za-z_]\w*)\b(?!\s*\()', cleaned):
+            name = id_m.group(1)
+            if re.fullmatch(r'_\d+', name):
+                if not is_ssa(name):
+                    return False
+            elif name not in ('true', 'false', 'float', 'int', 'uint'):
+                return False
+        return True
+
+    def _pass_b_precedence_ok(src, start, end):
+        li = start - 1
+        while li >= 0 and src[li] in ' \t': li -= 1
+        if li >= 0:
+            lch = src[li]
+            if lch in '([{,;=?:\n':
+                pass
+            elif lch == '+':
+                if li > 0 and src[li - 1] == '+': return False
+            elif lch.isalnum() or lch == '_':
+                if not re.search(r'\b(?:return|case)\s*$', src[max(0, li - 15):li + 1]): return False
+            else:
+                return False
+        ri = end
+        n = len(src)
+        while ri < n and src[ri] in ' \t': ri += 1
+        if ri < n:
+            rch = src[ri]
+            if rch in ')]},;?:\n':
+                pass
+            elif rch in '+-':
+                if ri + 1 < n and src[ri + 1] == rch: return False
+            elif rch in '<>':
+                if ri + 1 < n and src[ri + 1] == rch: return False   # << or >> binds tighter than +
+            elif rch in '=!':
+                if ri + 1 >= n or src[ri + 1] != '=': return False
+            elif rch in '&|^':
+                pass
+            else:
+                return False
+        return True
+
     mul_temps = {}
     for m in _FSWZ_SCALAR_DECL_RE.finditer(body):
         v, rhs = m.group(1), m.group(2).strip()
         if not is_ssa(v): continue
         mt = parse_mul_term(rhs, lut_loads)
-        if mt is not None: mul_temps[v] = mt
+        if mt is not None and _op_is_immutable(mt[0]):
+            mul_temps[v] = mt
     if mul_temps:
         split_re = re.compile(r'\b(_\d+)\s*\+\s*(_\d+)\b')
         def repl_split(m):
             nonlocal folded_count
             v1, v2 = m.group(1), m.group(2)
             if v1 not in mul_temps or v2 not in mul_temps: return m.group(0)
+            if not _pass_b_precedence_ok(body, m.start(), m.end()): return m.group(0)
             t1, t2 = mul_temps[v1], mul_temps[v2]
             if t1[2] != t2[2]: return m.group(0)
             folded_count += 1
@@ -3021,7 +3064,7 @@ def _brev_flo_ctz_body(body):
     # Pass 2: Fold any remaining bare `spvFindUMSB(reverse_bits(x))` -> `select(31u - ctz(uint(x)), ~0u, uint(x) == 0u)`
     # (or `int(spvFindUMSB(...))` -> `select(31 - int(ctz(uint(x))), -1, uint(x) == 0u)`).
     out, pos = [], 0
-    for m in re.finditer(r'(int\()?spvFindUMSB\(', body):
+    for m in re.finditer(r'(\bint\()?\bspvFindUMSB\(', body):
         if m.start() < pos: continue
         call_open = m.end()
         call_end = _balanced_call_end(body, call_open)

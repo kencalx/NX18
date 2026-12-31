@@ -348,6 +348,9 @@ typedef struct {
     int peer_hint_count;
 
     uint64_t ev_binding;
+    int meta_dirty;
+    int meta_nodes;
+    int meta_max;
     int has_worker;
     pthread_t worker;
 } ldn_ctx_t;
@@ -458,6 +461,7 @@ static void ldn_defer_close_locked(ldn_ctx_t *c, dm_raw_sock *s) {
         c->pending_close[c->pending_close_n++] = *s;
         s->backend = 0;
         s->handle = -1;
+        pthread_cond_broadcast(&c->cv);
     } else {
         dm_raw_close(s);
     }
@@ -537,10 +541,25 @@ static int ldn_ap_sync_nodes_locked(ldn_ctx_t *c) {
         if (!failed) break;
     }
     if (dm_net_mode() == DM_NET_LAN && &dm_apple_set_room_meta && c->state == LDN_STATE_ACCESS_POINT_READY) {
-        dm_apple_set_room_meta(NULL, NULL, NULL, 1, (int)c->net_info.ldn.node_count, (int)c->net_info.ldn.node_count_max);
+        c->meta_dirty = 1;
+        c->meta_nodes = (int)c->net_info.ldn.node_count;
+        c->meta_max = (int)c->net_info.ldn.node_count_max;
     }
     pthread_cond_broadcast(&c->cv);
     return ldn_record_node_diffs_locked(c);
+}
+
+static void ldn_take_room_meta_locked(ldn_ctx_t *c, int *dirty, int *nodes, int *max_nodes) {
+    *dirty = c->meta_dirty;
+    *nodes = c->meta_nodes;
+    *max_nodes = c->meta_max;
+    c->meta_dirty = 0;
+}
+
+static void ldn_flush_room_meta_unlocked(int dirty, int nodes, int max_nodes) {
+    if (dirty && dm_net_mode() == DM_NET_LAN && &dm_apple_set_room_meta) {
+        dm_apple_set_room_meta(NULL, NULL, NULL, 1, nodes, max_nodes);
+    }
 }
 
 static void ldn_fire_event_unlocked(uint64_t binding) {
@@ -676,6 +695,12 @@ static void *ldn_worker_main(void *arg) {
             if (close_n > 0) ldn_drain_pending_closes(close_batch, close_n);
             break;
         }
+        // Park on c->cv (0 Hz idle) when LDN is initialized or in idle AP mode with no pending closes.
+        if (close_n == 0 && (c->state == LDN_STATE_INITIALIZED || c->state == LDN_STATE_ACCESS_POINT)) {
+            pthread_cond_wait(&c->cv, &c->mu);
+            pthread_mutex_unlock(&c->mu);
+            continue;
+        }
         socks[0] = c->udp.handle >= 0 ? &c->udp : NULL;
         ev[0] = DM_POLLIN;
         socks[1] = c->tcp.handle >= 0 ? &c->tcp : NULL;
@@ -767,6 +792,8 @@ static void *ldn_worker_main(void *arg) {
                 }
             }
         }
+        int meta_dirty = 0, meta_nodes = 0, meta_max = 0;
+        ldn_take_room_meta_locked(c, &meta_dirty, &meta_nodes, &meta_max);
         if (c->pending_close_n > 0) {
             close_n = c->pending_close_n;
             memcpy(close_batch, c->pending_close, (size_t)close_n * sizeof(dm_raw_sock));
@@ -775,6 +802,7 @@ static void *ldn_worker_main(void *arg) {
         pthread_mutex_unlock(&c->mu);
 
         if (close_n > 0) ldn_drain_pending_closes(close_batch, close_n);
+        ldn_flush_room_meta_unlocked(meta_dirty, meta_nodes, meta_max);
         if (sig) ldn_fire_event_unlocked(sig);
     }
     return NULL;
@@ -856,6 +884,7 @@ static void ldn_ctx_finalize(ldn_ctx_t *c) {
         return;
     }
     c->stop = 1;
+    pthread_cond_broadcast(&c->cv);
     if (c->has_worker) {
         thr = c->worker;
         c->has_worker = 0;
@@ -888,6 +917,7 @@ static Result ldn_ctx_open_ap(ldn_ctx_t *c) {
     ldn_reset_stations_locked(c);
     c->disconnect_reason = LDN_DISC_NONE;
     c->state = LDN_STATE_ACCESS_POINT;
+    pthread_cond_broadcast(&c->cv);
     sig = c->ev_binding;
     pthread_mutex_unlock(&c->mu);
     ldn_fire_event_unlocked(sig);
@@ -904,6 +934,7 @@ static Result ldn_ctx_close_ap(ldn_ctx_t *c) {
     ldn_close_tcp_locked(c);
     ldn_reset_stations_locked(c);
     c->state = LDN_STATE_INITIALIZED;
+    pthread_cond_broadcast(&c->cv);
     sig = c->ev_binding;
     pthread_mutex_unlock(&c->mu);
     ldn_fire_event_unlocked(sig);
@@ -919,6 +950,7 @@ static Result ldn_ctx_open_station(ldn_ctx_t *c) {
     c->tcp_rx_len = 0;
     c->disconnect_reason = LDN_DISC_NONE;
     c->state = LDN_STATE_STATION;
+    pthread_cond_broadcast(&c->cv);
     sig = c->ev_binding;
     pthread_mutex_unlock(&c->mu);
     ldn_fire_event_unlocked(sig);
@@ -935,6 +967,7 @@ static Result ldn_ctx_close_station(ldn_ctx_t *c) {
     ldn_close_tcp_locked(c);
     c->tcp_rx_len = 0;
     c->state = LDN_STATE_INITIALIZED;
+    pthread_cond_broadcast(&c->cv);
     sig = c->ev_binding;
     pthread_mutex_unlock(&c->mu);
     ldn_fire_event_unlocked(sig);
@@ -1007,6 +1040,7 @@ static Result ldn_ctx_create_network(ldn_ctx_t *c, const ldn_network_config_t *n
     ldn_reset_node_diffs_locked(c);
     (void)ldn_record_node_diffs_locked(c);
     c->state = LDN_STATE_ACCESS_POINT_READY;
+    pthread_cond_broadcast(&c->cv);
     uint16_t pub_port = c->listen_port;
     char host_name[LDN_USERNAME_MAX + 1];
     snprintf(host_name, sizeof host_name, "%s", n0->user_name);
@@ -1260,8 +1294,11 @@ static Result ldn_ctx_set_advertise(ldn_ctx_t *c, const void *data, uint64_t siz
     if (size > 0 && data) memcpy(c->net_info.ldn.advertise_data, data, (size_t)size);
     if (size < LDN_ADV_MAX) memset(c->net_info.ldn.advertise_data + size, 0, LDN_ADV_MAX - (size_t)size);
     c->net_info.ldn.advertise_data_size = (uint16_t)size;
+    int meta_dirty = 0, meta_nodes = 0, meta_max = 0;
     if (c->state == LDN_STATE_ACCESS_POINT_READY && ldn_ap_sync_nodes_locked(c)) sig = c->ev_binding;
+    ldn_take_room_meta_locked(c, &meta_dirty, &meta_nodes, &meta_max);
     pthread_mutex_unlock(&c->mu);
+    ldn_flush_room_meta_unlocked(meta_dirty, meta_nodes, meta_max);
     ldn_fire_event_unlocked(sig);
     return RES_OK;
 }
@@ -1483,8 +1520,11 @@ HLE_FORCE("_ZN2nn3ldn22SetStationAcceptPolicyENS0_12AcceptPolicyE", "local wirel
     if (!g_ldn.initialized) { pthread_mutex_unlock(&g_ldn.mu); return LDN_RES_BAD_STATE; }
     g_ldn.accept_policy = (uint8_t)p;
     g_ldn.net_info.ldn.station_accept_policy = (uint8_t)p;
+    int meta_dirty = 0, meta_nodes = 0, meta_max = 0;
     if (g_ldn.state == LDN_STATE_ACCESS_POINT_READY && ldn_ap_sync_nodes_locked(&g_ldn)) sig = g_ldn.ev_binding;
+    ldn_take_room_meta_locked(&g_ldn, &meta_dirty, &meta_nodes, &meta_max);
     pthread_mutex_unlock(&g_ldn.mu);
+    ldn_flush_room_meta_unlocked(meta_dirty, meta_nodes, meta_max);
     ldn_fire_event_unlocked(sig);
     return RES_OK;
 }
@@ -1500,8 +1540,11 @@ HLE_FORCE("_ZN2nn3ldn6RejectENS0_11Ipv4AddressE", "local wireless reject station
             kicked = 1;
         }
     }
+    int meta_dirty = 0, meta_nodes = 0, meta_max = 0;
     if (kicked && ldn_ap_sync_nodes_locked(&g_ldn)) sig = g_ldn.ev_binding;
+    ldn_take_room_meta_locked(&g_ldn, &meta_dirty, &meta_nodes, &meta_max);
     pthread_mutex_unlock(&g_ldn.mu);
+    ldn_flush_room_meta_unlocked(meta_dirty, meta_nodes, meta_max);
     ldn_fire_event_unlocked(sig);
     return kicked ? RES_OK : LDN_RES_BAD_ARG;
 }

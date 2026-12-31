@@ -788,16 +788,6 @@ pub fn normalize_relay_url(raw: &str) -> Option<String> {
     }
 }
 
-pub fn relay_health(base_url: &str) -> Result<bool> {
-    let base = normalize_relay_url(base_url).ok_or_else(|| anyhow!("Invalid relay URL"))?;
-    let resp = ureq::get(&format!("{base}/v1/health"))
-        .timeout(Duration::from_secs(6))
-        .call()
-        .context("relay health check")?;
-    let val: serde_json::Value = resp.into_json()?;
-    Ok(val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))
-}
-
 fn signed_relay_request(
     method: &str,
     base_url: &str,

@@ -92,14 +92,15 @@ void dm_capture_screenshot(UIView *over) {
 }
 
 static int g_follow = -1;   // DM_CAPTURE_SYSTEM: -1 not read yet
+static __weak UIView *g_follow_view;
 void dm_capture_follow_set(bool on) { g_follow = on; LOG("capture: iOS screenshots %s", on ? "also saved to Captures" : "go to Photos only"); }
 void dm_capture_follow_system(UIView *over) {
+    g_follow_view = over;
     static id token;
     if (token) return;
     if (g_follow < 0) { const char *e = getenv("DM_CAPTURE_SYSTEM"); g_follow = !e || atoi(e) != 0; }
-    __weak UIView *weak = over;
     token = [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationUserDidTakeScreenshotNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
-        (void)n; UIView *v = weak;
+        (void)n; UIView *v = g_follow_view;
         if (g_follow <= 0 || !v) return;
         static CFTimeInterval last;   // iOS posts the notice twice for one screenshot (the owner's log, Bananza): the second, within a second, is the same one
         CFTimeInterval now = CACurrentMediaTime(); if (now - last < 1.0) return; last = now;
@@ -135,7 +136,8 @@ int dm_capture_recording_seconds(void) { return g_rec_on ? (int)(CACurrentMediaT
 static void rec_finish(BOOL ok) {   // the file is complete (ok) or the recording failed: rename, file it where This game's captures says, and tell the player
     DmRecorder *r = g_rec; NSString *part = r.part; UIView *over = r.over;
     g_rec_on = NO; g_rec_busy = NO; g_rec = nil;
-    [SCContentSharingPicker.sharedPicker removeObserver:r]; SCContentSharingPicker.sharedPicker.active = NO;
+    if (r) [SCContentSharingPicker.sharedPicker removeObserver:r];
+    SCContentSharingPicker.sharedPicker.active = NO;
     if (!part) return;
     NSString *path = [part substringToIndex:part.length - @".part.mov".length];
     if (ok) ok = rename(part.fileSystemRepresentation, path.fileSystemRepresentation) == 0;
@@ -197,7 +199,10 @@ static void rec_finish(BOOL ok) {   // the file is complete (ok) or the recordin
 }
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {   // the system stopped it (the app left the screen, the player stopped it in Control Center)
     (void)stream;
-    dispatch_async(dispatch_get_main_queue(), ^{ LOG("capture: the recording was stopped by the system (%s)", error.localizedDescription.UTF8String); g_rec_busy = YES; });   // the output's finish files it
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LOG("capture: the recording was stopped by the system (%s)", error.localizedDescription.UTF8String);
+        if (g_rec == self) rec_finish(NO);
+    });
 }
 - (void)recordingOutputDidStartRecording:(SCRecordingOutput *)o { (void)o; }
 - (void)recordingOutput:(SCRecordingOutput *)o didFailWithError:(NSError *)error {

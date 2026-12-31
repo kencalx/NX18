@@ -1145,10 +1145,17 @@ pub fn join_gameshare(
                     started.tunnel_path = Some(path_part.to_string());
                 }
                 if started.tunnel_port.is_none() {
-                    let parsed_port = authority
-                        .rsplit_once(':')
-                        .and_then(|(_, p)| p.parse::<u16>().ok())
-                        .unwrap_or(port);
+                    let parsed_port = if let Some(rest) = authority.strip_prefix('[') {
+                        rest.split_once(']')
+                            .and_then(|(_, after_bracket)| after_bracket.strip_prefix(':'))
+                            .and_then(|p| p.parse::<u16>().ok())
+                            .unwrap_or(port)
+                    } else {
+                        authority
+                            .rsplit_once(':')
+                            .and_then(|(_, p)| p.parse::<u16>().ok())
+                            .unwrap_or(port)
+                    };
                     started.tunnel_port = Some(parsed_port);
                 }
             }

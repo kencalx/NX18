@@ -134,8 +134,8 @@ class StaleArchive(unittest.TestCase):
         s = (REPO / 'dm/ios/tools/build_ipa.sh').read_text()
         self.assertIn('MAPS+=("$P/pso=$PSO")', s, 'the IPA: pack_ipa.py maps the folder')
         r = (REPO / 'dm/ios/tools/stage_resources.sh').read_text()
-        self.assertIn('/usr/bin/rsync -a --delete -- "$1/" "$2/"', r, 'the Xcode route: the app\'s pso/ synced with --delete, so DerivedData keeps no other GPU\'s archive')
-        self.assertIn('sync_dir "$DM_RESOURCE_PSO" "$APP/pso"', r)
+        self.assertIn('if [ ! -e "$src/$base" ] && [ ! -L "$src/$base" ]; then rm -rf "$entry"; fi', r, 'the Xcode route: the app\'s pso/ prunes stale files, so DerivedData keeps no other GPU\'s archive')
+        self.assertIn('sync_dir_files "$DM_RESOURCE_PSO" "$APP/pso"', r)
 
 
 class SameGameProjects(unittest.TestCase):

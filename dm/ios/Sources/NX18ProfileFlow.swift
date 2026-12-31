@@ -22,6 +22,7 @@ final class NX18ProfileFlow: ObservableObject {
     @Published var capturesShared = dm_nx18_captures_shared()   // This game's captures: in the NX 18 folder (DmCapture.m moves them there; NX 18 Beam reads them)
     var folderPicked: ((Bool) -> Void)?   // the welcome's continuation after a pick (Create step 2, Connect)
     var connecting = false                // Connect to my NX 18 folder: a folder with no Profile asks (Create one here / Choose another) instead of taking this device's
+    private var folderPickActive = false
 
     enum Question: Identifiable {
         case moveSaves(toShared: Bool)
@@ -48,7 +49,9 @@ final class NX18ProfileFlow: ObservableObject {
 
     func picked(photo url: URL?) {
         photoPicking = false
-        guard let url, let img = NX18ProfilePicture.thumbnail(of: url) else { return }
+        guard let url else { return }
+        defer { try? FileManager.default.removeItem(at: url) }
+        guard let img = NX18ProfilePicture.thumbnail(of: url) else { return }
         crop = img
     }
     func usePicture(_ cropped: CGImage) {
@@ -65,7 +68,7 @@ final class NX18ProfileFlow: ObservableObject {
             turnOff()
         } else {
             profile.enabled = true
-            if NX18Profile.folderURL() == nil { folderPicking = true }   // with none chosen: the Create flow's folder step
+            if NX18Profile.folderURL() == nil { folderPickActive = true; folderPicking = true }   // with none chosen: the Create flow's folder step
         }
     }
     func turnOff() {
@@ -79,9 +82,14 @@ final class NX18ProfileFlow: ObservableObject {
     // ---- the NX 18 folder (§20.2 item 6, §21.3) ----
     func chooseFolder(pad: Bool) {
         if pad { strip = "The folder picker needs touch, a keyboard or a mouse. B closes it." }
+        folderPickActive = true
         folderPicking = true
     }
+    func folderSheetDismissed() {
+        if folderPickActive { picked(folder: nil) }
+    }
     func picked(folder url: URL?) {
+        folderPickActive = false
         folderPicking = false
         guard let url else { folderPicked?(false); folderPicked = nil; return }
         guard dm_store_nx18_folder(url), let folder = NX18Profile.folderURL() else { note = "That folder could not be remembered."; folderPicked?(false); folderPicked = nil; return }
@@ -108,21 +116,45 @@ final class NX18ProfileFlow: ObservableObject {
         connecting = false
         guard let folder = NX18Profile.folderURL() else { return }
         profile.enabled = true
-        NX18ProfileSync.push(local: profile.local, folder: folder)
-        enterSharedSaves()
-        folderPicked?(true); folderPicked = nil
+        let local = profile.local
+        busy = "Saving your profile…"
+        Task.detached(priority: .userInitiated) {
+            NX18ProfileSync.push(local: local, folder: folder)
+            await MainActor.run {
+                self.busy = nil
+                self.enterSharedSaves()
+                self.folderPicked?(true); self.folderPicked = nil
+            }
+        }
     }
     func useFoundProfile() {
         guard let folder = NX18Profile.folderURL() else { return }
         connecting = false; profile.enabled = true
-        NX18ProfileSync.lastSeen = nil
-        try? FileManager.default.removeItem(at: profile.local.appendingPathComponent("profile.stamp"))   // the folder's Profile wins over this device's
-        NX18ProfileSync.pull(local: profile.local, folder: folder)
-        profile.reload(); profile.lookAtFolder()
-        enterSharedSaves()
-        folderPicked?(true); folderPicked = nil
+        let local = profile.local
+        let isLocalRoot = local == NX18Profile.localRoot()
+        let tid = NX18TouchLayout.titleID
+        busy = "Loading your profile…"
+        Task.detached(priority: .userInitiated) {
+            NX18ProfileSync.lastSeen = nil
+            try? FileManager.default.removeItem(at: local.appendingPathComponent("profile.stamp"))   // the folder's Profile wins over this device's
+            let pulled = NX18ProfileSync.pull(local: local, folder: folder)
+            if isLocalRoot {
+                NX18ControlsSync.pull(local: NX18Controls.localRoot(), folder: folder)
+                NX18MiiEnv.pullFromFolder(folder)
+                if let tid { NX18TouchLayoutSync.pull(local: NX18TouchLayout.localRoot(), folder: folder, titleID: tid) }
+            }
+            let appearance = pulled
+                ? (try? String(contentsOf: local.appendingPathComponent("appearance.txt"), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                : nil
+            await MainActor.run {
+                self.busy = nil
+                if pulled { self.profile.applyPulled(appearance: appearance) } else { self.profile.reload() }
+                self.enterSharedSaves()
+                self.folderPicked?(true); self.folderPicked = nil
+            }
+        }
     }
-    func chooseAnother() { dm_clear_nx18_folder(); profile.refreshFolderState(); folderPicking = true }
+    func chooseAnother() { dm_clear_nx18_folder(); profile.refreshFolderState(); folderPickActive = true; folderPicking = true }
 
     // Connect / Create with a folder: this game's cloud saves go in <NX 18>/<title ID> (GW25); an existing own folder is asked about once (§21.3 Existing users)
     private func enterSharedSaves() {
@@ -187,7 +219,7 @@ struct NX18ProfileFlowModifier: ViewModifier {
                 }
                 .presentationBackground(.clear)
             }
-            .sheet(isPresented: $flow.folderPicking, onDismiss: { if flow.folderPicking { flow.picked(folder: nil) } }) {
+            .sheet(isPresented: $flow.folderPicking, onDismiss: { flow.folderSheetDismissed() }) {
                 NX18FolderPicker { flow.picked(folder: $0) }.ignoresSafeArea()
             }
             .alert(title, isPresented: Binding(get: { flow.question != nil }, set: { if !$0 { flow.question = nil } }), presenting: flow.question) { q in

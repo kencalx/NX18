@@ -43,8 +43,9 @@ class ArtFocusWiring(unittest.TestCase):
     def test_framing_reaches_voiceover_and_ends_under_a_sheet(self):
         gate = (SOURCES / 'Launcher.swift').read_text()
         hero = gate[gate.index('private func switch2HeroCard'):gate.index('private func switch2Drawer')]
-        art = hero[hero.index('FramedArt(image: Image(uiImage: img), natural: img.size, focus: artFocus)'):hero.index('else if let img = artwork.icon')]
-        self.assertIn('.onLongPressGesture(minimumDuration: 2.0) { beginFraming() }', art)
+        art = hero[hero.index('FramedArt(image: Image(uiImage: img), natural: img.size, focus: artFocus)'):hero.index('LinearGradient(')]
+        self.assertIn('LongPressGesture(', art)
+        self.assertIn('beginFraming()', art)
         self.assertIn('.accessibilityAction(named: "Adjust art") { beginFraming() }', hero, 'the long press has a VoiceOver equivalent on the art itself')
         outer = art[art.index('.contentShape(Rectangle())'):] if '.contentShape(Rectangle())' in art else art
         self.assertNotIn('.accessibilityHidden(true)', outer)

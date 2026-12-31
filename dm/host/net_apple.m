@@ -336,18 +336,19 @@ static void ap_arm_stream_writer_locked(int slot_idx) {
     dispatch_resume(wsrc);
 }
 
-static void ap_attach_stream_reader_locked(int slot_idx) {
+static int ap_attach_stream_reader_locked(int slot_idx) {
     tcp_bridge_t *st = &g_streams[slot_idx];
-    if (!st->used || st->sock_fd < 0 || st->read_src) return;
+    if (!st->used || st->sock_fd < 0) return 0;
+    if (st->read_src) return 1;
     int sfd = st->sock_fd;
     uint16_t sid = st->stream_id;
 
     _Atomic int *refs = (_Atomic int *)malloc(sizeof(_Atomic int));
-    if (!refs) { ap_close_stream_locked(st, 1); return; }
+    if (!refs) { ap_close_stream_locked(st, 1); return 0; }
     atomic_init(refs, 1);
 
     dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)sfd, 0, g_nw_q);
-    if (!src) { free(refs); ap_close_stream_locked(st, 1); return; }
+    if (!src) { free(refs); ap_close_stream_locked(st, 1); return 0; }
     st->fd_refs = refs;
     st->read_src = src;
     dispatch_source_set_cancel_handler(src, ^{
@@ -396,6 +397,7 @@ static void ap_attach_stream_reader_locked(int slot_idx) {
         pthread_mutex_unlock(&g_ap_mu);
     });
     dispatch_resume(src);
+    return 1;
 }
 
 static void ap_inject_udp_locked(uint32_t src_vip, uint16_t src_port, uint16_t dst_port, const uint8_t *payload, size_t len) {
@@ -447,14 +449,14 @@ static void ap_inject_udp_locked(uint32_t src_vip, uint16_t src_port, uint16_t d
     (void)sendto(g_udp_inj[idx].fd, payload, len, 0, (const struct sockaddr *)&dst, sizeof dst);
 }
 
-static void ap_handle_inbound_frame_locked(nw_connection_t conn, apple_peer_t *peer, int is_inbound, const nxp2_hdr_t *hdr, const uint8_t *payload) {
+static int ap_handle_inbound_frame_locked(nw_connection_t conn, apple_peer_t *peer, int is_inbound, const nxp2_hdr_t *hdr, const uint8_t *payload) {
     if (hdr->type == NXP2_PKT_HELLO && hdr->payload_len == 8) {
         uint64_t ruid = 0;
         memcpy(&ruid, payload, 8);
         if (!ruid || ruid == g_my_uid) {
             [g_pending_conns removeObject:conn];
             nw_connection_cancel(conn);
-            return;
+            return -1;
         }
         apple_peer_t *p = peer;
         if (!p) {
@@ -474,18 +476,18 @@ static void ap_handle_inbound_frame_locked(nw_connection_t conn, apple_peer_t *p
         if (!p) {
             [g_pending_conns removeObject:conn];
             nw_connection_cancel(conn);
-            return;
+            return -1;
         }
         // Simultaneous-dial tie-breaker: lower UID's outbound connection wins on both peers.
         if (p->conn && p->conn != conn) {
             if (is_inbound && g_my_uid < ruid) {
                 [g_pending_conns removeObject:conn];
                 nw_connection_cancel(conn);
-                return;
+                return -1;
             }
             if (!is_inbound && g_my_uid > ruid) {
                 nw_connection_cancel(conn);
-                return;
+                return -1;
             }
             nw_connection_cancel(p->conn);
         }
@@ -505,12 +507,12 @@ static void ap_handle_inbound_frame_locked(nw_connection_t conn, apple_peer_t *p
                 }
             }
         }
-        return;
+        return 0;
     }
 
     if (hdr->type == NXP2_PKT_UDP) {
         ap_inject_udp_locked(hdr->src_vip, hdr->src_port, hdr->dst_port, payload, hdr->payload_len);
-        return;
+        return 0;
     }
 
     uint64_t puid = peer ? peer->uid : 0;
@@ -524,20 +526,20 @@ static void ap_handle_inbound_frame_locked(nw_connection_t conn, apple_peer_t *p
     }
 
     if (hdr->type == NXP2_PKT_TCP_OPEN) {
-        if (hdr->stream_id == 0) return;
+        if (hdr->stream_id == 0) return 0;
         for (int i = 0; i < NXP2_MAX_STREAMS; i++) {
             tcp_bridge_t *st = &g_streams[i];
             if (st->used && st->stream_id == hdr->stream_id &&
                 ((puid && st->peer_uid == puid) || (hdr->src_vip && st->peer_vip == hdr->src_vip))) {
-                return;
+                return 0;
             }
         }
         int slot = -1;
         for (int i = 0; i < NXP2_MAX_STREAMS; i++) if (!g_streams[i].used) { slot = i; break; }
-        if (slot < 0) return;
+        if (slot < 0) return 0;
 
         int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (fd < 0) return;
+        if (fd < 0) return 0;
         int fl = fcntl(fd, F_GETFL, 0);
         if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
         fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -552,9 +554,9 @@ static void ap_handle_inbound_frame_locked(nw_connection_t conn, apple_peer_t *p
         lsin.sin_family = AF_INET;
         lsin.sin_addr.s_addr = htonl(0x7f000001u);
         lsin.sin_port = 0;
-        if (bind(fd, (const struct sockaddr *)&lsin, sizeof lsin) < 0) { close(fd); return; }
+        if (bind(fd, (const struct sockaddr *)&lsin, sizeof lsin) < 0) { close(fd); return 0; }
         socklen_t lsl = sizeof lsin;
-        if (getsockname(fd, (struct sockaddr *)&lsin, &lsl) < 0) { close(fd); return; }
+        if (getsockname(fd, (struct sockaddr *)&lsin, &lsl) < 0) { close(fd); return 0; }
         uint16_t cli_port = ntohs(lsin.sin_port);
 
         g_streams[slot] = (tcp_bridge_t){
@@ -572,10 +574,10 @@ static void ap_handle_inbound_frame_locked(nw_connection_t conn, apple_peer_t *p
         dsin.sin_port = htons(hdr->dst_port);
         if (connect(fd, (const struct sockaddr *)&dsin, sizeof dsin) < 0 && errno != EINPROGRESS) {
             ap_close_stream_locked(&g_streams[slot], 1);
-            return;
+            return 0;
         }
-        ap_attach_stream_reader_locked(slot);
-        return;
+        (void)ap_attach_stream_reader_locked(slot);
+        return 0;
     }
 
     if (hdr->type == NXP2_PKT_TCP_DATA) {
@@ -591,7 +593,7 @@ static void ap_handle_inbound_frame_locked(nw_connection_t conn, apple_peer_t *p
                     if (w > 0) { off += (size_t)w; continue; }
                     if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ENOTCONN)) break;
                     ap_close_stream_locked(st, 1);
-                    return;
+                    return 0;
                 }
             }
             if (off < hdr->payload_len) {
@@ -599,14 +601,14 @@ static void ap_handle_inbound_frame_locked(nw_connection_t conn, apple_peer_t *p
                 if (!st->tx_buf) st->tx_buf = [NSMutableData dataWithCapacity:rem];
                 if (st->tx_buf.length + rem > NXP2_MAX_TX_BUF) {
                     ap_close_stream_locked(st, 1);
-                    return;
+                    return 0;
                 }
                 [st->tx_buf appendBytes:payload + off length:rem];
                 ap_arm_stream_writer_locked(i);
             }
             break;
         }
-        return;
+        return 0;
     }
 
     if (hdr->type == NXP2_PKT_TCP_CLOSE) {
@@ -618,6 +620,7 @@ static void ap_handle_inbound_frame_locked(nw_connection_t conn, apple_peer_t *p
             break;
         }
     }
+    return 0;
 }
 
 static void ap_schedule_receive(nw_connection_t conn, NSMutableData *rx_buf) {
@@ -649,7 +652,11 @@ static void ap_schedule_receive(nw_connection_t conn, NSMutableData *rx_buf) {
                 size_t total = sizeof hdr + hdr.payload_len;
                 if ([rx_buf length] < total) break;
                 const uint8_t *payload = (const uint8_t *)[rx_buf bytes] + sizeof hdr;
-                ap_handle_inbound_frame_locked(conn, peer, is_inbound, &hdr, payload);
+                if (ap_handle_inbound_frame_locked(conn, peer, is_inbound, &hdr, payload) < 0) {
+                    [rx_buf setLength:0];
+                    pthread_mutex_unlock(&g_ap_mu);
+                    return;
+                }
                 if (!peer) {
                     for (int i = 0; i < NXP2_MAX_PEERS; i++) {
                         if (g_peers[i].used && g_peers[i].conn == conn) { peer = &g_peers[i]; break; }
@@ -1164,6 +1171,13 @@ int dm_apple_p2p_redirect_tcp_connect(uint32_t dst_ip_host, uint16_t dst_port_ho
     };
 
     dispatch_source_t asrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)lfd, 0, g_nw_q);
+    if (!asrc) {
+        g_streams[slot].used = 0;
+        g_streams[slot].listen_fd = -1;
+        pthread_mutex_unlock(&g_ap_mu);
+        close(lfd);
+        return -1;
+    }
     g_streams[slot].accept_src = asrc;
     dispatch_source_set_cancel_handler(asrc, ^{
         close(lfd);
@@ -1208,10 +1222,10 @@ int dm_apple_p2p_redirect_tcp_connect(uint32_t dst_ip_host, uint16_t dst_port_ho
         }
         uint32_t my_vip = g_my_vip;
         uint16_t sport = g_streams[slot].src_port;
-        ap_attach_stream_reader_locked(slot);
+        int attached = ap_attach_stream_reader_locked(slot);
         pthread_mutex_unlock(&g_ap_mu);
 
-        if (pconn) {
+        if (attached && pconn) {
             nxp2_hdr_t h = {
                 .magic = NXP2_MAGIC, .type = NXP2_PKT_TCP_OPEN, .flags = 0,
                 .stream_id = sid, .src_vip = my_vip, .src_port = sport, .dst_port = dst_port_host, .payload_len = 0

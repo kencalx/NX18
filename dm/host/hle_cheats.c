@@ -1269,8 +1269,12 @@ static void states_save(void) {
         char tmp[1500]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
         FILE *f = fopen(tmp, "w");
         if (!f) LOG("cheats: cannot write %s (errno %d)", tmp, errno);
-        else if (fputs(text, f) < 0 || fclose(f)) { LOG("cheats: cannot write %s (errno %d)", tmp, errno); unlink(tmp); }
-        else if (rename(tmp, path)) { LOG("cheats: cannot rename %s over %s (errno %d)", tmp, path, errno); unlink(tmp); }
+        else {
+            int werr = fputs(text, f) < 0 ? errno : 0;
+            int cerr = fclose(f) ? errno : 0;
+            if (werr || cerr) { LOG("cheats: cannot write %s (errno %d)", tmp, werr ? werr : cerr); unlink(tmp); }
+            else if (rename(tmp, path)) { LOG("cheats: cannot rename %s over %s (errno %d)", tmp, path, errno); unlink(tmp); }
+        }
         free(text); free(path);
     });
     running_update();
@@ -2104,7 +2108,8 @@ void dm_cheat_toggle(int i) {
     cheat_t *c = &g_cheat[i];
     if (!c->master && !c->broken && !c->dead && !c->label) {
         int now = !c->on;
-        if (now && g_safe) { g_safe = 0; states_load(); }   // the player turns a cheat on in safe mode: the saved toggles come back first
+        int left_safe = 0;
+        if (now && g_safe) { g_safe = 0; states_load(); left_safe = 1; }   // the player turns a cheat on in safe mode: the saved toggles come back first
         c->on = (uint8_t)now;
         c->restore_once = 0;   // the player's own choice: a pending one-pass restore no longer applies
         if (now) c->nd_have = 0;
@@ -2114,6 +2119,7 @@ void dm_cheat_toggle(int i) {
             if (!c->pair_off) { if (!p->broken && !p->dead) { p->on = (uint8_t)!now; p->restore_once = (uint8_t)!now; } }
             else if (now) p->on = 0;
         }
+        if (left_safe) report_build();
         states_save();
     }
     pthread_mutex_unlock(&g_lock);

@@ -308,6 +308,7 @@ struct BeamIOSConsoleRootView: View {
             hasLoadedInitialLibrary = true
             syncSelectedGameFromStorage()
             didInitialDeckSync = true
+            consumeReturnToOverviewIfNeeded()
             refreshPendingRefreshState()
             refreshCrashNotice()
             refreshTVState()
@@ -369,6 +370,8 @@ struct BeamIOSConsoleRootView: View {
                 ConsoleSocialManager.shared.setPresence(.online, titleID: nil, gameName: nil)
                 Task {
                     await library.reload(force: false)
+                    hasLoadedInitialLibrary = true
+                    consumeReturnToOverviewIfNeeded()
                     refreshPendingRefreshState()
                     refreshCrashNotice()
                     refreshTVState()
@@ -414,6 +417,7 @@ struct BeamIOSConsoleRootView: View {
     }
 
     private func consumeReturnToOverviewIfNeeded() {
+        guard hasLoadedInitialLibrary else { return }
         let ud = UserDefaults.standard
         if ud.bool(forKey: "nx18.beam.returnToOverview") {
             ud.removeObject(forKey: "nx18.beam.returnToOverview")
@@ -425,6 +429,9 @@ struct BeamIOSConsoleRootView: View {
 
     private func releaseAllUIResourcesForGameplay() {
         beamLink.teardownForGameplay()
+        if ConsoleVoicePartyManager.shared.isInParty {
+            ConsoleVoicePartyManager.shared.leaveParty()
+        }
         ConsoleSocialManager.shared.setGameplayMode(true)
         ConsoleImageCache.invalidate()
         VirtualCartDesignStore.purgeMemoryCache()
@@ -954,7 +961,11 @@ struct BeamIOSConsoleRootView: View {
     }
 
     private func handleEmptyDeckPad(_ action: BeamPadAction) {
-        guard cartridgeGames.isEmpty && !showSettingsSheet && !showFriendsSheet && !showBuildImportSheet && !showStreamSheet && !showAlbumSheet && !showQuickHubSheet else { return }
+        guard cartridgeGames.isEmpty
+            && !showSettingsSheet && !showFriendsSheet && !showBuildImportSheet
+            && !showStreamSheet && !showAlbumSheet && !showQuickHubSheet
+            && !showWelcomeCover && !showOnboardingCloudPicker && !showOnboardingCartFolderPicker
+            && pendingPairPrompt == nil && router.alertMessage == nil else { return }
         let order = emptyFocusOrder
         let cur = order.firstIndex(of: emptyFocusID) ?? 0
         switch action {
@@ -1109,7 +1120,8 @@ struct BeamIOSConsoleRootView: View {
                                 detail: signingEnv.primaryDirectSideloader.map { "\($0.displayName) detected" }
                                     ?? (packaging.hasP12 ? "Certificate ready" : "Optional .p12 or SideStore refresh"),
                                 done: packaging.hasP12 || signingEnv.primaryDirectSideloader != nil,
-                                buttonTitle: "Configure"
+                                buttonTitle: "Configure",
+                                focused: emptyPadActive && emptyFocusID == "step.signing"
                             ) {
                                 showSettingsSheet = true
                             }
@@ -1120,7 +1132,8 @@ struct BeamIOSConsoleRootView: View {
                                 title: "NX 18 Cloud Folder",
                                 detail: cloudLinked ? "Synced with iCloud Drive" : "Share profile, saves & PSO caches",
                                 done: cloudLinked,
-                                buttonTitle: cloudLinked ? "Connected" : "Connect…"
+                                buttonTitle: cloudLinked ? "Connected" : "Connect…",
+                                focused: emptyPadActive && emptyFocusID == "step.cloud"
                             ) {
                                 showOnboardingCloudPicker = true
                             }
@@ -1130,7 +1143,8 @@ struct BeamIOSConsoleRootView: View {
                                 title: "External Cart Folder",
                                 detail: "Auto-discover .nx carts on USB/SSD",
                                 done: !ExternalCartFolderStore.load(gamesRoot: library.gamesRootURL).isEmpty,
-                                buttonTitle: "Attach…"
+                                buttonTitle: "Attach…",
+                                focused: emptyPadActive && emptyFocusID == "step.external"
                             ) {
                                 showOnboardingCartFolderPicker = true
                             }
@@ -1213,6 +1227,7 @@ struct BeamIOSConsoleRootView: View {
         detail: String,
         done: Bool,
         buttonTitle: String,
+        focused: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 12) {
@@ -1252,6 +1267,7 @@ struct BeamIOSConsoleRootView: View {
         .padding(.vertical, 10)
         .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.black.opacity(0.24)))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.white.opacity(0.1), lineWidth: 1))
+        .beamControllerFocus(focused, cornerRadius: 16)
     }
 
     private var tvDimmedOverlay: some View {

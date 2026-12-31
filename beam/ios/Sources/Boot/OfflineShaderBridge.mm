@@ -486,10 +486,19 @@ PyObject *py_zstd_stream_decompress(PyObject * /*self*/, PyObject *args) {
     PyObject *res_bytes = PyBytes_FromStringAndSize(reinterpret_cast<const char *>(out_buf), static_cast<Py_ssize_t>(out_len));
     free(out_buf);
     if (!res_bytes) return nullptr;
+    PyObject *eof_obj = PyBool_FromLong(eof);
+    PyObject *needs_obj = PyBool_FromLong(needs_input);
     PyObject *tup = PyTuple_New(3);
+    if (!tup || !eof_obj || !needs_obj) {
+        Py_DECREF(res_bytes);
+        Py_XDECREF(eof_obj);
+        Py_XDECREF(needs_obj);
+        Py_XDECREF(tup);
+        return nullptr;
+    }
     PyTuple_SET_ITEM(tup, 0, res_bytes);
-    PyTuple_SET_ITEM(tup, 1, PyBool_FromLong(eof));
-    PyTuple_SET_ITEM(tup, 2, PyBool_FromLong(needs_input));
+    PyTuple_SET_ITEM(tup, 1, eof_obj);
+    PyTuple_SET_ITEM(tup, 2, needs_obj);
     return tup;
 }
 
@@ -510,8 +519,15 @@ PyObject *py_yaz0_decompress(PyObject * /*self*/, PyObject *args) {
         Py_DECREF(out_obj);
         return Py_BuildValue("(iy)", rc, "");
     }
+    PyObject *rc_obj = PyLong_FromLong(0);
     PyObject *res = PyTuple_New(2);
-    PyTuple_SET_ITEM(res, 0, PyLong_FromLong(0));
+    if (!res || !rc_obj) {
+        Py_DECREF(out_obj);
+        Py_XDECREF(rc_obj);
+        Py_XDECREF(res);
+        return nullptr;
+    }
+    PyTuple_SET_ITEM(res, 0, rc_obj);
     PyTuple_SET_ITEM(res, 1, out_obj);
     return res;
 }
@@ -532,10 +548,20 @@ PyObject *py_lzham_decompress(PyObject * /*self*/, PyObject *args) {
     );
     PyBuffer_Release(&src);
     if (rc == 3 && got < out_len) {
-        _PyBytes_Resize(&out_obj, static_cast<Py_ssize_t>(got));
+        if (_PyBytes_Resize(&out_obj, static_cast<Py_ssize_t>(got)) != 0 || !out_obj) {
+            Py_XDECREF(out_obj);
+            return nullptr;
+        }
     }
+    PyObject *rc_obj = PyLong_FromLong(rc);
     PyObject *res = PyTuple_New(2);
-    PyTuple_SET_ITEM(res, 0, PyLong_FromLong(rc));
+    if (!res || !rc_obj) {
+        Py_DECREF(out_obj);
+        Py_XDECREF(rc_obj);
+        Py_XDECREF(res);
+        return nullptr;
+    }
+    PyTuple_SET_ITEM(res, 0, rc_obj);
     PyTuple_SET_ITEM(res, 1, out_obj);
     return res;
 }

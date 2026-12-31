@@ -577,11 +577,15 @@ int nx18_lzma_raw_decompress_alloc(const uint8_t *src, size_t src_len,
             }
         }
         if (rc.corrupt) {
-            if (max_output > 0 && di == max_output) break;
             free(lit); free(dst);
             set_err(err_buf, err_cap, "lzma: truncated input");
             return -1;
         }
+    }
+    if (rc.corrupt) {
+        free(lit); free(dst);
+        set_err(err_buf, err_cap, "lzma: truncated input");
+        return -1;
     }
     free(lit);
     *out_buf = dst;
@@ -620,18 +624,21 @@ int nx18_lzo1x_decompress_safe(const uint8_t *src, size_t src_len,
             if (ip >= ip_end) return -4;
             t += 15u + *ip++;
         }
-        if ((size_t)(op_end - op) < t + 3 || (size_t)(ip_end - ip) < t + 3) return -4;
+        if (t > (size_t)(op_end - op) || (size_t)(op_end - op) - t < 3 ||
+            t > (size_t)(ip_end - ip) || (size_t)(ip_end - ip) - t < 3) return -4;
         memcpy(op, ip, t + 3); op += t + 3; ip += t + 3;
 
     first_literal_run:
         if (ip >= ip_end) return -4;
         t = *ip++;
         if (t >= 16) goto match;
-        const uint8_t *m_pos = op - (1u + 0x0800u) - (t >> 2);
         if (ip >= ip_end) return -4;
-        m_pos -= ((size_t)(*ip++) << 2);
-        if (m_pos < dst || (size_t)(op_end - op) < 3) return -4;
-        *op++ = *m_pos++; *op++ = *m_pos++; *op++ = *m_pos++;
+        {
+            size_t off = (1u + 0x0800u) + (t >> 2) + ((size_t)(*ip++) << 2);
+            if (off > (size_t)(op - dst) || (size_t)(op_end - op) < 3) return -4;
+            const uint8_t *m_pos = op - off;
+            *op++ = *m_pos++; *op++ = *m_pos++; *op++ = *m_pos++;
+        }
         goto match_done;
 
     match:
@@ -639,8 +646,10 @@ int nx18_lzo1x_decompress_safe(const uint8_t *src, size_t src_len,
             const uint8_t *m_pos;
             if (t >= 64) {
                 if (ip >= ip_end) return -4;
-                m_pos = op - 1 - ((t >> 2) & 7) - ((size_t)(*ip++) << 3);
+                size_t off = 1u + ((t >> 2) & 7u) + ((size_t)(*ip++) << 3);
                 t = (t >> 5) - 1;
+                if (off > (size_t)(op - dst)) return -4;
+                m_pos = op - off;
                 goto copy_match;
             } else if (t >= 32) {
                 t &= 31;
@@ -650,10 +659,12 @@ int nx18_lzo1x_decompress_safe(const uint8_t *src, size_t src_len,
                     t += 31u + *ip++;
                 }
                 if (ip_end - ip < 2) return -4;
-                m_pos = op - 1 - ((size_t)ip[0] >> 2) - ((size_t)ip[1] << 6);
+                size_t off = 1u + ((size_t)ip[0] >> 2) + ((size_t)ip[1] << 6);
                 ip += 2;
+                if (off > (size_t)(op - dst)) return -4;
+                m_pos = op - off;
             } else if (t >= 16) {
-                m_pos = op - ((t & 8) << 11);
+                size_t off = (t & 8u) << 11;
                 t &= 7;
                 if (t == 0) {
                     while (ip < ip_end && *ip == 0) { t += 255; ip++; }
@@ -661,25 +672,28 @@ int nx18_lzo1x_decompress_safe(const uint8_t *src, size_t src_len,
                     t += 7u + *ip++;
                 }
                 if (ip_end - ip < 2) return -4;
-                m_pos -= ((size_t)ip[0] >> 2) + ((size_t)ip[1] << 6);
+                off += ((size_t)ip[0] >> 2) + ((size_t)ip[1] << 6);
                 ip += 2;
-                if (m_pos == op) {
+                if (off == 0) {
                     *out_len = (size_t)(op - dst);
                     return ip == ip_end ? 0 : -8;
                 }
-                m_pos -= 0x4000;
+                off += 0x4000u;
+                if (off > (size_t)(op - dst)) return -4;
+                m_pos = op - off;
             } else {
                 if (ip >= ip_end) return -4;
-                m_pos = op - 1 - (t >> 2) - ((size_t)(*ip++) << 2);
-                if (m_pos < dst || (size_t)(op_end - op) < 2) return -4;
+                size_t off = 1u + (t >> 2) + ((size_t)(*ip++) << 2);
+                if (off > (size_t)(op - dst) || (size_t)(op_end - op) < 2) return -4;
+                m_pos = op - off;
                 *op++ = *m_pos++; *op++ = *m_pos++;
                 goto match_done;
             }
         copy_match:
-            if (m_pos < dst || (size_t)(op_end - op) < t + 2) return -4;
+            if (t > (size_t)(op_end - op) || (size_t)(op_end - op) - t < 2) return -4;
             for (size_t k = 0; k < t + 2; k++) *op++ = *m_pos++;
         match_done:
-            if (ip == src) return -4;
+            if (ip - src < 2) return -4;
             t = ip[-2] & 3;
             if (t == 0) break;
         match_next:
@@ -741,9 +755,10 @@ int nx18_zstd_decompress_alloc(const uint8_t *src, size_t src_len,
     ZSTD_DCtx *dctx = ZSTD_createDCtx();
     if (!dctx) { set_err(err_buf, err_cap, "zstd: createDCtx failed"); return -1; }
 
+    const size_t hard_cap = max_output > 0 ? max_output : (512u * 1024u * 1024u);
     unsigned long long fcs = ZSTD_getFrameContentSize(src, src_len);
     if (fcs != ZSTD_CONTENTSIZE_UNKNOWN && fcs != ZSTD_CONTENTSIZE_ERROR) {
-        if (max_output > 0 && fcs > max_output) {
+        if (fcs > hard_cap) {
             ZSTD_freeDCtx(dctx);
             set_err(err_buf, err_cap, "zstd: content size exceeds limit");
             return -1;
@@ -779,7 +794,7 @@ int nx18_zstd_decompress_alloc(const uint8_t *src, size_t src_len,
     }
     size_t cap = src_len <= SIZE_MAX / 4 ? src_len * 4 : SIZE_MAX;
     if (cap < 65536u) cap = 65536u;
-    if (max_output > 0 && cap > max_output) cap = max_output;
+    if (cap > hard_cap) cap = hard_cap;
     uint8_t *buf = (uint8_t *)malloc(cap);
     if (!buf) { ZSTD_freeDCtx(dctx); set_err(err_buf, err_cap, "zstd: OOM"); return -1; }
 
@@ -787,13 +802,13 @@ int nx18_zstd_decompress_alloc(const uint8_t *src, size_t src_len,
     size_t total = 0;
     for (;;) {
         if (total == cap) {
-            if (max_output > 0 && cap >= max_output) {
+            if (cap >= hard_cap) {
                 free(buf); ZSTD_freeDCtx(dctx);
                 set_err(err_buf, err_cap, "zstd: output exceeds limit");
                 return -1;
             }
             size_t next = cap <= SIZE_MAX / 2 ? cap * 2 : SIZE_MAX;
-            if (max_output > 0 && next > max_output) next = max_output;
+            if (next > hard_cap) next = hard_cap;
             uint8_t *tmp = (uint8_t *)realloc(buf, next);
             if (!tmp) { free(buf); ZSTD_freeDCtx(dctx); set_err(err_buf, err_cap, "zstd: OOM"); return -1; }
             buf = tmp;

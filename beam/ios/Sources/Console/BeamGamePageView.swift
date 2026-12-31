@@ -67,6 +67,7 @@ final class BeamDeckStore {
     @ObservationIgnored private var cache: [String: BeamGamePageState] = [:]
     @ObservationIgnored private var generations: [String: Int] = [:]
     @ObservationIgnored private var sharedByTitle: [String: LauncherShared] = [:]
+    @ObservationIgnored private var diskStampByTitle: [String: String] = [:]
     @ObservationIgnored private var inFlightSelfHeal: Set<String> = []
     private(set) var revision: Int = 0
 
@@ -95,6 +96,7 @@ final class BeamDeckStore {
         cache.removeValue(forKey: tid)
         generations.removeValue(forKey: tid)
         sharedByTitle.removeValue(forKey: tid)
+        diskStampByTitle.removeValue(forKey: tid)
         revision += 1
     }
 
@@ -109,12 +111,16 @@ final class BeamDeckStore {
         for key in Array(sharedByTitle.keys) where !upper.contains(key) {
             sharedByTitle.removeValue(forKey: key)
         }
+        for key in Array(diskStampByTitle.keys) where !upper.contains(key) {
+            diskStampByTitle.removeValue(forKey: key)
+        }
     }
 
     func purgeAllForGameplay() {
         cache.removeAll()
         generations.removeAll()
         sharedByTitle.removeAll()
+        diskStampByTitle.removeAll()
         inFlightSelfHeal.removeAll()
         revision += 1
     }
@@ -166,6 +172,9 @@ final class BeamDeckStore {
         }.value
 
         inFlightSelfHeal.remove(tid)
+        diskStampByTitle[tid] = await Task.detached(priority: .utility) {
+            Self.computeDiskStamp(gameDir: gameDir)
+        }.value
         let refreshedSig = signature(for: game)
         let nextGen = (generations[tid] ?? 0) + 1
         generations[tid] = nextGen
@@ -185,28 +194,51 @@ final class BeamDeckStore {
         revision += 1
     }
 
-    private func signature(for game: ConsoleGameItem) -> String {
-        let dirPath = game.directoryURL?.path ?? ""
-        let ver = game.nxActiveVersion.map(String.init) ?? game.version
+    func refreshDiskStampIfNeeded(for game: ConsoleGameItem) async {
+        let tid = game.titleID.uppercased()
+        let dir = game.directoryURL
+        let stamp = await Task.detached(priority: .utility) {
+            Self.computeDiskStamp(gameDir: dir)
+        }.value
+        guard !Task.isCancelled else { return }
+        if let previous = diskStampByTitle[tid] {
+            if previous != stamp {
+                diskStampByTitle[tid] = stamp
+                invalidate(titleID: tid)
+            }
+        } else {
+            diskStampByTitle[tid] = stamp
+        }
+    }
+
+    nonisolated private static func computeDiskStamp(gameDir: URL?) -> String {
+        guard let gameDir else { return "0:0|" }
+        let fm = FileManager.default
+        let launcherURL = gameDir.appending(path: "dm/launcher.json")
         let launcherStamp: String = {
-            guard let dm = game.directoryURL?.appending(path: "dm/launcher.json"),
-                  let attrs = try? FileManager.default.attributesOfItem(atPath: dm.path) else { return "0:0" }
+            guard let attrs = try? fm.attributesOfItem(atPath: launcherURL.path) else { return "0:0" }
             let mtimeMs = Int((((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0) * 1000.0).rounded())
             let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
             return "\(mtimeMs):\(size)"
         }()
-        let mediaStamps: String = {
-            guard let dmDir = game.directoryURL?.appending(path: "dm", directoryHint: .isDirectory) else { return "" }
-            let files = ["art.jpg", "art.png", "art_video.mp4", "art_video.mov", "art.mp4", "logo.png", "icon.jpg", "icon.png", "icon.jpeg", "cart_design.json", "cart_label.jpg", "cart_banner.png"]
-            return files.map { name in
-                let url = dmDir.appending(path: name)
-                guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return "0" }
-                let mtimeMs = Int((((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0) * 1000.0).rounded())
-                let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-                return "\(mtimeMs):\(size)"
-            }.joined(separator: ",")
-        }()
-        return "\(game.titleID)|\(game.name)|\(ver)|\(game.buildID)|\(dirPath)|\(launcherStamp)|\(mediaStamps)"
+        let dmDir = gameDir.appending(path: "dm", directoryHint: .isDirectory)
+        let files = ["art.jpg", "art.png", "art_video.mp4", "art_video.mov", "art.mp4", "logo.png", "icon.jpg", "icon.png", "icon.jpeg", "cart_design.json", "cart_label.jpg", "cart_banner.png"]
+        let mediaStamps = files.map { name in
+            let url = dmDir.appending(path: name)
+            guard let attrs = try? fm.attributesOfItem(atPath: url.path) else { return "0" }
+            let mtimeMs = Int((((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0) * 1000.0).rounded())
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            return "\(mtimeMs):\(size)"
+        }.joined(separator: ",")
+        return "\(launcherStamp)|\(mediaStamps)"
+    }
+
+    private func signature(for game: ConsoleGameItem) -> String {
+        let tid = game.titleID.uppercased()
+        let dirPath = game.directoryURL?.path ?? ""
+        let ver = game.nxActiveVersion.map(String.init) ?? game.version
+        let diskStamp = diskStampByTitle[tid] ?? ""
+        return "\(game.titleID)|\(game.name)|\(ver)|\(game.buildID)|\(dirPath)|\(diskStamp)"
     }
 
     private func buildState(
@@ -369,6 +401,8 @@ struct BeamGamePageView: View {
     @State private var mediaError: String?
     @State private var isSyncingDesign: Bool = false
     @State private var designSyncNotice: String?
+    @State private var cachedDesign: VirtualCartDesign?
+    @State private var cachedCustomMedia: Set<BeamCartMediaKind> = []
 
     var body: some View {
         let rev = deckStore.revision
@@ -421,11 +455,24 @@ struct BeamGamePageView: View {
 
         launcherView
         .id("\(game.id)-g\(state.generation)")
-        .task(id: "\(game.id)|\(rev)") {
+        .task(id: "\(game.id)|\(rev)|\(cartDesignRevision)") {
             if state.isSelfHealing {
                 await deckStore.healIfNeeded(for: game)
             }
+            await deckStore.refreshDiskStampIfNeeded(for: game)
             await ConsoleMultiplayerCapability.shared.ensureProbed(for: game)
+            let dir = resolvedGameDir(state: state)
+            let tid = game.titleID
+            let isSw2 = game.isSwitch2
+            let (loadedDesign, loadedCustom) = await Task.detached(priority: .utility) { () -> (VirtualCartDesign, Set<BeamCartMediaKind>) in
+                let design = VirtualCartDesignStore.load(gameDir: dir, titleID: tid, isSwitch2: isSw2)
+                let allKinds: [BeamCartMediaKind] = [.heroArt, .heroVideo, .logo, .gameIcon]
+                let custom = Set(allKinds.filter { VirtualCartDesignStore.hasCustomFile($0, in: dir) })
+                return (design, custom)
+            }.value
+            guard !Task.isCancelled else { return }
+            cachedDesign = loadedDesign
+            cachedCustomMedia = loadedCustom
         }
         .onAppear {
             if isActivePage {
@@ -619,13 +666,13 @@ struct BeamGamePageView: View {
     }
 
     private func handleCartDrawerPad(_ event: LauncherPadEvent, state: BeamGamePageState) -> Bool {
-        let maxIdx = beamLink != nil ? 4 : 3
+        let designIdx = beamLink != nil ? 5 : 4
         switch event {
         case .up:
             cartDrawerFocusIdx = max(0, cartDrawerFocusIdx - 1)
             return true
         case .down:
-            cartDrawerFocusIdx = min(maxIdx, cartDrawerFocusIdx + 1)
+            cartDrawerFocusIdx = min(designIdx, cartDrawerFocusIdx + 1)
             return true
         case .a:
             switch cartDrawerFocusIdx {
@@ -633,10 +680,12 @@ struct BeamGamePageView: View {
             case 1: if game.installKind == .cartridge, game.directoryURL != nil { showSaveSnapshotsSheet = true }
             case 2: if game.installKind == .cartridge, game.directoryURL != nil { showDiagnosticsSheet = true }
             case 3: showRemoveConfirm = true
-            case 4:
+            case 4 where beamLink != nil:
                 if let beamLink, beamLink.isPaired, !isSyncingDesign {
                     syncDesignFromMac(beamLink: beamLink, gameDir: resolvedGameDir(state: state))
                 }
+            case designIdx:
+                showCartDesigner = true
             default: break
             }
             return true
@@ -647,8 +696,7 @@ struct BeamGamePageView: View {
 
     @ViewBuilder
     private func cartridgeManagementDrawerSection(state: BeamGamePageState) -> some View {
-        let design = VirtualCartDesignStore.load(
-            gameDir: game.directoryURL,
+        let design = cachedDesign ?? VirtualCartDesign.defaultDesign(
             titleID: game.titleID,
             isSwitch2: game.isSwitch2
         )
@@ -986,7 +1034,7 @@ struct BeamGamePageView: View {
                     title: "Design Virtual Cart…",
                     subtitle: "Custom shell color, banner, cart art, framing & code",
                     destructive: false,
-                    focused: false,
+                    focused: cartDrawerFocusIdx == (beamLink != nil ? 5 : 4),
                     enabled: true
                 ) {
                     showCartDesigner = true
@@ -1135,7 +1183,7 @@ struct BeamGamePageView: View {
     @ViewBuilder
     private func mediaRow(_ kind: BeamCartMediaKind, isSet: Bool, state: BeamGamePageState) -> some View {
         let dir = resolvedGameDir(state: state)
-        let hasOverride = VirtualCartDesignStore.hasCustomFile(kind, in: dir)
+        let hasOverride = cachedCustomMedia.contains(kind)
         let isBusy = importingMediaKind == kind
         HStack(spacing: 10) {
             mediaRowThumbnail(kind, state: state)
@@ -1151,6 +1199,7 @@ struct BeamGamePageView: View {
             if hasOverride && !isBusy {
                 Button {
                     VirtualCartDesignStore.clearMedia(kind, in: dir)
+                    cachedCustomMedia.remove(kind)
                     deckStore.invalidate(titleID: game.titleID)
                     cartDesignRevision += 1
                     Task { await library.reload() }

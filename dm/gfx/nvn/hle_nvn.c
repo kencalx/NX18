@@ -1049,7 +1049,7 @@ void nvn_ft_poll(void) {
     if (!DM_GAME_TEX_DIRTY_UPLOAD) return;
     pthread_mutex_lock(&g_ft_poll_mu);
     static uint64_t gen; static size_t cur, left;
-    static struct { tex_t t; size_t at; int how; nvn_dirty_hold wp; } *hit; static size_t chit; size_t nhit = 0;
+    static struct { tex_t t; uint64_t size; size_t at; int how; nvn_dirty_hold wp; } *hit; static size_t chit; size_t nhit = 0;
     uint64_t now = nvn_dirty_now(), scanned = 0;
     pthread_mutex_lock(&g_ft_mu);
     if (now != gen) { gen = now; left = g_nft; }   // guest memory changed: every entry gets one more look
@@ -1061,7 +1061,7 @@ void nvn_ft_poll(void) {
         if (g_ft[cur].edge_poll) did_edge = 1;
         if (ft_written(&g_ft[cur])) {   // writes beside it only (its edge pages, its bytes there unchanged) restamp it and are no hit
             if (nhit == chit && !(hit = realloc(hit, (chit = chit ? 2 * chit : 64) * sizeof *hit))) die("nvn_ft_poll allocation failed");
-            hit[nhit].t = g_ft[cur].t; hit[nhit++].at = cur;
+            hit[nhit].t = g_ft[cur].t; hit[nhit].size = g_ft[cur].size; hit[nhit].wp = (nvn_dirty_hold){0}; hit[nhit++].at = cur;
         }
         cur++;
     }
@@ -1072,14 +1072,14 @@ void nvn_ft_poll(void) {
             scanned += g_ft[i].size;
             if (ft_written(&g_ft[i])) {
                 if (nhit == chit && !(hit = realloc(hit, (chit = chit ? 2 * chit : 64) * sizeof *hit))) die("nvn_ft_poll allocation failed");
-                hit[nhit].t = g_ft[i].t; hit[nhit++].at = i;
+                hit[nhit].t = g_ft[i].t; hit[nhit].size = g_ft[i].size; hit[nhit].wp = (nvn_dirty_hold){0}; hit[nhit++].at = i;
             }
         }
     }
     pthread_mutex_unlock(&g_ft_mu);
     if (!nhit) { pthread_mutex_unlock(&g_ft_poll_mu); return; }
     uint64_t st = nvn_dirty_now();
-    for (size_t i = 0; i < nhit; i++) nvn_dirty_hold_protect(hit[i].t.mem, hit[i].t.L.size, NVN_WP_FT, &hit[i].wp);
+    for (size_t i = 0; i < nhit; i++) nvn_dirty_hold_protect(hit[i].t.mem, hit[i].size, NVN_WP_FT, &hit[i].wp);
     static uint64_t up, kept;
     for (size_t i = 0; i < nhit; i++) {   // outside g_ft_mu: the question takes the serial table's and the storage spans' locks
         const tex_t *t = &hit[i].t;

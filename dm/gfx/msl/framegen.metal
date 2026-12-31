@@ -1650,13 +1650,13 @@ kernel void fg_mpp_flow_l1(
     return;
   }
 
-  // Threadgroup SRAM receptive-field pyramid (~14.3 KB; X width & Y height padded to 16 so execution_simdgroups<4>
-  // MPPTensorOpsConvolution2d dest/source tensors never overread past row 11 on Apple Silicon Metal 4.1).
+  // Threadgroup SRAM receptive-field pyramid (~19.1 KB; padded for 8-row MPPTensorOpsConvolution2d tile loads
+  // matching present.metal so execution_simdgroups<4> never overreads past in_tg / h1_tg / h2_tg on Metal 4.1).
   threadgroup half tg_luma[16][16];
   threadgroup half2 tg_bm[8][8];
-  threadgroup half in_tg[15 * 16 * 6];
+  threadgroup half in_tg[18 * 16 * 6];
   threadgroup half h1_tg[16 * 16 * 16];
-  threadgroup half h2_tg[8 * 8 * 16];
+  threadgroup half h2_tg[12 * 16 * 16];
   threadgroup half tg_c1b[16];
   threadgroup half tg_head_w[67];
   threadgroup float2 tg_vml[64];
@@ -1724,9 +1724,9 @@ kernel void fg_mpp_flow_l1(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // 2. Pack exact 6-channel NHWC input [14x16x6] (valid cols 0..13 cover [tx0-3..tx0+10] x [ty0-3..ty0+10])
-  //    with exact 0.0h zero-padding outside [0, w1) x [0, h1), cols 14..15, and guard row 14
+  //    with exact 0.0h zero-padding outside [0, w1) x [0, h1), cols 14..15, and guard rows 14..17
   float2 inv_sz = float2(1.0f / float(p.w1), 1.0f / float(p.h1));
-  for (uint idx = li; idx < 15u * 16u; idx += 128u) {
+  for (uint idx = li; idx < 18u * 16u; idx += 128u) {
     uint ly = idx >> 4u;
     uint lx = idx & 15u;
     int gx = tx0 - 3 + int(lx);

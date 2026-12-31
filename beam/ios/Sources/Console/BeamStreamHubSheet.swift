@@ -203,10 +203,11 @@ struct BeamStreamHubSheet: View {
     }
 
     private func handlePad(_ action: BeamPadAction) {
+        guard activeStreamLaunch == nil else { return }
         let games = streamableGames
         switch action {
         case .cancel:
-            if activeStreamLaunch == nil { dismiss() }
+            dismiss()
         case .up, .left:
             guard !games.isEmpty else { return }
             padActive = true

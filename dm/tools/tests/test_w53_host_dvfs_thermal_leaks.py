@@ -183,7 +183,7 @@ class TestW53StaticInvariants(unittest.TestCase):
         svc = HLE_SVC_C.read_text(encoding="utf-8")
         self.assertIn("extern int dm_sme2_try_enter(void) __attribute__((weak));", svc)
         self.assertIn("extern void dm_sme2_leave(void) __attribute__((weak));", svc)
-        self.assertIn("extern void dm_ssve_zero_sparse(void *p, size_t n) __attribute__((weak));", svc)
+        self.assertIn("extern size_t dm_ssve_zero_sparse(void *p, size_t n) __attribute__((weak));", svc)
         m_gft = re.search(r"static void \*guest_file_thread\(.*?\n\}", svc, re.S)
         assert m_gft is not None
         self.assertIn("objc_autoreleasePoolPush()", m_gft.group(0))
@@ -765,9 +765,10 @@ int dm_sme2_try_enter(void) {
     return 1;
 }
 void dm_sme2_leave(void) { g_sme2_leaves++; }
-void dm_ssve_zero_sparse(void *p, size_t n) {
+size_t dm_ssve_zero_sparse(void *p, size_t n) {
     g_ssve_zeros++;
     memset(p, 0, n);
+    return n >> 12;
 }
 '''
         with tempfile.TemporaryDirectory() as td:

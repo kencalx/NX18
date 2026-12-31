@@ -83,7 +83,7 @@ targets:
         LSMinimumSystemVersion: "27.2"
         CFBundleURLTypes:
           - CFBundleURLName: org.nx18.beam
-            CFBundleURLSchemes: [nx18beam]
+            CFBundleURLSchemes: [nx18beam, nx18link]
         CFBundleDocumentTypes:   # a game's files dropped on the Dock icon: a NUP, an NX, or a folder of NSPs or a dump
           - CFBundleTypeName: NX 18 Virtual Cart
             CFBundleTypeRole: Viewer

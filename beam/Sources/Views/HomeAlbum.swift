@@ -12,20 +12,19 @@ import SwiftUI
     var isOpen: Bool { browser != nil }
     @ObservationIgnored weak var library: Library?
     @ObservationIgnored private var claimed: [ObjectIdentifier: (button: GCControllerButtonInput, state: GCControllerElement.SystemGestureState)] = [:]
-    @ObservationIgnored private var titles: [UUID: String] = [:]
 
     /// `only`: one game's captures (Home's Captures action), else every game's
     func open(only: UUID? = nil) {
         guard browser == nil, let library else { return }
         let games = library.games.filter { only == nil || $0.id == only }.compactMap { g in g.identity.map { (id: g.id, title: g.title, titleID: $0.titleId) } }
-        titles = Dictionary(games.map { ($0.id, $0.title) }, uniquingKeysWith: { a, _ in a })
         scope = only.flatMap { id in games.first { $0.id == id }?.title }
         let b = AlbumBrowser { Self.captures(games) }
         b.columns = 5
         b.onSetHeroVideo = { [weak self] item in
             guard let self, let lib = self.library else { return }
-            let gameTitle = self.title(of: item)
-            guard let g = lib.games.first(where: { $0.title == gameTitle || (only != nil && $0.id == only) }),
+            let targetID = self.gameID(of: item) ?? only
+            guard let targetID,
+                  let g = lib.games.first(where: { $0.id == targetID }),
                   let tid = g.identity?.titleId else {
                 b.message = "Could not find matching game for this recording."
                 return
@@ -51,6 +50,9 @@ import SwiftUI
     func toggleWithSound() { HomeSounds.play(isOpen ? .b : .a); toggle() }
     func title(of item: AlbumItem) -> String? {
         browser?.groups.first { $0.items.contains(item) }?.title
+    }
+    func gameID(of item: AlbumItem) -> UUID? {
+        browser?.groups.first { $0.items.contains(item) }.flatMap { UUID(uuidString: $0.id) }
     }
 
     /// Home's press, while the Album is open: true when the Album took it

@@ -452,6 +452,7 @@ enum MacVirtualCart3DBuilder {
     static func saveUSDZPanel(game: LibraryGame, design: VirtualCartDesign) {
         do {
             let tmp = try writeTempUSDZ(game: game, design: design)
+            defer { try? FileManager.default.removeItem(at: tmp) }
             let panel = NSSavePanel()
             panel.allowedContentTypes = [UTType(filenameExtension: "usdz") ?? .data]
             panel.nameFieldStringValue = "NX18-\(MacVirtualCartDesignStore.effectiveTitleID(for: game))-Cart.usdz"
@@ -468,8 +469,9 @@ enum MacVirtualCart3DBuilder {
 
     static func saveSnapshotPNGPanel(game: LibraryGame, design: VirtualCartDesign, angle: MacVirtualCart3DAngle = .hero) {
         do {
-            let (scene, pivot, _) = makeViewerScene(game: game, design: design)
+            let (scene, pivot, cameraNode) = makeViewerScene(game: game, design: design)
             pivot.eulerAngles = angle.euler
+            cameraNode.position.z = angle.cameraDistance
             let renderer = SCNRenderer(device: nil, options: nil)
             renderer.scene = scene
             let image = renderer.snapshot(atTime: 0, with: CGSize(width: 1200, height: 1200), antialiasingMode: .multisampling4X)
@@ -493,10 +495,6 @@ enum MacVirtualCart3DBuilder {
 }
 
 private extension NSColor {
-    func cartShiftedBrightness(by delta: CGFloat) -> NSColor {
-        shiftedBrightness(by: delta)
-    }
-
     func shiftedBrightness(by delta: CGFloat) -> NSColor {
         guard let rgb = usingColorSpace(.sRGB) else { return self }
         var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
@@ -585,6 +583,15 @@ struct MacVirtualCart3DView: NSViewRepresentable {
         }
     }
 
+    static func dismantleNSView(_ nsView: OrbitSCNView, coordinator: Coordinator) {
+        coordinator.textureUpdateTask?.cancel()
+        coordinator.textureUpdateTask = nil
+        coordinator.setSpinning(false)
+        coordinator.pivot?.removeAllActions()
+        nsView.coordinator = nil
+        nsView.scene = nil
+    }
+
     final class OrbitSCNView: SCNView {
         weak var coordinator: Coordinator?
         private var dragStart = NSPoint.zero
@@ -667,6 +674,7 @@ struct MacVirtualCart3DView: NSViewRepresentable {
         private var lastBackPlateKey: BackPlateKey?
         var lastPreset: MacVirtualCart3DAngle = .hero
         var lastAutoSpin: Bool = false
+        var textureUpdateTask: Task<Void, Never>?
         private let spinActionKey = "nx18.mac.cart.spin"
 
         private static func makeLabelKey(game: LibraryGame, design: VirtualCartDesign, revision: Int) -> LabelKey {
@@ -719,29 +727,38 @@ struct MacVirtualCart3DView: NSViewRepresentable {
             )
             if lastDesign?.shellColorHex != design.shellColorHex {
                 shellMat?.diffuse.contents = shellColor
-                recessMat?.diffuse.contents = shellColor.cartShiftedBrightness(by: -0.18)
-                ridgeMat?.diffuse.contents = shellColor.cartShiftedBrightness(by: 0.08)
+                recessMat?.diffuse.contents = shellColor.shiftedBrightness(by: -0.18)
+                ridgeMat?.diffuse.contents = shellColor.shiftedBrightness(by: 0.08)
             }
 
             let newLabelKey = Self.makeLabelKey(game: game, design: design, revision: revision)
-            if newLabelKey != lastLabelKey {
-                frontLabelMat?.diffuse.contents = MacVirtualCartDesignStore.renderLabelTexture(
-                    game: game,
-                    design: design,
-                    size: CGSize(width: 704, height: 992)
-                ) ?? shellColor
-                lastLabelKey = newLabelKey
-            }
-
             let newBackKey = Self.makeBackPlateKey(game: game, design: design)
-            if newBackKey != lastBackPlateKey {
-                backPlateMat?.diffuse.contents = MacVirtualCart3DBuilder.renderBackPlateTexture(
-                    shellColor: shellColor,
-                    code: newBackKey.code,
-                    titleID: newBackKey.titleID,
-                    isSwitch2: newBackKey.isSwitch2
-                )
-                lastBackPlateKey = newBackKey
+            let needsLabel = newLabelKey != lastLabelKey
+            let needsBack = newBackKey != lastBackPlateKey
+
+            if needsLabel || needsBack {
+                textureUpdateTask?.cancel()
+                textureUpdateTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(32))
+                    guard !Task.isCancelled, let self else { return }
+                    if needsLabel {
+                        self.frontLabelMat?.diffuse.contents = MacVirtualCartDesignStore.renderLabelTexture(
+                            game: game,
+                            design: design,
+                            size: CGSize(width: 704, height: 992)
+                        ) ?? shellColor
+                        self.lastLabelKey = newLabelKey
+                    }
+                    if needsBack {
+                        self.backPlateMat?.diffuse.contents = MacVirtualCart3DBuilder.renderBackPlateTexture(
+                            shellColor: shellColor,
+                            code: newBackKey.code,
+                            titleID: newBackKey.titleID,
+                            isSwitch2: newBackKey.isSwitch2
+                        )
+                        self.lastBackPlateKey = newBackKey
+                    }
+                }
             }
 
             lastDesign = design
@@ -807,9 +824,15 @@ struct MacVirtualCart3DShowcaseSheet: View {
     @State private var autoSpin: Bool = true
     @State private var quickLookURL: URL?
     @State private var errorMessage: String?
+    @State private var loadedDesign: VirtualCartDesign?
 
     private var design: VirtualCartDesign {
-        designOverride ?? MacVirtualCartDesignStore.load(for: game)
+        if let designOverride { return designOverride }
+        if let loadedDesign { return loadedDesign }
+        return .defaultDesign(
+            titleID: MacVirtualCartDesignStore.effectiveTitleID(for: game),
+            isSwitch2: MacVirtualCartDesignStore.isSwitch2(for: game)
+        )
     }
 
     var body: some View {
@@ -950,6 +973,16 @@ struct MacVirtualCart3DShowcaseSheet: View {
         }
         .frame(minWidth: 700, idealWidth: 760, minHeight: 560, idealHeight: 620)
         .quickLookPreview($quickLookURL)
+        .task(id: "\(game.id.uuidString)-\(revision)") {
+            guard designOverride == nil else { return }
+            let g = game
+            let fetched = await Task.detached(priority: .userInitiated) {
+                MacVirtualCartDesignStore.load(for: g)
+            }.value
+            if !Task.isCancelled {
+                loadedDesign = fetched
+            }
+        }
     }
 
     private func openQuickLook() {

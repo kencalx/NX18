@@ -14,11 +14,11 @@ struct X3ExpansionTests {
         return dir
     }
 
-    private func makeLibrary(folder: URL) -> Library {
-        let suite = "org.nx18.beam.x3.tests.\(UUID().uuidString)"
+    private func makeLibrary(folder: URL) -> (library: Library, suite: String) {
+        let suite = "org.nx18.beam.test.x3.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         let settings = BeamSettings(defaults: defaults)
-        return Library(settings: settings, folder: folder)
+        return (Library(settings: settings, folder: folder), suite)
     }
 
     private func statusCode(_ raw: Data) -> Int {
@@ -189,7 +189,8 @@ struct X3ExpansionTests {
             saveRootProvider: provider,
             saveSnapshotManager: snapMgr
         )
-        let lib = makeLibrary(folder: tmp)
+        let (lib, suite) = makeLibrary(folder: tmp)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
         let token = await pair(server)
 
         // Seed save data and fetch manifest + bundle.

@@ -19,6 +19,7 @@ use aaudio_out::NativeAAudio;
 use nx18_ray_core::tester_report;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 struct QueuedVideo {
@@ -41,6 +42,7 @@ struct StreamRuntime {
     video_q: Arc<Mutex<VecDeque<QueuedVideo>>>,
     audio_q: Arc<Mutex<VecDeque<QueuedAudio>>>,
     aaudio: Arc<Mutex<Option<NativeAAudio>>>,
+    audio_paused: Arc<AtomicBool>,
     haptics_q: Arc<Mutex<VecDeque<stream_proto::HapticsPacket>>>,
     error: Arc<Mutex<Option<String>>>,
     active_assigned_player: Mutex<u8>,
@@ -56,6 +58,7 @@ impl StreamRuntime {
             video_q: Arc::new(Mutex::new(VecDeque::with_capacity(16))),
             audio_q: Arc::new(Mutex::new(VecDeque::with_capacity(32))),
             aaudio: Arc::new(Mutex::new(None)),
+            audio_paused: Arc::new(AtomicBool::new(false)),
             haptics_q: Arc::new(Mutex::new(VecDeque::with_capacity(8))),
             error: Arc::new(Mutex::new(None)),
             active_assigned_player: Mutex::new(0),
@@ -461,7 +464,9 @@ fn start_stream_worker(
     if let Ok(mut g) = srt.aaudio.lock() {
         *g = aa_inst;
     }
+    srt.audio_paused.store(false, Ordering::Release);
     let aa = Arc::clone(&srt.aaudio);
+    let audio_paused = Arc::clone(&srt.audio_paused);
     let hq = Arc::clone(&srt.haptics_q);
     let err_slot = Arc::clone(&srt.error);
     let cfg = StreamSessionConfig {
@@ -469,7 +474,13 @@ fn start_stream_worker(
         udp_port: resp.udp_port,
         session_key_hex: resp.session_key_hex.clone(),
         initial_fps: resp.fps,
-        tunnel_host: if resp.used_remote_tunnel { Some("127.0.0.1".to_string()) } else { None },
+        tunnel_host: if resp.used_remote_tunnel {
+            Some("127.0.0.1".to_string())
+        } else if resp.tunnel_path.is_some() && resp.tunnel_port.is_some() {
+            Some(resp.connect_host.clone())
+        } else {
+            None
+        },
         tunnel_port: resp.tunnel_port,
         tunnel_path: resp.tunnel_path.clone(),
         tunnel_bearer_token: resp.tunnel_bearer_token.clone(),
@@ -509,6 +520,9 @@ fn start_stream_worker(
             }
         }
         StreamEvent::Audio(ap) => {
+            if audio_paused.load(Ordering::Acquire) {
+                return;
+            }
             let handled_native = aa
                 .lock()
                 .ok()
@@ -687,6 +701,48 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_isNativeAAudioActive(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_setNativeAudioActive(
+    _env: JNIEnv,
+    _cls: JClass,
+    active: jboolean,
+) -> jboolean {
+    let srt = stream_rt();
+    if active == 0 {
+        srt.audio_paused.store(true, Ordering::Release);
+        if let Ok(mut g) = srt.aaudio.lock() {
+            *g = None;
+        }
+        if let Ok(mut aq) = srt.audio_q.lock() {
+            aq.clear();
+        }
+        return 0;
+    }
+    srt.audio_paused.store(false, Ordering::Release);
+    if let Ok(mut g) = srt.aaudio.lock() {
+        if g.as_ref().map(|a| a.is_active()).unwrap_or(false) {
+            return 1;
+        }
+        *g = NativeAAudio::start();
+        if g.as_ref().map(|a| a.is_active()).unwrap_or(false) {
+            return 1;
+        }
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_nx18_ray_RayBridge_requestIdr(
+    _env: JNIEnv,
+    _cls: JClass,
+) {
+    if let Ok(guard) = stream_rt().worker.lock() {
+        if let Some(st) = guard.as_ref() {
+            st.request_idr();
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_nx18_ray_RayBridge_pollAudioPacket(
     env: JNIEnv,
     _cls: JClass,
@@ -837,6 +893,7 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_stopStreamSession(
             old.stop();
         }
     }
+    srt.audio_paused.store(false, Ordering::Release);
     if let Ok(mut g) = srt.aaudio.lock() {
         *g = None;
     }

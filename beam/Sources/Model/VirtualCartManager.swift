@@ -343,6 +343,7 @@ struct NXCartInspection: Codable, Sendable, Equatable {
     var uniqueBlocks: UInt64 = 0
     var totalLogicalBytes: UInt64 = 0
     var hasExtraFiles: Bool = false
+    var isNx18Sealed: Bool? = nil
     var playablePayload: NXPlayableManifest? = nil
     var programs: [NxProgramInfo]? = nil
     var hasSwitch2Edition: Bool? = nil
@@ -357,6 +358,7 @@ struct NXCartInspection: Codable, Sendable, Equatable {
         uniqueBlocks: UInt64 = 0,
         totalLogicalBytes: UInt64 = 0,
         hasExtraFiles: Bool = false,
+        isNx18Sealed: Bool? = nil,
         playablePayload: NXPlayableManifest? = nil,
         programs: [NxProgramInfo]? = nil,
         hasSwitch2Edition: Bool? = nil,
@@ -370,6 +372,7 @@ struct NXCartInspection: Codable, Sendable, Equatable {
         self.uniqueBlocks = uniqueBlocks
         self.totalLogicalBytes = totalLogicalBytes
         self.hasExtraFiles = hasExtraFiles
+        self.isNx18Sealed = isNx18Sealed
         self.playablePayload = playablePayload
         self.programs = programs
         self.hasSwitch2Edition = hasSwitch2Edition
@@ -386,6 +389,7 @@ struct NXCartInspection: Codable, Sendable, Equatable {
         uniqueBlocks = try c.decodeIfPresent(UInt64.self, forKey: .uniqueBlocks) ?? 0
         totalLogicalBytes = try c.decodeIfPresent(UInt64.self, forKey: .totalLogicalBytes) ?? 0
         hasExtraFiles = try c.decodeIfPresent(Bool.self, forKey: .hasExtraFiles) ?? false
+        isNx18Sealed = try c.decodeIfPresent(Bool.self, forKey: .isNx18Sealed)
         playablePayload = try c.decodeIfPresent(NXPlayableManifest.self, forKey: .playablePayload)
         programs = try c.decodeIfPresent([NxProgramInfo].self, forKey: .programs)
         hasSwitch2Edition = try c.decodeIfPresent(Bool.self, forKey: .hasSwitch2Edition)
@@ -609,6 +613,7 @@ enum VirtualCartUpgradeClassifier {
 
     @ObservationIgnored private var runningTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var batchTask: Task<Void, Never>?
+    @ObservationIgnored private var activeBatchGameID: UUID?
     @ObservationIgnored private var inspectionCacheKey: [UUID: String] = [:]
     @ObservationIgnored var nxFastOverride: URL?
 
@@ -879,7 +884,8 @@ enum VirtualCartUpgradeClassifier {
             return
         }
         let game = library.games.first(where: { $0.id == gameID })
-        let needsKeys = game?.identity?.needsKeys ?? (game?.identity?.kind == "nsp" || basePath.pathExtension.lowercased() == "nsp" || basePath.pathExtension.lowercased() == "xci" || basePath.pathExtension.lowercased() == "nsz")
+        let ext = basePath.pathExtension.lowercased()
+        let needsKeys = game?.identity?.needsKeys ?? (game?.identity?.kind == "nsp" || ext == "nsp" || ext == "xci" || ext == "nsz" || ext == "xcz")
         let keysURL = library.settings.keys.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
         if needsKeys && keysURL == nil {
             jobs[gameID] = .failed("Packing NSP or XCI files into a Virtual Cart needs your console's prod.keys once. Choose prod.keys in Settings.")
@@ -1097,9 +1103,13 @@ enum VirtualCartUpgradeClassifier {
         if let cached = inspections[gameID] {
             dispatch(cached)
         } else {
+            jobs[gameID] = .scanning
             let task = Task {
                 let insp = await self.inspect(game: game, checkout: library.settings.checkout, verifyIntegrity: false)
                 self.runningTasks[gameID] = nil
+                if case .scanning = self.jobs[gameID] {
+                    self.jobs[gameID] = nil
+                }
                 guard !Task.isCancelled else { return }
                 dispatch(insp)
             }
@@ -1530,13 +1540,47 @@ enum VirtualCartUpgradeClassifier {
     }
 
     /// Embeds a pure-descriptor PSO seed TSV into a sealed `.nx` Virtual Cart via `nx18-fast enrich-nx`.
-    func embedPSOSeed(nxURL: URL, psoURL: URL, checkout: NX18Checkout? = nil) async throws -> EnrichNxResult {
-        let resolvedCheckout = checkout ?? BeamSettings().checkout
+    /// When `gameID` and `library` are supplied, serializes against active cart jobs and gameplay and
+    /// reloads any mounted Mac `.app` so its `DMROMFSN` v4 stub tracks the incremented `.nx` generation.
+    func embedPSOSeed(
+        nxURL: URL,
+        psoURL: URL,
+        checkout: NX18Checkout? = nil,
+        gameID: UUID? = nil,
+        library: Library? = nil
+    ) async throws -> EnrichNxResult {
+        if let gameID {
+            guard jobs[gameID]?.isActive != true else {
+                throw NSError(domain: "VirtualCartPSOSeed", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "Another Virtual Cart operation is already running for this game."
+                ])
+            }
+            if let library {
+                guard checkNotPlaying(gameID: gameID, library: library) else {
+                    throw NSError(domain: "VirtualCartPSOSeed", code: 3, userInfo: [
+                        NSLocalizedDescriptionKey: Self.activeGameplayErrorMessage
+                    ])
+                }
+            }
+        }
+        let resolvedCheckout = checkout ?? library?.settings.checkout ?? BeamSettings().checkout
         guard let tool = nxFastURL(checkout: resolvedCheckout) else {
             throw NSError(domain: "VirtualCartPSOSeed", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "nx18-fast helper was not found in the NX 18 folder."
             ])
         }
+
+        let hadMountedMacApp = (gameID != nil && library != nil) ? (library!.macApp(gameID!) != nil) : false
+        var succeeded = false
+        if let gameID {
+            jobs[gameID] = .enriching(step: "Embedding PSO seed into \(nxURL.lastPathComponent)…", fraction: 0.25)
+        }
+        defer {
+            if let gameID, !succeeded, jobs[gameID]?.isActive == true {
+                jobs[gameID] = nil
+            }
+        }
+
         struct Spec: Encodable {
             let nx_path: String
             let pso_seed_tsv_path: String
@@ -1572,6 +1616,32 @@ enum VirtualCartUpgradeClassifier {
         }
 
         if let resultPayload, output.code == 0 {
+            if let gameID, let library {
+                var refreshedInsp: NXCartInspection?
+                if let updated = library.games.first(where: { $0.id == gameID }) {
+                    refreshedInsp = await inspect(game: updated, checkout: resolvedCheckout, verifyIntegrity: false, force: true)
+                    if hadMountedMacApp, !Task.isCancelled {
+                        let reloadVer = updated.lastBuild?.package ?? refreshedInsp?.playablePayload?.defaultVersion ?? updated.identity?.packs
+                        let reloaded = await runLoadCartOnMac(
+                            gameID: gameID,
+                            library: library,
+                            mountMode: .virtual,
+                            version: reloadVer,
+                            reportLoadedState: false
+                        )
+                        if reloaded == nil {
+                            throw NSError(domain: "VirtualCartPSOSeed", code: 4, userInfo: [
+                                NSLocalizedDescriptionKey: "Embedded PSO seed (Gen \(resultPayload.generation)), but reloading the mounted Mac app failed."
+                            ])
+                        }
+                    }
+                }
+                jobs[gameID] = .enriched(nxURL: nxURL)
+                library.bumpStatusRevision()
+            } else if let gameID {
+                jobs[gameID] = .enriched(nxURL: nxURL)
+            }
+            succeeded = true
             return resultPayload
         }
         let fallbackErr = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1892,7 +1962,7 @@ enum VirtualCartUpgradeClassifier {
                 }
 
                 if let i = library.games.firstIndex(where: { $0.id == gameID }) {
-                    library.games[i].lastBuild = .init(
+                    let macRec = LibraryGame.BuildRecord(
                         target: .mac,
                         date: .now,
                         ok: true,
@@ -1903,6 +1973,8 @@ enum VirtualCartUpgradeClassifier {
                         nx18: stamp,
                         languages: nil
                     )
+                    library.games[i].lastBuild = macRec
+                    library.games[i].lastMacBuild = macRec
                     if let icon = g.icon { library.games[i].builtIcon = icon }
                     library.save()
                     if let app = library.macApp(gameID) {
@@ -1964,12 +2036,14 @@ enum VirtualCartUpgradeClassifier {
                     st.isRunning = false
                     self.batchStatus = st
                 }
+                self.activeBatchGameID = nil
                 self.batchTask = nil
             }
 
             for (idx, gameID) in orderedIDs.enumerated() {
                 if Task.isCancelled { break }
                 guard let game = library.games.first(where: { $0.id == gameID }) else { continue }
+                self.activeBatchGameID = gameID
                 let outputURL = Self.defaultOutputURL(for: game)
                 batchStatus?.currentIndex = idx + 1
                 batchStatus?.currentTitle = game.title
@@ -2000,20 +2074,27 @@ enum VirtualCartUpgradeClassifier {
                     )
                     await runningTasks[gameID]?.value
                 } else {
-                    await runBuildPlayableCart(
-                        gameID: gameID,
-                        library: library,
-                        outputURL: outputURL,
-                        target: target,
-                        package: nil,
-                        compressZstd: compressZstd,
-                        switchSourceWhenDone: switchSourceWhenDone,
-                        basePath: nil,
-                        updatePaths: [],
-                        dlcPaths: [],
-                        useCustomSelection: false,
-                        cleanBuildFilesAfter: cleanBuildFilesAfter
-                    )
+                    let itemTask = Task {
+                        await self.runBuildPlayableCart(
+                            gameID: gameID,
+                            library: library,
+                            outputURL: outputURL,
+                            target: target,
+                            package: nil,
+                            compressZstd: compressZstd,
+                            switchSourceWhenDone: switchSourceWhenDone,
+                            basePath: nil,
+                            updatePaths: [],
+                            dlcPaths: [],
+                            useCustomSelection: false,
+                            cleanBuildFilesAfter: cleanBuildFilesAfter
+                        )
+                    }
+                    runningTasks[gameID] = itemTask
+                    await itemTask.value
+                    if runningTasks[gameID] == itemTask {
+                        runningTasks[gameID] = nil
+                    }
                 }
 
                 if Task.isCancelled { break }
@@ -2028,7 +2109,10 @@ enum VirtualCartUpgradeClassifier {
 
     func cancelBatch() {
         batchTask?.cancel()
-        for (_, task) in runningTasks { task.cancel() }
+        if let gid = activeBatchGameID {
+            runningTasks[gid]?.cancel()
+            activeBatchGameID = nil
+        }
         batchTask = nil
         if var st = batchStatus {
             st.isRunning = false
@@ -2233,51 +2317,9 @@ enum VirtualCartUpgradeClassifier {
     }
 
     private nonisolated static func runToolCapture(_ executable: URL, _ arguments: [String]) async throws -> CaptureOutput {
-        let p = Process()
-        p.executableURL = executable
-        p.arguments = arguments
-        p.environment = ScriptRunner.scriptEnvironment(ProcessInfo.processInfo.environment)
-        p.qualityOfService = .userInitiated
-        let out = Pipe(), err = Pipe()
-        p.standardOutput = out
-        p.standardError = err
-        p.standardInput = FileHandle.nullDevice
-        let box = ProcessBox(p)
-
-        let outReader = Task.detached { String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self) }
-        let errReader = Task.detached { String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self) }
-
-        let code: Int32
-        do {
-            code = try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (c: CheckedContinuation<Int32, any Error>) in
-                    p.terminationHandler = {
-                        BuildPriority.running.remove($0.processIdentifier)
-                        c.resume(returning: $0.terminationStatus)
-                    }
-                    do {
-                        if try box.start() {
-                            BuildPriority.started(p.processIdentifier)
-                        } else {
-                            p.terminationHandler = nil
-                            c.resume(throwing: CancellationError())
-                        }
-                    } catch {
-                        p.terminationHandler = nil
-                        c.resume(throwing: error)
-                    }
-                }
-            } onCancel: {
-                box.terminate()
-            }
-        } catch {
-            try? out.fileHandleForWriting.close()
-            try? err.fileHandleForWriting.close()
-            _ = await outReader.value
-            _ = await errReader.value
-            throw error
-        }
-        return CaptureOutput(code: code, stdout: await outReader.value, stderr: await errReader.value)
+        let env = ScriptRunner.scriptEnvironment(ProcessInfo.processInfo.environment)
+        let res = try await Tool.run(executable.path, arguments, environment: env)
+        return CaptureOutput(code: res.code, stdout: res.out, stderr: res.err)
     }
 
     private nonisolated static func runToolStream(
@@ -2287,56 +2329,14 @@ enum VirtualCartUpgradeClassifier {
         directory: URL? = nil,
         onLine: @escaping @Sendable (String) -> Void
     ) async throws -> (code: Int32, stderr: String) {
-        let p = Process()
-        p.executableURL = executable
-        p.arguments = arguments
-        p.environment = ScriptRunner.scriptEnvironment(environment ?? ProcessInfo.processInfo.environment)
-        if let directory { p.currentDirectoryURL = directory }
-        p.qualityOfService = .userInitiated
-        let out = Pipe(), err = Pipe()
-        p.standardOutput = out
-        p.standardError = err
-        p.standardInput = FileHandle.nullDevice
-        let box = ProcessBox(p)
-
-        let outReader = Task.detached {
-            for try await line in out.fileHandleForReading.bytes.lines {
-                onLine(line)
-            }
-        }
-        let errReader = Task.detached { String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self) }
-
-        let code: Int32
-        do {
-            code = try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (c: CheckedContinuation<Int32, any Error>) in
-                    p.terminationHandler = {
-                        BuildPriority.running.remove($0.processIdentifier)
-                        c.resume(returning: $0.terminationStatus)
-                    }
-                    do {
-                        if try box.start() {
-                            BuildPriority.started(p.processIdentifier)
-                        } else {
-                            p.terminationHandler = nil
-                            c.resume(throwing: CancellationError())
-                        }
-                    } catch {
-                        p.terminationHandler = nil
-                        c.resume(throwing: error)
-                    }
-                }
-            } onCancel: {
-                box.terminate()
-            }
-        } catch {
-            try? out.fileHandleForWriting.close()
-            try? err.fileHandleForWriting.close()
-            _ = try? await outReader.value
-            _ = await errReader.value
-            throw error
-        }
-        _ = try? await outReader.value
-        return (code, await errReader.value)
+        let res = try await ScriptRunner.runLines(
+            executable,
+            arguments,
+            environment: environment,
+            directory: directory,
+            trackBuildPriority: true,
+            onLine: onLine
+        )
+        return (res.code, res.stderr)
     }
 }

@@ -216,6 +216,8 @@ struct MacCartEnhancementsPanel: View {
     @State private var discovered: [MacDiscoveredCart] = []
     @State private var mods: [MacModLayer] = []
     @State private var modError: String?
+    @State private var importingMod = false
+    @State private var scanGeneration: UInt64 = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -250,7 +252,7 @@ struct MacCartEnhancementsPanel: View {
                                 Spacer()
                                 Button(role: .destructive) {
                                     folders = MacExternalCartFolderStore.remove(path: folder.path)
-                                    discovered = MacExternalCartFolderStore.scanDiscoveredCarts()
+                                    refreshDiscoveredCartsAsync()
                                 } label: {
                                     Image(systemName: "trash")
                                 }
@@ -287,15 +289,20 @@ struct MacCartEnhancementsPanel: View {
                 GroupBox("RomFS Mod Layers") {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text("Toggle RomFS overlay folders (schema-compatible with iOS Beam).")
+                            Text("Stage RomFS overlay folders in iOS Beam's mods schema (standalone Mac apps use build-time mods).")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer()
+                            if importingMod {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
                             Button("Add Mod Folder…") { pickModFolder(titleID: tid) }
                                 .controlSize(.small)
+                                .disabled(importingMod)
                         }
                         if mods.isEmpty {
-                            Text("No mod layers installed for this game.")
+                            Text("No mod layers staged for this game.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {
@@ -303,12 +310,23 @@ struct MacCartEnhancementsPanel: View {
                                 HStack {
                                     Toggle(mod.name, isOn: $mod.enabled)
                                         .onChange(of: mod.enabled) { _, newValue in
-                                            MacGameModStore.setEnabled(newValue, id: mod.id, titleID: tid)
+                                            let modID = mod.id
+                                            Task.detached(priority: .userInitiated) {
+                                                MacGameModStore.setEnabled(newValue, id: modID, titleID: tid)
+                                            }
                                         }
                                     Spacer()
                                     Button(role: .destructive) {
-                                        MacGameModStore.removeMod(id: mod.id, titleID: tid)
-                                        mods = MacGameModStore.load(titleID: tid)
+                                        let modID = mod.id
+                                        Task {
+                                            let updated = await Task.detached(priority: .userInitiated) {
+                                                MacGameModStore.removeMod(id: modID, titleID: tid)
+                                                return MacGameModStore.load(titleID: tid)
+                                            }.value
+                                            if self.titleID == tid {
+                                                mods = updated
+                                            }
+                                        }
                                     } label: {
                                         Image(systemName: "trash")
                                     }
@@ -326,17 +344,35 @@ struct MacCartEnhancementsPanel: View {
                 }
             }
         }
-        .onAppear {
+        .task(id: titleID) {
+            modError = nil
             reloadFolders()
             if let tid = titleID, !tid.isEmpty {
-                mods = MacGameModStore.load(titleID: tid)
+                mods = await Task.detached(priority: .userInitiated) {
+                    MacGameModStore.load(titleID: tid)
+                }.value
+            } else {
+                mods = []
             }
         }
     }
 
     private func reloadFolders() {
         folders = MacExternalCartFolderStore.load()
-        discovered = MacExternalCartFolderStore.scanDiscoveredCarts()
+        refreshDiscoveredCartsAsync()
+    }
+
+    private func refreshDiscoveredCartsAsync() {
+        scanGeneration &+= 1
+        let gen = scanGeneration
+        Task {
+            let found = await Task.detached(priority: .userInitiated) {
+                MacExternalCartFolderStore.scanDiscoveredCarts()
+            }.value
+            if scanGeneration == gen {
+                discovered = found
+            }
+        }
     }
 
     private func pickExternalFolder() {
@@ -346,7 +382,7 @@ struct MacCartEnhancementsPanel: View {
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
             folders = MacExternalCartFolderStore.add(folderURL: url)
-            discovered = MacExternalCartFolderStore.scanDiscoveredCarts()
+            refreshDiscoveredCartsAsync()
         }
     }
 
@@ -356,11 +392,22 @@ struct MacCartEnhancementsPanel: View {
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
-            do {
-                modError = nil
-                mods = try MacGameModStore.importModFolder(from: url, titleID: titleID)
-            } catch {
-                modError = error.localizedDescription
+            importingMod = true
+            modError = nil
+            Task {
+                defer { importingMod = false }
+                do {
+                    let loaded = try await Task.detached(priority: .userInitiated) {
+                        try MacGameModStore.importModFolder(from: url, titleID: titleID)
+                    }.value
+                    if self.titleID == titleID {
+                        mods = loaded
+                    }
+                } catch {
+                    if self.titleID == titleID {
+                        modError = error.localizedDescription
+                    }
+                }
             }
         }
     }

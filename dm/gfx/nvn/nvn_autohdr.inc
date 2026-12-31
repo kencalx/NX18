@@ -433,8 +433,7 @@ static int autohdr_base_init_locked(void) {
     id<MTLLibrary> lib = host_lib("present", &e);
     id<MTL4Compiler> comp = lib ? mtl_comp4() : nil;
     id<MTLComputePipelineState> p_down = comp ? host_msl_cps_simd(comp, lib, @"autohdr_downsample", nil, &e) : nil;
-    id<MTLComputePipelineState> p_box = p_down ? host_msl_cps_simd(comp, lib, @"autohdr_coarse_box", nil, &e) : nil;
-    id<MTLComputePipelineState> p_coarse = p_box ? host_msl_cps_simd(comp, lib, @"autohdr_coarse", nil, &e) : nil;
+    id<MTLComputePipelineState> p_coarse = p_down ? host_msl_cps_simd(comp, lib, @"autohdr_coarse", nil, &e) : nil;
     id<MTLComputePipelineState> p_smooth = p_coarse ? host_msl_cps_simd(comp, lib, @"autohdr_gain_smooth", nil, &e) : nil;
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
     sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
@@ -452,9 +451,8 @@ static int autohdr_base_init_locked(void) {
         ats[i] = [g_dev newArgumentTableWithDescriptor:ad error:&e];
         if (!ats[i]) ats_ok = 0;
     }
-    if (!p_down || !p_box || !p_coarse || !p_smooth || !samp || !ats_ok ||
+    if (!p_down || !p_coarse || !p_smooth || !samp || !ats_ok ||
         p_down.maxTotalThreadsPerThreadgroup < 256 ||
-        p_box.maxTotalThreadsPerThreadgroup < 256 ||
         p_coarse.maxTotalThreadsPerThreadgroup < 256 ||
         p_smooth.maxTotalThreadsPerThreadgroup < 256) {
         g_ah_base_state = 2;
@@ -462,13 +460,25 @@ static int autohdr_base_init_locked(void) {
         return 0;
     }
     g_ah_pso_down = p_down;
-    g_ah_pso_box = p_box;
     g_ah_pso_coarse = p_coarse;
     g_ah_pso_smooth = p_smooth;
     g_ah_samp = samp;
     for (int i = 0; i < AUTOHDR_TOTAL_SLOTS; i++) g_ah_at[i] = ats[i];
     g_ah_base_state = 1;
     return 1;
+}
+
+// Lazy fallback for standalone autohdr_coarse_box: fused autohdr_downsample writes g_ah_box directly when fuse_box is set,
+// so skip compiling g_ah_pso_box during startup unless the unfused fallback path is ever entered.
+static id<MTLComputePipelineState> autohdr_box_pso_locked(void) {
+    if (g_ah_pso_box) return g_ah_pso_box;
+    if (!g_dev) return nil;
+    NSError *e = nil;
+    id<MTLLibrary> lib = host_lib("present", &e);
+    id<MTL4Compiler> comp = lib ? mtl_comp4() : nil;
+    id<MTLComputePipelineState> p_box = comp ? host_msl_cps_simd(comp, lib, @"autohdr_coarse_box", nil, &e) : nil;
+    if (p_box && p_box.maxTotalThreadsPerThreadgroup >= 256) g_ah_pso_box = p_box;
+    return g_ah_pso_box;
 }
 
 static int autohdr_mpp_init_locked(void) {
@@ -822,19 +832,30 @@ static void autohdr_neural_note_done(uint64_t slot_seq) {
     dispatch_queue_t eval_q = nil, load_q = nil;
     os_unfair_lock_lock(&g_ah_lk);
     ane_st = atomic_load_explicit(&g_ah_ane_state, memory_order_acquire);
+    int pick = -1;
     for (int s = 0; s < 2; s++) {
-        if (g_ah_ane_seq[s] && g_ah_ane_seq[s] <= slot_seq) {
-            target_slot = s;
-            eval_seq = g_ah_ane_seq[s];
-            g_ah_ane_seq[s] = 0;
-            in_b = g_ah_ane_in[s];
-            out_b = g_ah_ane_out[s];
-            gsnap = atomic_load_explicit(&g_ah_ane_gen, memory_order_acquire);
-            am = g_ah_ane_model;
-            eval_q = g_ah_ane_q;
-            load_q = g_ah_ane_cur_load_q;
+        if (g_ah_ane_seq[s] && g_ah_ane_seq[s] == slot_seq) {
+            pick = s;
             break;
         }
+    }
+    if (pick < 0) {
+        for (int s = 0; s < 2; s++) {
+            if (g_ah_ane_seq[s] && g_ah_ane_seq[s] < slot_seq) {
+                if (pick < 0 || g_ah_ane_seq[s] < g_ah_ane_seq[pick]) pick = s;
+            }
+        }
+    }
+    if (pick >= 0) {
+        target_slot = pick;
+        eval_seq = g_ah_ane_seq[pick];
+        g_ah_ane_seq[pick] = 0;
+        in_b = g_ah_ane_in[pick];
+        out_b = g_ah_ane_out[pick];
+        gsnap = atomic_load_explicit(&g_ah_ane_gen, memory_order_acquire);
+        am = g_ah_ane_model;
+        eval_q = g_ah_ane_q;
+        load_q = g_ah_ane_cur_load_q;
     }
     os_unfair_lock_unlock(&g_ah_lk);
     if (target_slot >= 0) {
@@ -1358,15 +1379,17 @@ static id<MTLTexture> autohdr_neural_encode_tex(id<MTL4CommandBuffer> cb, id<MTL
     if (ane_miss_hold_eligible) {
         if (ane_pack_slot >= 0) {
             if (!fuse_box) {
-                [ce barrierAfterEncoderStages:MTLStageDispatch
-                          beforeEncoderStages:MTLStageDispatch
-                            visibilityOptions:MTL4VisibilityOptionDevice];
-                [at setTexture:g_ah_feat0.gpuResourceID atIndex:0];
-                [at setTexture:g_ah_box.gpuResourceID atIndex:1];
-                [at setAddress:param_gpu atIndex:0];
-                [ce setComputePipelineState:g_ah_pso_box];
-                [ce dispatchThreadgroups:MTLSizeMake((gw + 15ul) / 16ul, (gh + 15ul) / 16ul, 1)
-                   threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                if (autohdr_box_pso_locked()) {
+                    [ce barrierAfterEncoderStages:MTLStageDispatch
+                              beforeEncoderStages:MTLStageDispatch
+                                visibilityOptions:MTL4VisibilityOptionDevice];
+                    [at setTexture:g_ah_feat0.gpuResourceID atIndex:0];
+                    [at setTexture:g_ah_box.gpuResourceID atIndex:1];
+                    [at setAddress:param_gpu atIndex:0];
+                    [ce setComputePipelineState:g_ah_pso_box];
+                    [ce dispatchThreadgroups:MTLSizeMake((gw + 15ul) / 16ul, (gh + 15ul) / 16ul, 1)
+                       threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                }
             }
             [ce barrierAfterEncoderStages:MTLStageDispatch
                       beforeEncoderStages:MTLStageDispatch
@@ -1435,15 +1458,17 @@ static id<MTLTexture> autohdr_neural_encode_tex(id<MTL4CommandBuffer> cb, id<MTL
 
     // Wave 61: autohdr_downsample writes g_ah_box directly when fuse_box is set, skipping the separate g_ah_pso_box dispatch & barrier.
     if (!fuse_box) {
-        [ce barrierAfterEncoderStages:MTLStageDispatch
-                  beforeEncoderStages:MTLStageDispatch
-                    visibilityOptions:MTL4VisibilityOptionDevice];
-        [at setTexture:g_ah_feat0.gpuResourceID atIndex:0];
-        [at setTexture:g_ah_box.gpuResourceID atIndex:1];
-        [at setAddress:param_gpu atIndex:0];
-        [ce setComputePipelineState:g_ah_pso_box];
-        [ce dispatchThreadgroups:MTLSizeMake((gw + 15ul) / 16ul, (gh + 15ul) / 16ul, 1)
-           threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        if (autohdr_box_pso_locked()) {
+            [ce barrierAfterEncoderStages:MTLStageDispatch
+                      beforeEncoderStages:MTLStageDispatch
+                        visibilityOptions:MTL4VisibilityOptionDevice];
+            [at setTexture:g_ah_feat0.gpuResourceID atIndex:0];
+            [at setTexture:g_ah_box.gpuResourceID atIndex:1];
+            [at setAddress:param_gpu atIndex:0];
+            [ce setComputePipelineState:g_ah_pso_box];
+            [ce dispatchThreadgroups:MTLSizeMake((gw + 15ul) / 16ul, (gh + 15ul) / 16ul, 1)
+               threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        }
     }
 
     // Wide-field multi-scale optical-bloom vs 2D-UI/portrait context (60x34, 12 threadgroups)
@@ -1664,8 +1689,24 @@ static id<MTLTexture> autohdr_neural_encode(id<MTL4CommandBuffer> cb, MTLResourc
     return autohdr_neural_encode_tex(cb, src_tex, src_rid, src_w, src_h, r, live, reuse_only, out_slot_seq);
 }
 
+static _Thread_local int t_ah_release_require_idle;
+static _Thread_local int t_ah_release_skipped;
+
 static void autohdr_neural_release_now(int drop_ml_pso) {
+    int require_idle = t_ah_release_require_idle;
+    t_ah_release_skipped = 0;
     os_unfair_lock_lock(&g_ah_lk);
+    if (require_idle) {
+        int idle = atomic_load_explicit(&g_ah_done_seq, memory_order_acquire) >= g_ah_seq &&
+                   atomic_load_explicit(&g_ah_offscreen_inflight, memory_order_acquire) == 0 &&
+                   !atomic_load_explicit(&g_ah_ane_busy[0], memory_order_acquire) &&
+                   !atomic_load_explicit(&g_ah_ane_busy[1], memory_order_acquire);
+        if (!idle) {
+            os_unfair_lock_unlock(&g_ah_lk);
+            t_ah_release_skipped = 1;
+            return;
+        }
+    }
     int dropped = 0;
     for (int i = 0; i < AUTOHDR_SRGB_CACHE; i++) {
         g_ah_srgb_src[i] = nil;
@@ -1738,8 +1779,8 @@ static void autohdr_neural_release_now(int drop_ml_pso) {
     g_ah_dark_probe_cnt = 0;
     g_ah_live_frames = 0;
     g_ah_force_cut = 1;
-    if (dropped) res_commit();
     os_unfair_lock_unlock(&g_ah_lk);
+    if (dropped) res_commit();
     if (m_drop) dm_gov_note_ah_ane(0u);
     if (m_drop) dm_gov_note_autohdr_ane(0);
     if (m_drop && nvn_ane_free) {
@@ -1770,10 +1811,16 @@ static void autohdr_neural_release_idle(void) {
     os_unfair_lock_unlock(&g_ah_lk);
     if (run) {
         int drop_ane = atomic_exchange_explicit(&g_ah_trim_drop_ane, 0, memory_order_acq_rel);
+        t_ah_release_require_idle = 1;
         if (drop_ane) {
             autohdr_neural_release_now(1);
         } else {
             autohdr_neural_release_now(0);
+        }
+        t_ah_release_require_idle = 0;
+        if (t_ah_release_skipped) {
+            if (drop_ane) atomic_store_explicit(&g_ah_trim_drop_ane, 1, memory_order_release);
+            atomic_store_explicit(&g_ah_trim_pending, 1, memory_order_release);
         }
     }
 }
@@ -1801,11 +1848,17 @@ static void autohdr_neural_trim(int bg) {
                        atomic_load_explicit(&g_ah_offscreen_inflight, memory_order_acquire) == 0 &&
                        !atomic_load_explicit(&g_ah_ane_busy[0], memory_order_acquire) &&
                        !atomic_load_explicit(&g_ah_ane_busy[1], memory_order_acquire);
-        if (dropped) res_commit();
         os_unfair_lock_unlock(&g_ah_lk);
+        if (dropped) res_commit();
         if (stepped_or_idle) {
-            if (gpu_idle) autohdr_neural_release_now(0);
-            else atomic_store_explicit(&g_ah_trim_pending, 1, memory_order_release);
+            if (gpu_idle) {
+                t_ah_release_require_idle = 1;
+                autohdr_neural_release_now(0);
+                t_ah_release_require_idle = 0;
+                if (t_ah_release_skipped) atomic_store_explicit(&g_ah_trim_pending, 1, memory_order_release);
+            } else {
+                atomic_store_explicit(&g_ah_trim_pending, 1, memory_order_release);
+            }
         }
         return;
     }

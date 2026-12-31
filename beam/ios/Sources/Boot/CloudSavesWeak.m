@@ -1,9 +1,15 @@
-// Weak fallback implementations of CloudSaves.m and save_sync_report for standalone preview builds
-// without libnx18_ios_host.a. When libnx18_ios_host.a is linked via -force_load, strong symbols in
-// CloudSaves.o and save_sync.o automatically override every definition here.
+// Weak fallback implementations of CloudSaves.m, GateUI ObjC host hooks, and save_sync_report
+// for standalone preview builds without libnx18_ios_host.a. When libnx18_ios_host.a is linked
+// via -force_load, strong symbols in the host archive automatically override every definition here.
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import "TouchLayout.h"
+#include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
+
+__attribute__((weak))
+NSString *const DmVitalsTickNotification = @"DmVitalsTickNotification";
 
 __attribute__((weak))
 NSString *dm_nx18_folder_path(BOOL *stale) {
@@ -44,6 +50,68 @@ __attribute__((weak))
 NSString *dm_cloud_saves_path(BOOL *stale) {
     if (stale) *stale = NO;
     return nil;
+}
+
+__attribute__((weak))
+BOOL dm_store_cloud_saves(NSURL *url) {
+    (void)url;
+    return NO;
+}
+
+__attribute__((weak))
+void dm_clear_cloud_saves(void) {}
+
+__attribute__((weak))
+void dm_cloud_saves_env(void) {}
+
+__attribute__((weak))
+void dm_capture_screenshot(UIView *over) {
+    (void)over;
+}
+
+__attribute__((weak))
+void dm_capture_follow_system(UIView *over) {
+    (void)over;
+}
+
+__attribute__((weak))
+void dm_capture_record_toggle(UIView *over) {
+    (void)over;
+}
+
+__attribute__((weak))
+void dm_capture_save_clip(UIView *over) {
+    (void)over;
+}
+
+__attribute__((weak))
+void dm_capture_button(UIView *over, bool down) {
+    (void)over;
+    (void)down;
+}
+
+__attribute__((weak))
+void dm_game_toast(NSString *text, NSString *symbol) {
+    (void)text;
+    (void)symbol;
+}
+
+__attribute__((weak))
+UIView *dm_vitals_view(void) {
+    return nil;
+}
+
+__attribute__((weak))
+void dm_vitals_layout(CGRect row, CGFloat u, CGRect center) {
+    (void)row;
+    (void)u;
+    (void)center;
+}
+
+__attribute__((weak))
+bool dm_gamepad_geo(tl_geo *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    return false;
 }
 
 __attribute__((weak))

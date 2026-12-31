@@ -5,6 +5,7 @@
 // - Single multiplexed ChaCha20-Poly1305 encrypted UDP socket with XOR FEC parity.
 // - Sequenced UDP input receiver (buttons, sticks, 200 Hz gyro, multi-touch) -> hle_hid.c / hle_touch.c.
 // - Haptics sender -> client CoreHaptics / controller rumble.
+#import <TargetConditionals.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -151,10 +152,20 @@ static pthread_mutex_t g_stun_mu = PTHREAD_MUTEX_INITIALIZER;
 // MPSC stereo PCM16 audio ring (os_unfair_lock guards concurrent multi-AudioOut taps)
 static int16_t g_aud_ring[DS_AUD_RING_FRAMES * 2];
 static os_unfair_lock g_aud_tap_lk = OS_UNFAIR_LOCK_INIT;
+static dispatch_semaphore_t g_aud_sem;
+static dispatch_once_t g_aud_sem_once;
+static _Atomic int g_aud_waiter = 0;
 DM_LINE(_Atomic uint64_t, g_aud_wr, 0);
 #define g_aud_wr (g_aud_wr_line_.g_aud_wr)
 DM_LINE(_Atomic uint64_t, g_aud_rd, 0);
 #define g_aud_rd (g_aud_rd_line_.g_aud_rd)
+
+static dispatch_semaphore_t ds_aud_sem(void) {
+    dispatch_once(&g_aud_sem_once, ^{
+        g_aud_sem = dispatch_semaphore_create(0);
+    });
+    return g_aud_sem;
+}
 
 typedef struct {
     uint8_t key[DM_STREAM_KEY_LEN];
@@ -640,9 +651,11 @@ static void ds_vt_callback(void *refcon, void *source_refcon, OSStatus status,
         job->cfg_len = ds_build_video_config(fmt, job->cfg_buf, sizeof job->cfg_buf);
     }
 
+    size_t contig_len = 0;
     size_t total_len = 0;
     char *raw = NULL;
-    if (CMBlockBufferGetDataPointer(bb, 0, NULL, &total_len, &raw) == noErr && raw && total_len == full_len) {
+    if (CMBlockBufferGetDataPointer(bb, 0, &contig_len, &total_len, &raw) == noErr &&
+        raw && total_len == full_len && contig_len >= full_len) {
         memcpy(job->data, raw, full_len);
     } else if (CMBlockBufferCopyDataBytes(bb, 0, full_len, job->data) != noErr) {
         free(job);
@@ -703,11 +716,15 @@ static int ds_try_create_vt(CMVideoCodecType codec, CFStringRef profile_level, i
                             int width, int height, int fps, int bitrate_bps,
                             VTCompressionSessionRef *out_sess) {
     NSMutableDictionary *spec = [NSMutableDictionary dictionary];
+#if TARGET_OS_OSX
     if (require_hw) {
         spec[(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = @YES;
     } else {
         spec[(__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder] = @YES;
     }
+#else
+    (void)require_hw;
+#endif
     VTCompressionSessionRef sess = NULL;
     OSStatus st = VTCompressionSessionCreate(
         NULL, width, height, codec,
@@ -926,11 +943,21 @@ static void *ds_audio_main(void *arg) {
     uint8_t opus_buf[1024];
     uint8_t pkt_buf[DM_STREAM_MAX_PACKET];
 
+    dispatch_semaphore_t asem = ds_aud_sem();
     while (!atomic_load_explicit(&g_ds_stop, memory_order_acquire)) {
         uint64_t wr = atomic_load_explicit(&g_aud_wr, memory_order_acquire);
         uint64_t rd = atomic_load_explicit(&g_aud_rd, memory_order_relaxed);
         if (wr - rd < DS_AUD_FRAME_CHUNK) {
-            usleep(1000);
+            atomic_store_explicit(&g_aud_waiter, 1, memory_order_seq_cst);
+            if (atomic_load_explicit(&g_ds_stop, memory_order_acquire)) {
+                atomic_store_explicit(&g_aud_waiter, 0, memory_order_relaxed);
+                break;
+            }
+            wr = atomic_load_explicit(&g_aud_wr, memory_order_seq_cst);
+            if (wr - rd < DS_AUD_FRAME_CHUNK) {
+                dispatch_semaphore_wait(asem, DISPATCH_TIME_FOREVER);
+            }
+            atomic_store_explicit(&g_aud_waiter, 0, memory_order_relaxed);
             continue;
         }
         // Keep audio latency tight: trim backlog above 60 ms back to 20 ms.
@@ -947,10 +974,9 @@ static void *ds_audio_main(void *arg) {
 
         if (!ds_has_active_peer()) continue;
 
-        uint32_t aseq = atomic_fetch_add_explicit(&g_ds_audio_seq, 1u, memory_order_relaxed) + 1u;
-        uint32_t pts = ds_pts_us(ds_now_ns());
-
         if (use_opus) {
+            uint32_t aseq = atomic_fetch_add_explicit(&g_ds_audio_seq, 1u, memory_order_relaxed) + 1u;
+            uint32_t pts = ds_pts_us(ds_now_ns());
             ds_opus_in_ctx ictx = { pcm, DS_AUD_FRAME_CHUNK, 0 };
             AudioBufferList abl;
             abl.mNumberBuffers = 1;
@@ -967,9 +993,13 @@ static void *ds_audio_main(void *arg) {
                 if (enc > 0) ds_send_packet(DM_SPKT_AUDIO_OPUS, 0, pkt_buf, enc);
             }
         } else {
-            // Raw PCM16 fallback in 240-frame packets (960 B <= MTU)
+            // Raw PCM16 fallback in 240-frame packets (960 B <= MTU; 240 frames @ 48 kHz = 5000 us)
+            uint32_t base_pts = ds_pts_us(ds_now_ns());
             for (uint32_t off = 0; off < DS_AUD_FRAME_CHUNK; off += 240) {
-                uint32_t n = 240;
+                uint32_t n = DS_AUD_FRAME_CHUNK - off;
+                if (n > 240) n = 240;
+                uint32_t aseq = atomic_fetch_add_explicit(&g_ds_audio_seq, 1u, memory_order_relaxed) + 1u;
+                uint32_t pts = base_pts + (uint32_t)(((uint64_t)off * 1000000ULL) / 48000ULL);
                 dm_stream_audio_pkt ap = { aseq, pts, (uint16_t)n, (uint16_t)(n * 4), (const uint8_t *)(pcm + off * 2) };
                 size_t enc = dm_stream_encode_audio(&ap, pkt_buf, sizeof pkt_buf);
                 if (enc > 0) ds_send_packet(DM_SPKT_AUDIO_OPUS, DM_SFLAG_AUDIO_PCM, pkt_buf, enc);
@@ -1106,19 +1136,20 @@ static void *ds_rx_main(void *arg) {
                 int used_master_key = 0;
                 dm_stream_hdr hdr;
                 size_t plen = 0;
-                for (int cand = 0; cand < (int)DM_STREAM_MAX_PEERS; cand++) {
-                    if (cand == 0 && g_cfg.host_p1) continue;
-                    if (dm_stream_unpack(g_peers[cand].key, DM_STREAM_DIR_C2H, wire, (size_t)r,
-                                         &hdr, plain, sizeof plain, &plen)) {
-                        s = cand;
-                        break;
-                    }
+                if (ds_src_is_loopback(&src) &&
+                    dm_stream_unpack(g_cfg.key, DM_STREAM_DIR_C2H, wire, (size_t)r,
+                                     &hdr, plain, sizeof plain, &plen) &&
+                    hdr.type == DM_SPKT_PUNCH_REQ) {
+                    used_master_key = 1;
                 }
-                if (s < 0 && ds_src_is_loopback(&src)) {
-                    if (dm_stream_unpack(g_cfg.key, DM_STREAM_DIR_C2H, wire, (size_t)r,
-                                         &hdr, plain, sizeof plain, &plen) &&
-                        hdr.type == DM_SPKT_PUNCH_REQ) {
-                        used_master_key = 1;
+                if (!used_master_key) {
+                    for (int cand = 0; cand < (int)DM_STREAM_MAX_PEERS; cand++) {
+                        if (cand == 0 && g_cfg.host_p1) continue;
+                        if (dm_stream_unpack(g_peers[cand].key, DM_STREAM_DIR_C2H, wire, (size_t)r,
+                                             &hdr, plain, sizeof plain, &plen)) {
+                            s = cand;
+                            break;
+                        }
                     }
                 }
                 if (used_master_key) {
@@ -1225,7 +1256,7 @@ static void *ds_rx_main(void *arg) {
                         g_peers[s].last_loss_ppm = 0;
                         g_peers[s].last_rtt_us = 0;
                         g_peers[s].last_ecn_ce_permille = 0;
-                        if (rs_cap) g_peers[s].supports_rs_fec = 1;
+                        g_peers[s].supports_rs_fec = rs_cap;
                         mask = ds_update_pad_players_locked();
                         pthread_mutex_unlock(&g_peer_mu);
                         atomic_store_explicit(&g_ds_force_idr, 1, memory_order_release);
@@ -1328,6 +1359,8 @@ static void *ds_rx_main(void *arg) {
                         g_peers[s].last_zero_fb_idr_ns = 0;
                         g_peers[s].last_loss_ppm = 0;
                         g_peers[s].last_rtt_us = 0;
+                        g_peers[s].last_ecn_ce_permille = 0;
+                        g_peers[s].supports_rs_fec = 0;
                         mask = ds_update_pad_players_locked();
                         pthread_mutex_unlock(&g_peer_mu);
                         memset(&g_peers[s].rx_replay, 0, sizeof g_peers[s].rx_replay);
@@ -1383,10 +1416,11 @@ void dm_stream_init(void) {
     g_cfg.height = (e = getenv("DM_STREAM_HEIGHT")) && atoi(e) >= 240 ? atoi(e) : 1080;
     g_cfg.fps = (e = getenv("DM_STREAM_FPS")) && atoi(e) >= 15 ? atoi(e) : 60;
     if (g_cfg.fps > 120) g_cfg.fps = 120;
-    int kbps = (e = getenv("DM_STREAM_BITRATE_KBPS")) && atoi(e) > 0 ? atoi(e) : 9000;
-    int bps = kbps * 1000;
-    if (bps < DS_MIN_BITRATE) bps = DS_MIN_BITRATE;
-    if (bps > DS_MAX_BITRATE) bps = DS_MAX_BITRATE;
+    long kbps = (e = getenv("DM_STREAM_BITRATE_KBPS")) ? strtol(e, NULL, 10) : 9000;
+    if (kbps <= 0) kbps = 9000;
+    if (kbps < DS_MIN_BITRATE / 1000) kbps = DS_MIN_BITRATE / 1000;
+    if (kbps > DS_MAX_BITRATE / 1000) kbps = DS_MAX_BITRATE / 1000;
+    int bps = (int)(kbps * 1000);
     g_cfg.bitrate_bps = bps;
     atomic_store_explicit(&g_ds_cur_bitrate, bps, memory_order_relaxed);
     g_cfg.hdr = (e = getenv("DM_STREAM_HDR")) && atoi(e) != 0 ? 1 : 0;
@@ -1498,6 +1532,9 @@ void dm_stream_init(void) {
     g_st_tx_cnt = 0;
     g_st_last_log_ns = 0;
     atomic_store_explicit(&g_ds_stop, 0, memory_order_release);
+    atomic_store_explicit(&g_aud_waiter, 0, memory_order_relaxed);
+    dispatch_semaphore_t asem = ds_aud_sem();
+    while (dispatch_semaphore_wait(asem, DISPATCH_TIME_NOW) == 0) {}
     atomic_store_explicit(&g_ds_active, 1, memory_order_release);
 
     if (pthread_create(&g_rx_thread, NULL, ds_rx_main, NULL) == 0) g_rx_started = 1;
@@ -1517,11 +1554,14 @@ void dm_stream_shutdown(void) {
     atomic_store_explicit(&g_ds_peer_mask, 0u, memory_order_release);
     atomic_store_explicit(&g_stun_txid_valid, 0, memory_order_release);
     atomic_store_explicit(&g_stun_resolved, 0, memory_order_release);
+    if (g_aud_sem) dispatch_semaphore_signal(g_aud_sem);
     if (g_rx_started) { pthread_join(g_rx_thread, NULL); g_rx_started = 0; }
     if (g_aud_started) { pthread_join(g_aud_thread, NULL); g_aud_started = 0; }
     if (g_stun_started) { pthread_join(g_stun_thread, NULL); g_stun_started = 0; }
     ds_release_remote_inputs();
-    dm_haptics_route(0, 0);
+    for (int s = 0; s < (int)DM_STREAM_MAX_PEERS; s++) {
+        dm_haptics_route(s, 0);
+    }
     os_unfair_lock_lock(&g_pend_lk);
     dispatch_queue_t enc_q = g_vt_encode_q;
     g_vt_encode_q = nil;
@@ -1562,6 +1602,7 @@ void dm_stream_shutdown(void) {
         g_peers[s].active = 0;
         g_peers[s].addr_len = 0;
         g_peers[s].tx_seq = 0;
+        g_peers[s].supports_rs_fec = 0;
     }
     atomic_store_explicit(&g_ds_peer_mask, 0u, memory_order_release);
     dm_stream_memzero(g_cfg.key, sizeof g_cfg.key);
@@ -1610,7 +1651,8 @@ bool dm_stream_acquire_metal_target(void *mtl_device, int width, int height, uin
 
     // Hold only g_pool_mu (~5 us) on nvn-present — never block on g_vt_mu while the encoder/TX thread works.
     pthread_mutex_lock(&g_pool_mu);
-    if (!ds_ensure_pool_locked(mtl_device, w, h, want_10bit)) {
+    if (!atomic_load_explicit(&g_ds_active, memory_order_acquire) ||
+        !ds_ensure_pool_locked(mtl_device, w, h, want_10bit)) {
         pthread_mutex_unlock(&g_pool_mu);
         return false;
     }
@@ -1788,8 +1830,13 @@ void dm_stream_tap_audio(const int16_t *pcm, uint32_t frames, uint32_t channels)
             g_aud_ring[dst + 1] = pcm[(size_t)i * channels + 1];
         }
     }
-    atomic_store_explicit(&g_aud_wr, wr + frames, memory_order_release);
+    uint64_t new_wr = wr + frames;
+    atomic_store_explicit(&g_aud_wr, new_wr, memory_order_seq_cst);
     os_unfair_lock_unlock(&g_aud_tap_lk);
+    if (new_wr - rd >= DS_AUD_FRAME_CHUNK &&
+        atomic_exchange_explicit(&g_aud_waiter, 0, memory_order_acq_rel) != 0) {
+        dispatch_semaphore_signal(ds_aud_sem());
+    }
 }
 
 void dm_stream_haptics_send(int player, uint32_t epoch,

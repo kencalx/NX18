@@ -110,7 +110,10 @@ import Testing
         try Data("ap.add_argument('-l', '--language')\n".utf8).write(to: legacyScript)
         #expect(!NX18Checkout(folder: tmp).knows("--languages"))
 
-        let currentRepo = URL(fileURLWithPath: "/Volumes/LaCie/Antigravity/nx18-x3-preview")
+        let currentRepo = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // beam
+            .deletingLastPathComponent() // repo root
         #expect(NX18Checkout(folder: currentRepo).knows("--languages"))
     }
 

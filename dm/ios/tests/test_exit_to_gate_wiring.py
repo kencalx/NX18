@@ -36,8 +36,8 @@ class ExitToGate(unittest.TestCase):
     def test_row_replaces_gate_at_start(self):
         self.assertIn('static let title = "Exit and return to Gate", note = "Ends the game; unsaved progress is lost"', self.menu)
         self.assertNotIn('title: "Gate at start"', self.menu, 'Gate at start stays on the Gate (Skip this screen next time), not in the in-game menu')
-        self.assertIn('let gameMenuMoreIDs: Set<String> = ["screenshot", "clip30", "record", GameMenuExit.rowID, "share"]', self.menu)
-        self.assertIn('let gameMenuMoreSummary = "Screenshot, 30s Clip, Recording, Exit to Gate, Share log"', self.menu)
+        self.assertIn('let gameMenuMoreIDs: Set<String> = ["screenshot", "clip30", "record", GameMenuExit.rowID, "share", "discord.help"]', self.menu)
+        self.assertIn('let gameMenuMoreSummary = "Screenshot, 30s Clip, Recording, Exit to Gate, Share log, Discord"', self.menu)
         self.assertIn('GameMenuExit.make { dm_exit_to_gate() }', body(self.menu, '@MainActor func settingsAtStartRow('))
         self.assertIn('void dm_exit_to_gate(void);', read('dm/ios/Sources/DmGameMenu.h'))
         self.assertIn('Customize ends with Gate at start', self.launcher, 'the Gate keeps its own choice')

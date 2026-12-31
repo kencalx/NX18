@@ -135,7 +135,7 @@ enum ModStore {
     struct Kept: Identifiable, Sendable, Equatable { var id: URL { folder }; var folder: URL; var credit: ModCredit? }
     static func kept(titleID: String, root: URL? = nil) -> [Kept] {
         let f = root.map { folder(titleID: titleID, root: $0) } ?? folder(titleID: titleID)
-        let dirs = ((try? FileManager.default.contentsOfDirectory(at: f, includingPropertiesForKeys: nil).filter(\.hasDirectoryPath)) ?? [])
+        let dirs = ((try? FileManager.default.contentsOfDirectory(at: f, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]).filter(\.hasDirectoryPath)) ?? [])
             .filter { $0.lastPathComponent.lowercased() != "cheats" }   // cheats have their own section
         let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601
         return dirs.sorted { $0.lastPathComponent < $1.lastPathComponent }.map { dir in
@@ -152,15 +152,18 @@ enum ModStore {
         try fm.createDirectory(at: base, withIntermediateDirectories: true)
         let tmp = base.appending(path: ".adding-\(UUID().uuidString)")
         try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        var moved = false
+        defer { if !moved { try? fm.removeItem(at: tmp) } }
         for u in c.patches + c.texts {
             let to = tmp.appending(path: u.lastPathComponent)
-            guard !fm.fileExists(atPath: to.path) else { try? fm.removeItem(at: tmp); throw ModError.refused("The mod has two files named \(u.lastPathComponent).") }
+            guard !fm.fileExists(atPath: to.path) else { throw ModError.refused("The mod has two files named \(u.lastPathComponent).") }
             try fm.copyItem(at: u, to: to)
         }
         let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]; e.dateEncodingStrategy = .iso8601
         try e.encode(credit).write(to: tmp.appending(path: "beam-mod.json"))
         if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
         try fm.moveItem(at: tmp, to: dst)
+        moved = true
         return dst
     }
 

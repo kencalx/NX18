@@ -12,18 +12,7 @@
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>
 
-typedef struct {
-    char code[64];
-    char name[64];
-    char status[128];
-    bool online;
-} sb_friend_t;
-
 enum { SB_MAX_FRIENDS = 100 };
-
-static inline void sb_load_locked(void) {
-    // Cached inside sb_state_access via @synchronized(NSProcessInfo.processInfo).
-}
 
 static inline void sb_copy_str(char *dst, int cap, NSString *s) {
     if (!dst || cap <= 0) return;

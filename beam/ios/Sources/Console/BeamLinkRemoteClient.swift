@@ -785,7 +785,7 @@ final class BeamLinkLocalProxy: @unchecked Sendable {
         pumpGroup.enter()
         Task.detached(priority: .userInitiated) {
             defer {
-                _ = Darwin.shutdown(bridgeEnd, SHUT_WR)
+                _ = Darwin.shutdown(bridgeEnd, SHUT_RDWR)
                 pumpGroup.leave()
             }
             while true {

@@ -321,7 +321,8 @@ static int parse_auto_hdr(const char *v) {
 HLE_FORCE("_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7DisplayE", "display HDR status: HDR10 when DM_AUTO_HDR is enabled (1/curve or 2/neural), else SDR", Result, h_vi_HdrStatus,
           uint8_t *on, uint32_t *fmt, uint16_t *peak, const void *disp) {
     (void)disp;
-    int hdr = parse_auto_hdr(getenv("DM_AUTO_HDR"));
+    char ah_env[32];
+    int hdr = parse_auto_hdr(front_env_copy("DM_AUTO_HDR", ah_env, sizeof ah_env) ? ah_env : NULL);
     atomic_store_explicit(&g_vi_hdr_active, hdr ? 1 : 0, memory_order_relaxed);
     if (hdr) {
         float hr = mtl_present_edr_headroom_get();

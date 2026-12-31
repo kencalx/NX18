@@ -60,3 +60,4 @@ targets:
       - sdk: CoreHaptics.framework
       - sdk: Network.framework
       - sdk: CryptoKit.framework
+      - sdk: Security.framework

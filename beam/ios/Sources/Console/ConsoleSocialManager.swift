@@ -60,6 +60,7 @@ private final class ConsoleOutboxDirectoryWatcher: @unchecked Sendable {
 final class ConsoleSocialManager {
     static let shared = ConsoleSocialManager()
     static let sharePlayActivityKey = "nx18.social.sharePlayActivity"
+    static let pendingIdlePresenceKey = "nx18.social.pendingIdlePresence"
     static let streamQuietModeNotification = Notification.Name("org.nx18.beam.ios.streamQuietMode")
 
     private let store: ConsoleSocialStore
@@ -101,10 +102,12 @@ final class ConsoleSocialManager {
 
     private var seenEnvelopeIDs: Set<UUID> = []
     private var seenEnvelopeOrder: [UUID] = []
-    private var lastInboxSinceMs: Int64 = 0
+    private var deletedFriends: [String: Int64] = [:]
+    private var deletedMessages: [String: Int64] = [:]
     private var lastPublishedProfileKey: String?
     private var lastPublishedProfileAt: Date = .distantPast
     private var lastMirroredFriends: [ConsoleFriendRecord] = []
+    private var lastMirroredDeletedCodes: Set<String> = []
     private var cloudKitMirrorTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private let outboxWatcher = ConsoleOutboxDirectoryWatcher()
@@ -132,7 +135,8 @@ final class ConsoleSocialManager {
         let snap = store.load()
         self.friends = snap.friends
         self.messages = ConsoleSocialStateSnapshot.trimMessagesPerConversation(snap.messages)
-        self.lastInboxSinceMs = snap.lastInboxSinceMs ?? 0
+        self.deletedFriends = snap.deletedFriends ?? [:]
+        self.deletedMessages = snap.deletedMessages ?? [:]
         self.restoreSeenEnvelopes(snap.seenEnvelopeIDs)
         for m in self.messages { self.recordSeenEnvelope(m.id) }
     }
@@ -205,9 +209,24 @@ final class ConsoleSocialManager {
             Task { @MainActor [weak self] in self?.p2pStatus = status }
         }
         startTransportsAndPolling()
+        consumePendingIdlePresenceIfNeeded()
         writeInGameBridgeFiles()
         syncFriendsWidgetSnapshot()
         consumeInGameOutbox()
+    }
+
+    private func consumePendingIdlePresenceIfNeeded() {
+        let ud = UserDefaults.standard
+        guard ud.bool(forKey: Self.pendingIdlePresenceKey) else { return }
+        ud.removeObject(forKey: Self.pendingIdlePresenceKey)
+        presence = .online
+        activeTitleID = nil
+        activeGameName = nil
+        lastPublishedProfileKey = nil
+        if isStarted && !isPaused {
+            p2p.updateAdvertisement(identity: identity, presence: .online, titleID: nil, gameName: nil)
+        }
+        Task { await publishProfileEverywhere(force: true) }
     }
 
     func setVoicePort(_ port: UInt16?) {
@@ -277,6 +296,7 @@ final class ConsoleSocialManager {
         syncProfile()
         p2p.setBrowsingPaused(isGameplayMode)
         startTransportsAndPolling()
+        consumePendingIdlePresenceIfNeeded()
         if isGameplayMode { startOutboxPolling() }
         consumeInGameOutbox()
     }
@@ -386,6 +406,9 @@ final class ConsoleSocialManager {
         presence = newPresence
         activeTitleID = titleID
         activeGameName = gameName
+        if newPresence == .inGame {
+            UserDefaults.standard.removeObject(forKey: Self.pendingIdlePresenceKey)
+        }
         if isStarted {
             if !isPaused {
                 p2p.updateAdvertisement(identity: identity, presence: presence, titleID: titleID, gameName: gameName)
@@ -409,9 +432,8 @@ final class ConsoleSocialManager {
         let merged = ConsoleSocialStateSnapshot.merge(local: snapshot(), remote: store.load())
         friends = merged.friends
         messages = merged.messages
-        if let remoteCursor = merged.lastInboxSinceMs, remoteCursor > lastInboxSinceMs {
-            lastInboxSinceMs = remoteCursor
-        }
+        deletedFriends = merged.deletedFriends ?? [:]
+        deletedMessages = merged.deletedMessages ?? [:]
 
         cloudKitStatus = await cloudKit.checkStatus()
         await refreshRelayHealth()
@@ -420,7 +442,12 @@ final class ConsoleSocialManager {
         if cloudKitStatus.isOnline {
             let priv = await cloudKit.loadFriendsFromPrivateDB()
             if !priv.isEmpty {
-                friends = ConsoleSocialStateSnapshot.merge(local: snapshot(), remote: ConsoleSocialStateSnapshot(friends: priv, messages: [], updatedAt: .now)).friends
+                let mergedCK = ConsoleSocialStateSnapshot.merge(
+                    local: snapshot(),
+                    remote: ConsoleSocialStateSnapshot(friends: priv, messages: [], updatedAt: .now)
+                )
+                friends = mergedCK.friends
+                deletedFriends = mergedCK.deletedFriends ?? [:]
             }
             for env in await cloudKit.fetchAndConsumeInbox(forCode: identity.friendCode) {
                 handleIncoming(envelope: env, via: .cloudKit, hostHint: nil, portHint: nil)
@@ -546,11 +573,17 @@ final class ConsoleSocialManager {
             return false
         }
         var profile: ConsoleSocialPublicProfile?
-        if cloudKitStatus.isOnline { profile = await cloudKit.lookupProfile(code: code) }
-        if profile == nil, let base = ConsoleRelaySocialTransport.normalizedBaseURL(relayURLString) {
-            profile = await relay.lookupProfile(code: code, baseURL: base)
+        if cloudKitStatus.isOnline, let cand = await cloudKit.lookupProfile(code: code),
+           Self.verifiedKeys(friendCode: code, signingPubKey: cand.signingPublicKeyBase64, agreementPubKey: cand.agreementPublicKeyBase64) {
+            profile = cand
         }
-        let now = Date()
+        if profile == nil, let base = ConsoleRelaySocialTransport.normalizedBaseURL(relayURLString),
+           let cand = await relay.lookupProfile(code: code, baseURL: base),
+           Self.verifiedKeys(friendCode: code, signingPubKey: cand.signingPublicKeyBase64, agreementPubKey: cand.agreementPublicKeyBase64) {
+            profile = cand
+        }
+        let now = timestampStrictlyAfterTombstone(for: code)
+        deletedFriends.removeValue(forKey: code)
         upsertFriend(ConsoleFriendRecord(
             friendCode: code,
             displayName: profile?.displayName ?? "Friend \(code.suffix(4))",
@@ -572,17 +605,24 @@ final class ConsoleSocialManager {
 
     @discardableResult
     func addFriend(parsed: ConsoleParsedFriendLink) async -> Bool {
-        guard parsed.friendCode != identity.friendCode else {
+        let code = parsed.friendCode.uppercased()
+        guard code != identity.friendCode.uppercased() else {
             lastError = "That is your own Friend Code."
             return false
         }
-        let now = Date()
-        let existing = friends.first(where: { $0.friendCode == parsed.friendCode })
+        guard Self.verifiedKeys(friendCode: code, signingPubKey: parsed.signingPublicKeyBase64, agreementPubKey: parsed.agreementPublicKeyBase64) else {
+            lastError = "Invalid friend link cryptographic key."
+            return false
+        }
+        let now = timestampStrictlyAfterTombstone(for: code)
+        deletedFriends.removeValue(forKey: code)
+        let existing = friends.first(where: { $0.friendCode.uppercased() == code })
+        let keepPinned = (existing?.state == .accepted && !(existing?.signingPublicKeyBase64.isEmpty ?? true))
         let rec = ConsoleFriendRecord(
-            friendCode: parsed.friendCode,
+            friendCode: code,
             displayName: parsed.displayName,
-            signingPublicKeyBase64: parsed.signingPublicKeyBase64,
-            agreementPublicKeyBase64: parsed.agreementPublicKeyBase64,
+            signingPublicKeyBase64: keepPinned ? existing!.signingPublicKeyBase64 : parsed.signingPublicKeyBase64,
+            agreementPublicKeyBase64: keepPinned ? existing!.agreementPublicKeyBase64 : parsed.agreementPublicKeyBase64,
             state: existing?.state == .accepted ? .accepted : .pendingOutgoing,
             presence: existing?.presence ?? .offline,
             currentTitleID: existing?.currentTitleID,
@@ -596,19 +636,23 @@ final class ConsoleSocialManager {
         )
         upsertFriend(rec)
         persist()
-        if rec.state == .pendingOutgoing { await sendControlEnvelope(type: "request", to: parsed.friendCode) }
+        if rec.state == .pendingOutgoing { await sendControlEnvelope(type: "request", to: code) }
         return true
     }
 
     func sendFriendRequest(to peer: ConsoleDiscoveredSocialPeer) {
-        guard peer.friendCode != identity.friendCode else { return }
-        let now = Date()
-        let existing = friends.first(where: { $0.friendCode == peer.friendCode })
+        let code = peer.friendCode.uppercased()
+        guard code != identity.friendCode.uppercased() else { return }
+        guard Self.verifiedKeys(friendCode: code, signingPubKey: peer.signingPubKey, agreementPubKey: peer.agreementPubKey) else { return }
+        let now = timestampStrictlyAfterTombstone(for: code)
+        deletedFriends.removeValue(forKey: code)
+        let existing = friends.first(where: { $0.friendCode.uppercased() == code })
+        let keepPinned = (existing?.state == .accepted && !(existing?.signingPublicKeyBase64.isEmpty ?? true))
         let rec = ConsoleFriendRecord(
-            friendCode: peer.friendCode,
+            friendCode: code,
             displayName: peer.displayName,
-            signingPublicKeyBase64: peer.signingPubKey,
-            agreementPublicKeyBase64: peer.agreementPubKey,
+            signingPublicKeyBase64: keepPinned ? existing!.signingPublicKeyBase64 : peer.signingPubKey,
+            agreementPublicKeyBase64: keepPinned ? existing!.agreementPublicKeyBase64 : peer.agreementPubKey,
             state: existing?.state == .accepted ? .accepted : .pendingOutgoing,
             presence: peer.presence,
             currentTitleID: peer.titleID,
@@ -624,28 +668,33 @@ final class ConsoleSocialManager {
         upsertFriend(rec)
         persist()
         if rec.state == .pendingOutgoing {
-            Task { await sendControlEnvelope(type: "request", to: peer.friendCode) }
+            Task { await sendControlEnvelope(type: "request", to: code) }
         }
     }
 
     func acceptRequest(code: String) async {
         let upper = code.uppercased()
-        guard let idx = friends.firstIndex(where: { $0.friendCode == upper }) else { return }
+        guard let idx = friends.firstIndex(where: { $0.friendCode.uppercased() == upper }) else { return }
+        let now = timestampStrictlyAfterTombstone(for: upper)
+        deletedFriends.removeValue(forKey: upper)
         friends[idx].state = .accepted
-        friends[idx].updatedAt = Date()
+        friends[idx].updatedAt = now
         persist()
         await sendControlEnvelope(type: "accept", to: upper)
     }
 
     func declineRequest(code: String) {
         let upper = code.uppercased()
-        friends.removeAll { $0.friendCode == upper }
+        let delMs = ConsoleSocialStateSnapshot.epochMs(Date())
+        deletedFriends[upper] = max(deletedFriends[upper] ?? Int64.min, delMs)
+        friends.removeAll { $0.friendCode.uppercased() == upper }
         persist()
     }
 
     func blockFriend(code: String) {
         let upper = code.uppercased()
-        guard let idx = friends.firstIndex(where: { $0.friendCode == upper }) else { return }
+        guard let idx = friends.firstIndex(where: { $0.friendCode.uppercased() == upper }) else { return }
+        deletedFriends.removeValue(forKey: upper)
         friends[idx].state = .blocked
         friends[idx].presence = .offline
         friends[idx].unreadCount = 0
@@ -655,15 +704,42 @@ final class ConsoleSocialManager {
 
     func unblockFriend(code: String) {
         let upper = code.uppercased()
-        friends.removeAll { $0.friendCode == upper }
+        let delMs = ConsoleSocialStateSnapshot.epochMs(Date())
+        deletedFriends[upper] = max(deletedFriends[upper] ?? Int64.min, delMs)
+        friends.removeAll { $0.friendCode.uppercased() == upper }
         persist()
     }
 
     func removeFriend(code: String) {
         let upper = code.uppercased()
-        friends.removeAll { $0.friendCode == upper }
-        messages.removeAll { $0.conversationID == upper }
+        let delMs = ConsoleSocialStateSnapshot.epochMs(Date())
+        deletedFriends[upper] = max(deletedFriends[upper] ?? Int64.min, delMs)
+        for m in messages where m.conversationID.uppercased() == upper {
+            let mid = m.id.uuidString.uppercased()
+            deletedMessages[mid] = max(deletedMessages[mid] ?? Int64.min, delMs)
+        }
+        friends.removeAll { $0.friendCode.uppercased() == upper }
+        messages.removeAll { $0.conversationID.uppercased() == upper }
         persist()
+    }
+
+    private func timestampStrictlyAfterTombstone(for code: String) -> Date {
+        let now = Date()
+        if let prevMs = deletedFriends[code.uppercased()] {
+            let minSec = Double(prevMs + 1) / 1000.0
+            if now.timeIntervalSince1970 < minSec {
+                return Date(timeIntervalSince1970: minSec)
+            }
+        }
+        return now
+    }
+
+    private static func verifiedKeys(friendCode: String, signingPubKey: String, agreementPubKey: String) -> Bool {
+        guard let pkData = Data(base64Encoded: signingPubKey), pkData.count == 32,
+              let ekData = Data(base64Encoded: agreementPubKey), ekData.count == 32 else {
+            return false
+        }
+        return ConsoleSocialCrypto.deriveFriendCode(signingPublicKey: pkData) == friendCode.uppercased()
     }
 
     func markConversationRead(friendCode: String) {
@@ -800,9 +876,13 @@ final class ConsoleSocialManager {
         switch envelope.envelopeType {
         case "request":
             recordSeenEnvelope(envelope.id)
-            let existing = friends.first(where: { $0.friendCode == senderCode })
+            let envMs = Int64((envelope.timestamp * 1000.0).rounded())
+            if let delMs = deletedFriends[senderCode], envMs <= delMs { return true }
+            let existing = friends.first(where: { $0.friendCode.uppercased() == senderCode })
             if existing?.state == .accepted { return true }
-            upsertFriend(ConsoleFriendRecord(friendCode: senderCode, displayName: envelope.senderName, signingPublicKeyBase64: envelope.senderSigningPubKey, agreementPublicKeyBase64: envelope.senderAgreementPubKey, state: existing?.state == .pendingOutgoing ? .accepted : .pendingIncoming, presence: .online, lastSeen: now, lastHostHint: hostHint ?? existing?.lastHostHint, lastPortHint: portHint ?? existing?.lastPortHint, unreadCount: 0, addedAt: existing?.addedAt ?? now, updatedAt: now, playActivity: existing?.playActivity))
+            let recTime = timestampStrictlyAfterTombstone(for: senderCode)
+            deletedFriends.removeValue(forKey: senderCode)
+            upsertFriend(ConsoleFriendRecord(friendCode: senderCode, displayName: envelope.senderName, signingPublicKeyBase64: envelope.senderSigningPubKey, agreementPublicKeyBase64: envelope.senderAgreementPubKey, state: existing?.state == .pendingOutgoing ? .accepted : .pendingIncoming, presence: .online, lastSeen: now, lastHostHint: hostHint ?? existing?.lastHostHint, lastPortHint: portHint ?? existing?.lastPortHint, unreadCount: 0, addedAt: existing?.addedAt ?? recTime, updatedAt: recTime, playActivity: existing?.playActivity))
             persist()
             if existing?.state != .pendingOutgoing {
                 notifyIncoming(
@@ -816,8 +896,12 @@ final class ConsoleSocialManager {
             return true
         case "accept":
             recordSeenEnvelope(envelope.id)
-            let existing = friends.first(where: { $0.friendCode == senderCode })
-            upsertFriend(ConsoleFriendRecord(friendCode: senderCode, displayName: envelope.senderName, signingPublicKeyBase64: envelope.senderSigningPubKey, agreementPublicKeyBase64: envelope.senderAgreementPubKey, state: .accepted, presence: .online, lastSeen: now, lastHostHint: hostHint ?? existing?.lastHostHint, lastPortHint: portHint ?? existing?.lastPortHint, unreadCount: existing?.unreadCount ?? 0, addedAt: existing?.addedAt ?? now, updatedAt: now, playActivity: existing?.playActivity))
+            let envMs = Int64((envelope.timestamp * 1000.0).rounded())
+            if let delMs = deletedFriends[senderCode], envMs <= delMs { return true }
+            let existing = friends.first(where: { $0.friendCode.uppercased() == senderCode })
+            let recTime = timestampStrictlyAfterTombstone(for: senderCode)
+            deletedFriends.removeValue(forKey: senderCode)
+            upsertFriend(ConsoleFriendRecord(friendCode: senderCode, displayName: envelope.senderName, signingPublicKeyBase64: envelope.senderSigningPubKey, agreementPublicKeyBase64: envelope.senderAgreementPubKey, state: .accepted, presence: .online, lastSeen: now, lastHostHint: hostHint ?? existing?.lastHostHint, lastPortHint: portHint ?? existing?.lastPortHint, unreadCount: existing?.unreadCount ?? 0, addedAt: existing?.addedAt ?? recTime, updatedAt: recTime, playActivity: existing?.playActivity))
             persist()
             return true
         case "voiceSignal":
@@ -931,18 +1015,29 @@ final class ConsoleSocialManager {
     }
 
     private func applyDiscoveredP2PPeers(_ peers: [ConsoleDiscoveredSocialPeer]) {
+        let verifiedPeers = peers.filter {
+            Self.verifiedKeys(friendCode: $0.friendCode, signingPubKey: $0.signingPubKey, agreementPubKey: $0.agreementPubKey)
+        }
         let excluded = Set(friends.filter {
             $0.state == .accepted || $0.state == .pendingOutgoing || $0.state == .blocked
-        }.map(\.friendCode))
-        nearbyPeers = peers
-            .filter { $0.friendCode != identity.friendCode && !excluded.contains($0.friendCode) }
+        }.map { $0.friendCode.uppercased() })
+        nearbyPeers = verifiedPeers
+            .filter { $0.friendCode.uppercased() != identity.friendCode.uppercased() && !excluded.contains($0.friendCode.uppercased()) }
             .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
         var changed = false
-        for peer in peers {
-            if let idx = friends.firstIndex(where: { $0.friendCode == peer.friendCode }), friends[idx].state != .blocked {
+        for peer in verifiedPeers {
+            let code = peer.friendCode.uppercased()
+            if let idx = friends.firstIndex(where: { $0.friendCode.uppercased() == code }), friends[idx].state != .blocked {
+                let existingPK = friends[idx].signingPublicKeyBase64
+                let existingEK = friends[idx].agreementPublicKeyBase64
+                if !existingPK.isEmpty && !existingEK.isEmpty {
+                    // Pin existing verified keys: ignore unauthenticated LAN advertisements with mismatched keys.
+                    guard existingPK == peer.signingPubKey && existingEK == peer.agreementPubKey else { continue }
+                } else {
+                    friends[idx].signingPublicKeyBase64 = peer.signingPubKey
+                    friends[idx].agreementPublicKeyBase64 = peer.agreementPubKey
+                }
                 friends[idx].displayName = peer.displayName
-                friends[idx].signingPublicKeyBase64 = peer.signingPubKey
-                friends[idx].agreementPublicKeyBase64 = peer.agreementPubKey
                 friends[idx].presence = peer.presence
                 friends[idx].currentTitleID = peer.titleID
                 friends[idx].currentGameName = peer.gameName
@@ -959,10 +1054,21 @@ final class ConsoleSocialManager {
     }
 
     private func updateFriendPresence(from profile: ConsoleSocialPublicProfile) {
-        guard let idx = friends.firstIndex(where: { $0.friendCode == profile.friendCode }), friends[idx].state != .blocked else { return }
+        let code = profile.friendCode.uppercased()
+        guard Self.verifiedKeys(friendCode: code, signingPubKey: profile.signingPublicKeyBase64, agreementPubKey: profile.agreementPublicKeyBase64) else {
+            return
+        }
+        guard let idx = friends.firstIndex(where: { $0.friendCode.uppercased() == code }), friends[idx].state != .blocked else { return }
+        let existingPK = friends[idx].signingPublicKeyBase64
+        let existingEK = friends[idx].agreementPublicKeyBase64
+        if !existingPK.isEmpty && !existingEK.isEmpty {
+            // Pin accepted/established friend keys against unauthenticated public profile substitution.
+            guard existingPK == profile.signingPublicKeyBase64 && existingEK == profile.agreementPublicKeyBase64 else { return }
+        } else {
+            friends[idx].signingPublicKeyBase64 = profile.signingPublicKeyBase64
+            friends[idx].agreementPublicKeyBase64 = profile.agreementPublicKeyBase64
+        }
         friends[idx].displayName = profile.displayName
-        friends[idx].signingPublicKeyBase64 = profile.signingPublicKeyBase64
-        friends[idx].agreementPublicKeyBase64 = profile.agreementPublicKeyBase64
         friends[idx].presence = profile.presence
         friends[idx].currentTitleID = profile.currentTitleID
         friends[idx].currentGameName = profile.currentGameName
@@ -1100,8 +1206,10 @@ final class ConsoleSocialManager {
             friends: friends,
             messages: ConsoleSocialStateSnapshot.trimMessagesPerConversation(messages),
             updatedAt: Date(),
-            lastInboxSinceMs: lastInboxSinceMs > 0 ? lastInboxSinceMs : nil,
-            seenEnvelopeIDs: seenEnvelopeOrder
+            lastInboxSinceMs: nil,
+            seenEnvelopeIDs: seenEnvelopeOrder,
+            deletedFriends: deletedFriends.isEmpty ? nil : deletedFriends,
+            deletedMessages: deletedMessages.isEmpty ? nil : deletedMessages
         )
     }
 
@@ -1147,15 +1255,18 @@ final class ConsoleSocialManager {
         syncFriendsWidgetSnapshot()
         if cloudKitStatus.isOnline {
             let list = friends
-            if list != lastMirroredFriends {
+            let delCodes = Set(deletedFriends.keys.map { $0.uppercased() })
+            if list != lastMirroredFriends || delCodes != lastMirroredDeletedCodes {
                 cloudKitMirrorTask?.cancel()
                 cloudKitMirrorTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .seconds(2), tolerance: .milliseconds(500))
                     guard !Task.isCancelled, let self, self.cloudKitStatus.isOnline else { return }
                     let current = self.friends
-                    guard current != self.lastMirroredFriends else { return }
-                    await self.cloudKit.mirrorFriendsToPrivateDB(current)
+                    let currentDel = Set(self.deletedFriends.keys.map { $0.uppercased() })
+                    guard current != self.lastMirroredFriends || currentDel != self.lastMirroredDeletedCodes else { return }
+                    await self.cloudKit.mirrorFriendsToPrivateDB(current, deletedFriendCodes: Array(currentDel))
                     self.lastMirroredFriends = current
+                    self.lastMirroredDeletedCodes = currentDel
                 }
             }
         }

@@ -49,8 +49,12 @@ import Testing
 
     @MainActor @Test func refreshDevicePresenceThrottleForceAndSingleFlight() async {
         let dir = FileManager.default.temporaryDirectory.appending(path: "beam-live-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let settings = BeamSettings(defaults: UserDefaults(suiteName: "beam.live.\(UUID().uuidString)")!)
+        let suite = "org.nx18.beam.test.live.\(UUID().uuidString)"
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let settings = BeamSettings(defaults: UserDefaults(suiteName: suite)!)
         let lib = Library(settings: settings, folder: dir)
 
         let phone = DeviceInfo(id: "dev-1", name: "Phone", model: "iPhone", platform: "iOS", osVersion: "27.0",
@@ -116,8 +120,12 @@ import Testing
 
     @MainActor @Test func markDeviceConnectedUpdatesInPlace() {
         let dir = FileManager.default.temporaryDirectory.appending(path: "beam-mark-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let settings = BeamSettings(defaults: UserDefaults(suiteName: "beam.mark.\(UUID().uuidString)")!)
+        let suite = "org.nx18.beam.test.mark.\(UUID().uuidString)"
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let settings = BeamSettings(defaults: UserDefaults(suiteName: suite)!)
         let lib = Library(settings: settings, folder: dir)
 
         lib.devices = [DeviceInfo(id: "dev-1", name: "Phone", model: "iPhone", platform: "iOS", osVersion: "27.0",
@@ -161,7 +169,9 @@ import Testing
         let s3 = CheckoutQuickStamp.capture(root)
         #expect(s3 != s2)
 
-        let defaults = UserDefaults(suiteName: "beam.stamp.\(UUID().uuidString)")!
+        let suite = "org.nx18.beam.test.stamp.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let defaults = UserDefaults(suiteName: suite)!
         let settings = BeamSettings(defaults: defaults)
         settings.nx18Folder = root
         let lib = Library(settings: settings, folder: root.appending(path: "lib"))
@@ -176,8 +186,12 @@ import Testing
 
     @MainActor @Test func statusRevisionAndJobFinishedHooks() {
         let dir = FileManager.default.temporaryDirectory.appending(path: "beam-hooks-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let settings = BeamSettings(defaults: UserDefaults(suiteName: "beam.hooks.\(UUID().uuidString)")!)
+        let suite = "org.nx18.beam.test.hooks.\(UUID().uuidString)"
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let settings = BeamSettings(defaults: UserDefaults(suiteName: suite)!)
         let lib = Library(settings: settings, folder: dir)
 
         let rev0 = lib.statusRevision

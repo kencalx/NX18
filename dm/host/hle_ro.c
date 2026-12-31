@@ -108,12 +108,22 @@ HLE_FORCE("_ZN2nn2ro10LoadModuleEPNS0_6ModuleEPKvPvmib", "load an NRO rewritten 
 HLE_FORCE("_ZN2nn2ro8FinalizeEv", "Initialize opened no ldr:ro session", void, h_ro_Finalize, void) { }
 
 HLE_FORCE("_ZN2nn2ro12UnloadModuleEPNS0_6ModuleE", "unload an NRO: its fini, then out of the symbol lookups", void, h_ro_UnloadModule, void *mod) {
-    module_t *m = module_from(mod);
-    if (!m || !m->loaded) { LOG("[RED] ro::UnloadModule: not a loaded module (%p)", mod); return; }
-    if (m->fini) ((void (*)(void))(m->base + m->fini))();   // as RoModule::CallFini
     pthread_mutex_lock(&g_ro_mu);
-    nro_unload(m);
-    ((ro_module *)mod)->state = 0; ((ro_module *)mod)->module = NULL;
+    ro_module *rm = (ro_module *)mod;
+    module_t *m = module_from(mod);
+    if (!m || !m->loaded || rm->state != 1) {
+        pthread_mutex_unlock(&g_ro_mu);
+        LOG("[RED] ro::UnloadModule: not a loaded module (%p)", mod);
+        return;
+    }
+    rm->state = 2;   // unloading: prevent concurrent second unload while fini runs
+    uint64_t fini_off = m->fini;
+    uint8_t *base = m->base;
+    pthread_mutex_unlock(&g_ro_mu);
+    if (fini_off) ((void (*)(void))(base + fini_off))();   // as RoModule::CallFini
+    pthread_mutex_lock(&g_ro_mu);
+    if (m->loaded) nro_unload(m);
+    rm->state = 0; rm->module = NULL;
     pthread_mutex_unlock(&g_ro_mu);
 }
 

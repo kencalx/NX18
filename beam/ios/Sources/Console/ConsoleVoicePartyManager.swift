@@ -11,7 +11,6 @@ import Observation
 
 enum ConsoleVoicePartyCodec {
     static let packetMagic = Data("NXVC".utf8)
-    static let noncePrefix = Data("NXV1".utf8)
     static let sampleRate: Double = 16_000
     static let frameSamples: Int = 320 // 20 ms at 16 kHz
     static let speechFlag: UInt8 = 0x01
@@ -338,6 +337,11 @@ private final class ConsoleVoiceUDPEngine: @unchecked Sendable {
             if err == nil {
                 self.receiveLoop(on: conn)
             } else {
+                self.lock.withLock {
+                    for (code, existing) in self.peerConnections where existing === conn {
+                        self.peerConnections.removeValue(forKey: code)
+                    }
+                }
                 conn.cancel()
             }
         }

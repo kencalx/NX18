@@ -129,10 +129,9 @@ static void jit_serve_load(const char *dir) {
         if (sscanf(line, "outcode\t%u\t%x\t%x\t%x", &kc, &oe, &oc, &os2) == 4 && kc < 8) { g_outcode[kc].set = 1; g_outcode[kc].entries = oe; g_outcode[kc].count = oc; g_outcode[kc].size = os2; continue; }
         if (strncmp(line, "req\t", 4)) continue;
         g_req = jit_grow(g_req, (size_t)(g_nreq + 1) * sizeof *g_req); jit_req *r = &g_req[g_nreq++]; memset(r, 0, sizeof *r);
-        char rel[16]; unsigned long long co, cs, roo, ros, oo, os; int off = 0;
+        unsigned long long co, cs, roo, ros, oo, os; int off = 0;
         if (sscanf(line, "req\t%32s\t%llu\t%llx\t%llx\t%llx\t%llx\t%d\t%llx\t%llx\t%n", r->key, (unsigned long long *)&r->cmd, &co, &cs, &roo, &ros, &r->ret, &oo, &os, &off) < 9 || !off) die("%s: bad row", path);
         r->code_off = co; r->code_size = cs; r->ro_off = roo; r->ro_size = ros; r->out_off = oo; r->out_size = os;
-        (void)rel;
         for (const char *q = line + off; *q && *q != '\n' && *q != '-';) {   // <out offset>=<region>+<offset>, comma-separated
             unsigned long long at, ro2; char nm[17]; int k = 0;
             if (sscanf(q, "%llx=%16[^+]+%llx%n", &at, nm, &ro2, &k) != 3) die("%s: bad relocation in %s", path, r->key);

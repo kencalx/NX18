@@ -1,6 +1,7 @@
 pub mod beam_client;
 pub mod beam_server;
 pub mod builder;
+pub mod pcm_ring;
 pub mod profile;
 pub mod social;
 pub mod stream_conn;

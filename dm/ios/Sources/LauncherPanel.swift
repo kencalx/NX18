@@ -328,6 +328,7 @@ struct GateShake: GeometryEffect {
 // MARK: - The panel
 
 struct GatePanel: View {
+    nonisolated static let shareNoticeChanged = Notification.Name("nx18.panel.shareNoticeChanged")
     @ObservedObject var m: LauncherModel
     @Binding var pages: [GatePage]          // the page stack: empty is the main page
     let focus: LauncherFocus?
@@ -389,6 +390,9 @@ struct GatePanel: View {
             }
         }
         .environment(\.gateRing, ringSpace)
+        .onReceive(NotificationCenter.default.publisher(for: Self.shareNoticeChanged)) { note in
+            if let text = note.object as? String { shareNotice = text }
+        }
 #if os(iOS)
         // Back by swiping right from the panel's leading edge, as iOS goes back (Apple HIG, Designing for iOS: let people swipe to go back, so the top corner's ‹ is not the
         // only way). The swipe has a 20 pt strip of its own along that edge, over the rows: on the rows themselves a sideways drag that started on one opened it (a tap)
@@ -541,12 +545,16 @@ struct GatePanel: View {
                 embeddedRow(s, focus: .tile(s.env), showDivider: idx < settings.count - 1)
             }
             HStack(spacing: 8) {
-                StadiumActionButton(title: "Copy Preset", destructive: false, focused: false, enabled: true) {
+                StadiumActionButton(title: "Copy Preset", destructive: false, focused: padShown && focus == .action("preset.copy"), enabled: true) {
+                    touch(.action("preset.copy"))
                     shareNotice = NX18ShareCode.copyPreset(from: m)
                 }
-                StadiumActionButton(title: "Import Preset", destructive: false, focused: false, enabled: true) {
+                .gateScrollID(LauncherFocus.action("preset.copy"))
+                StadiumActionButton(title: "Import Preset", destructive: false, focused: padShown && focus == .action("preset.import"), enabled: true) {
+                    touch(.action("preset.import"))
                     shareNotice = NX18ShareCode.importPresetFromClipboard(into: m)
                 }
+                .gateScrollID(LauncherFocus.action("preset.import"))
             }
             .padding(.top, 14)
             if let notice = shareNotice {
@@ -866,12 +874,16 @@ struct GatePanel: View {
                 #if os(iOS)
                 if embedded {
                     HStack(spacing: 8) {
-                        StadiumActionButton(title: "Copy Layout", destructive: false, focused: false, enabled: true) {
+                        StadiumActionButton(title: "Copy Layout", destructive: false, focused: padShown && focus == .action("touch.copy"), enabled: true) {
+                            touch(.action("touch.copy"))
                             shareNotice = NX18ShareCode.copyTouchLayout()
                         }
-                        StadiumActionButton(title: "Import Layout", destructive: false, focused: false, enabled: true) {
+                        .gateScrollID(LauncherFocus.action("touch.copy"))
+                        StadiumActionButton(title: "Import Layout", destructive: false, focused: padShown && focus == .action("touch.import"), enabled: true) {
+                            touch(.action("touch.import"))
                             shareNotice = NX18ShareCode.importTouchLayoutFromClipboard()
                         }
+                        .gateScrollID(LauncherFocus.action("touch.import"))
                     }
                     .padding(.top, 8)
                     if let notice = shareNotice {

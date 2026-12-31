@@ -165,7 +165,6 @@ pub struct RayApp {
     selected_program_index: Option<u32>,
     build_mode: BuildMode,
     compress_zstd: bool,
-    extras: ExtraMediaSpec,
     out_path: String,
     last_report: Option<BuildReport>,
     queue: Vec<QueueItem>,
@@ -175,7 +174,6 @@ pub struct RayApp {
     integrity_report: Option<IntegrityReport>,
     enrich_updates: Vec<PathBuf>,
     enrich_dlcs: Vec<PathBuf>,
-    enrich_extras: ExtraMediaSpec,
     last_enrich: Option<EnrichNxResult>,
     split_src: String,
     split_out_dir: String,
@@ -260,7 +258,6 @@ impl RayApp {
             selected_program_index: None,
             build_mode,
             compress_zstd,
-            extras: ExtraMediaSpec::default(),
             out_path: String::new(),
             last_report: None,
             queue: Vec::new(),
@@ -270,7 +267,6 @@ impl RayApp {
             integrity_report: None,
             enrich_updates: Vec::new(),
             enrich_dlcs: Vec::new(),
-            enrich_extras: ExtraMediaSpec::default(),
             last_enrich: None,
             split_src: String::new(),
             split_out_dir: String::new(),
@@ -307,6 +303,8 @@ impl RayApp {
 
     fn open_inspect_cart(&mut self, p: PathBuf, ctx: egui::Context) {
         self.inspect_path = Some(p.clone());
+        self.enrich_updates.clear();
+        self.enrich_dlcs.clear();
         self.last_enrich = None;
         if p.is_file() {
             self.busy_label = Some("Inspecting .nx Virtual Cart…".to_string());
@@ -456,6 +454,8 @@ impl RayApp {
                 WorkerMsg::EnrichDone(Ok(r)) => {
                     self.busy_label = None;
                     self.status_info = Some("Virtual Cart enriched and re-sealed (N18C).".to_string());
+                    self.enrich_updates.clear();
+                    self.enrich_dlcs.clear();
                     self.last_enrich = Some(r);
                 }
                 WorkerMsg::EnrichDone(Err(e)) => {
@@ -629,7 +629,13 @@ impl RayApp {
             udp_port: resp.udp_port,
             session_key_hex: resp.session_key_hex.clone(),
             initial_fps: resp.fps,
-            tunnel_host: if resp.used_remote_tunnel { Some("127.0.0.1".to_string()) } else { None },
+            tunnel_host: if resp.used_remote_tunnel {
+                Some("127.0.0.1".to_string())
+            } else if resp.tunnel_path.is_some() && resp.tunnel_port.is_some() {
+                Some(resp.connect_host.clone())
+            } else {
+                None
+            },
             tunnel_port: resp.tunnel_port,
             tunnel_path: resp.tunnel_path.clone(),
             tunnel_bearer_token: resp.tunnel_bearer_token.clone(),
@@ -776,7 +782,7 @@ impl RayApp {
             out_nx_path: PathBuf::from(self.out_path.trim()),
             mode: self.build_mode,
             compress_zstd: self.compress_zstd,
-            extras: self.extras.clone(),
+            extras: ExtraMediaSpec::default(),
         })
     }
 
@@ -1947,7 +1953,7 @@ impl RayApp {
                                     let ups = self.enrich_updates.clone();
                                     let dlcs = self.enrich_dlcs.clone();
                                     let keys = self.settings.valid_keys_path();
-                                    let extras = self.enrich_extras.clone();
+                                    let extras = ExtraMediaSpec::default();
                                     let zstd = self.compress_zstd;
                                     let tx = self.tx.clone();
                                     let ctx_c = ctx.clone();

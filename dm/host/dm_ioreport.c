@@ -15,6 +15,7 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sched.h>
 #include <time.h>
 
 typedef CFDictionaryRef (*ior_copy_group_fn)(CFStringRef, CFStringRef, uint64_t, uint64_t, uint64_t);
@@ -47,6 +48,7 @@ typedef struct {
 
 static dm_ior_ctx_t g_ior;
 static pthread_mutex_t g_ior_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint32_t g_ior_seq = 0;
 static _Atomic int32_t  g_ior_avail = 0;
 static _Atomic uint32_t g_ior_cpu_mw = 0;
 static _Atomic uint32_t g_ior_gpu_mw = 0;
@@ -54,6 +56,20 @@ static _Atomic uint32_t g_ior_ane_mw = 0;
 static _Atomic uint32_t g_ior_dram_mw = 0;
 static _Atomic uint32_t g_ior_pkg_mw = 0;
 static _Atomic uint64_t g_ior_updated_ns = 0;
+
+static void ior_publish_snapshot(int32_t avail, uint32_t cpu_mw, uint32_t gpu_mw,
+                                 uint32_t ane_mw, uint32_t dram_mw, uint32_t pkg_mw,
+                                 uint64_t updated_ns) {
+    atomic_fetch_add_explicit(&g_ior_seq, 1u, memory_order_acq_rel);
+    atomic_store_explicit(&g_ior_avail, avail, memory_order_relaxed);
+    atomic_store_explicit(&g_ior_cpu_mw, cpu_mw, memory_order_relaxed);
+    atomic_store_explicit(&g_ior_gpu_mw, gpu_mw, memory_order_relaxed);
+    atomic_store_explicit(&g_ior_ane_mw, ane_mw, memory_order_relaxed);
+    atomic_store_explicit(&g_ior_dram_mw, dram_mw, memory_order_relaxed);
+    atomic_store_explicit(&g_ior_pkg_mw, pkg_mw, memory_order_relaxed);
+    atomic_store_explicit(&g_ior_updated_ns, updated_ns, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_ior_seq, 1u, memory_order_release);
+}
 
 static uint64_t ior_now_ns(void) {
     struct timespec ts;
@@ -103,13 +119,13 @@ static void ior_sample_once_locked(void) {
                     return 0;
                 });
                 double pkg = cpu_mw + gpu_mw + ane_mw + dram_mw;
-                atomic_store_explicit(&g_ior_cpu_mw, (uint32_t)(cpu_mw + 0.5), memory_order_relaxed);
-                atomic_store_explicit(&g_ior_gpu_mw, (uint32_t)(gpu_mw + 0.5), memory_order_relaxed);
-                atomic_store_explicit(&g_ior_ane_mw, (uint32_t)(ane_mw + 0.5), memory_order_relaxed);
-                atomic_store_explicit(&g_ior_dram_mw, (uint32_t)(dram_mw + 0.5), memory_order_relaxed);
-                atomic_store_explicit(&g_ior_pkg_mw, (uint32_t)(pkg + 0.5), memory_order_relaxed);
-                atomic_store_explicit(&g_ior_updated_ns, now_ns, memory_order_release);
-                atomic_store_explicit(&g_ior_avail, 1, memory_order_release);
+                ior_publish_snapshot(1,
+                                     (uint32_t)(cpu_mw + 0.5),
+                                     (uint32_t)(gpu_mw + 0.5),
+                                     (uint32_t)(ane_mw + 0.5),
+                                     (uint32_t)(dram_mw + 0.5),
+                                     (uint32_t)(pkg + 0.5),
+                                     now_ns);
                 CFRelease(delta);
             }
         }
@@ -173,6 +189,7 @@ void dm_ioreport_start(void) {
     CFRelease(mdict);
     if (!sub || !sub_ch) {
         if (sub_ch) CFRelease(sub_ch);
+        if (sub) CFRelease((CFTypeRef)sub);
         dlclose(dl);
         memset(&g_ior, 0, sizeof g_ior);
         pthread_mutex_unlock(&g_ior_mu);
@@ -218,6 +235,8 @@ void dm_ioreport_stop(void) {
 
     if (tm) dispatch_source_cancel(tm);
     if (q) dispatch_sync(q, ^{});
+    if (tm) dispatch_release(tm);
+    if (q) dispatch_release(q);
 
     pthread_mutex_lock(&g_ior_mu);
     if (g_ior.prev_sample) { CFRelease(g_ior.prev_sample); g_ior.prev_sample = NULL; }
@@ -225,6 +244,7 @@ void dm_ioreport_stop(void) {
     if (g_ior.sub) { CFRelease((CFTypeRef)g_ior.sub); g_ior.sub = NULL; }
     if (g_ior.dl) { dlclose(g_ior.dl); g_ior.dl = NULL; }
     memset(&g_ior, 0, sizeof g_ior);
+    ior_publish_snapshot(0, 0, 0, 0, 0, 0, 0);
     pthread_mutex_unlock(&g_ior_mu);
 }
 
@@ -238,14 +258,24 @@ int dm_ioreport_read(dm_ioreport_sample_t *out) {
         }
         pthread_mutex_unlock(&g_ior_mu);
     }
-    out->available = atomic_load_explicit(&g_ior_avail, memory_order_acquire);
-    out->cpu_mw = atomic_load_explicit(&g_ior_cpu_mw, memory_order_relaxed);
-    out->gpu_mw = atomic_load_explicit(&g_ior_gpu_mw, memory_order_relaxed);
-    out->ane_mw = atomic_load_explicit(&g_ior_ane_mw, memory_order_relaxed);
-    out->dram_mw = atomic_load_explicit(&g_ior_dram_mw, memory_order_relaxed);
-    out->pkg_mw = atomic_load_explicit(&g_ior_pkg_mw, memory_order_relaxed);
-    out->updated_ns = atomic_load_explicit(&g_ior_updated_ns, memory_order_relaxed);
-    return out->available != 0;
+    for (;;) {
+        uint32_t seq1 = atomic_load_explicit(&g_ior_seq, memory_order_acquire);
+        if (seq1 & 1u) { sched_yield(); continue; }
+        dm_ioreport_sample_t snap;
+        snap.available = atomic_load_explicit(&g_ior_avail, memory_order_relaxed);
+        snap.cpu_mw = atomic_load_explicit(&g_ior_cpu_mw, memory_order_relaxed);
+        snap.gpu_mw = atomic_load_explicit(&g_ior_gpu_mw, memory_order_relaxed);
+        snap.ane_mw = atomic_load_explicit(&g_ior_ane_mw, memory_order_relaxed);
+        snap.dram_mw = atomic_load_explicit(&g_ior_dram_mw, memory_order_relaxed);
+        snap.pkg_mw = atomic_load_explicit(&g_ior_pkg_mw, memory_order_relaxed);
+        snap.updated_ns = atomic_load_explicit(&g_ior_updated_ns, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        uint32_t seq2 = atomic_load_explicit(&g_ior_seq, memory_order_acquire);
+        if (seq1 == seq2) {
+            *out = snap;
+            return out->available != 0;
+        }
+    }
 }
 
 #else

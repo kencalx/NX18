@@ -1361,8 +1361,6 @@ pub fn aes128_xts_nintendo_encrypt(key32: &[u8; 32], sector: u64, data: &mut [u8
 // ---------- Apple libcompression (-lcompression) ----------
 
 pub const COMPRESSION_LZ4_RAW: u32 = 0x0101;
-pub const COMPRESSION_ZLIB: u32 = 0x0205;
-pub const COMPRESSION_LZMA: u32 = 0x0306;
 
 #[cfg(target_vendor = "apple")]
 extern "C" {
@@ -1461,45 +1459,6 @@ pub fn lz4_raw_compress(src: &[u8]) -> Result<Vec<u8>> {
     #[cfg(not(target_vendor = "apple"))]
     {
         Ok(lz4_flex::block::compress(src))
-    }
-}
-
-pub fn lzma_decompress(src: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    if expected_len == 0 {
-        return Ok(Vec::new());
-    }
-    if expected_len > MAX_DECOMPRESS_BYTES {
-        bail!("LZMA decompress expected_len {expected_len} exceeds limit ({MAX_DECOMPRESS_BYTES})");
-    }
-    if src.is_empty() {
-        bail!("LZMA decompress: empty source for expected_len={expected_len}");
-    }
-    #[cfg(target_vendor = "apple")]
-    {
-        let mut out = Vec::new();
-        out.try_reserve_exact(expected_len)
-            .map_err(|e| anyhow::anyhow!("LZMA decompress alloc failed for {expected_len} bytes: {e}"))?;
-        out.resize(expected_len, 0);
-        let got = unsafe {
-            compression_decode_buffer(
-                out.as_mut_ptr(),
-                expected_len,
-                src.as_ptr(),
-                src.len(),
-                ptr::null_mut(),
-                COMPRESSION_LZMA,
-            )
-        };
-        if got != expected_len {
-            bail!("libcompression LZMA decompress failed: got {got} bytes, expected {expected_len}");
-        }
-        out.truncate(got);
-        Ok(out)
-    }
-    #[cfg(not(target_vendor = "apple"))]
-    {
-        let _ = (src, expected_len);
-        bail!("libcompression LZMA is only supported on Apple targets")
     }
 }
 

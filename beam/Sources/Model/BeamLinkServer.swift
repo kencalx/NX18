@@ -19,6 +19,7 @@ enum BeamLinkHTTP {
         let headers: [String: String]
         let body: Data
         let bodyFileURL: URL?
+        let peerAddress: String?
 
         init(
             method: String,
@@ -26,7 +27,8 @@ enum BeamLinkHTTP {
             query: [String: String],
             headers: [String: String],
             body: Data,
-            bodyFileURL: URL? = nil
+            bodyFileURL: URL? = nil,
+            peerAddress: String? = nil
         ) {
             self.method = method
             self.path = path
@@ -34,6 +36,19 @@ enum BeamLinkHTTP {
             self.headers = headers
             self.body = body
             self.bodyFileURL = bodyFileURL
+            self.peerAddress = peerAddress
+        }
+
+        func withPeerAddress(_ address: String?) -> Request {
+            Request(
+                method: method,
+                path: path,
+                query: query,
+                headers: headers,
+                body: body,
+                bodyFileURL: bodyFileURL,
+                peerAddress: address
+            )
         }
 
         var bearerToken: String? {
@@ -736,6 +751,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
     @ObservationIgnored private var pairLockoutUntil: Date?
     @ObservationIgnored private var failedJoinAttempts: [String: [Date]] = [:]
     @ObservationIgnored private var activeStream: ActiveStreamSession?
+    var isStreamingActive: Bool { activeStream != nil }
     @ObservationIgnored private weak var attachedLibrary: Library?
 
     nonisolated static let maxConcurrentClients = 16
@@ -1202,7 +1218,28 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
 
     private nonisolated static let maxShaderJobBodyBytes: Int64 = 256 * 1024 * 1024 // 256 MiB
     private nonisolated static let maxCodesignBodyBytes: Int64 = 512 * 1024 * 1024 // 512 MiB
+    private nonisolated static let maxSocialSyncBodyBytes = 4 * 1024 * 1024 // 4 MiB (avatar base64 + social state)
     private nonisolated static let maxRequestHeaderBytes = 65_536
+
+    private nonisolated static func peerIPAddress(for fd: Int32) -> String? {
+        var addr = sockaddr_storage()
+        var len = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let rc = withUnsafeMutablePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.getpeername(fd, sa, &len)
+            }
+        }
+        guard rc == 0 else { return nil }
+        var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        let grc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.getnameinfo(sa, len, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
+            }
+        }
+        guard grc == 0 else { return nil }
+        let bytes = host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
+    }
 
     private nonisolated static func isShaderCompilePath(_ path: String) -> Bool {
         path == "/api/shaders/compile" || path == "/api/v1/shaders/compile"
@@ -1395,8 +1432,11 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
                 }
             }
 
-            if acc.count > 1_048_576 {
-                let resp = BeamLinkHTTP.errorResponse(status: 400, message: "Request too large")
+            let isSocialSync = parsedHead?.method == "POST" && parsedHead?.path == "/api/v1/social/sync"
+            let maxBufferedBytes = isSocialSync ? Self.maxSocialSyncBodyBytes : 1_048_576
+            if acc.count > maxBufferedBytes {
+                let status = isSocialSync ? 413 : 400
+                let resp = BeamLinkHTTP.errorResponse(status: status, message: "Request too large")
                 Self.writeAll(fd: fd, data: resp)
                 return
             }
@@ -1406,7 +1446,8 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             }
         }
 
-        guard let request = parsedRequest else { return }
+        guard let rawRequest = parsedRequest else { return }
+        let request = rawRequest.withPeerAddress(Self.peerIPAddress(for: fd))
 
         // Hand off socket & temp file asynchronously without blocking a GCD thread in sema.wait().
         let uploadToClean = tempUploadURL
@@ -1805,14 +1846,14 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         }
 
         if request.method == "POST" && path == "/api/v1/stream/punch" {
-            guard let active = activeStream else {
-                return .data(BeamLinkHTTP.errorResponse(status: 404, message: "No active stream session"))
-            }
             let token = request.bearerToken
             let authorized = (token.map { authorize(token: $0) } ?? false)
-                || Self.streamTunnelRegistry.isAuthorizedGuestToken(token, sessionID: active.sessionID)
+                || (activeStream.map { Self.streamTunnelRegistry.isAuthorizedGuestToken(token, sessionID: $0.sessionID) } ?? false)
             guard authorized else {
                 return .data(BeamLinkHTTP.errorResponse(status: 401, message: "Unauthorized"))
+            }
+            guard activeStream != nil else {
+                return .data(BeamLinkHTTP.errorResponse(status: 409, message: "No active stream session"))
             }
             return .data(await handleStreamPunch(request))
         }
@@ -1827,15 +1868,15 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         }
 
         if request.method == "GET" && path == "/api/v1/saves/manifest" {
-            return .data(handleSaveSyncManifest(request, library: library))
+            return .data(await handleSaveSyncManifest(request, library: library))
         }
 
         if let tid = Self.saveSyncTitleID(from: path) {
             if request.method == "GET" {
-                return .data(handleSaveSyncGet(titleID: tid))
+                return .data(await handleSaveSyncGet(titleID: tid))
             }
             if request.method == "POST" {
-                return .data(handleSaveSyncPost(titleID: tid, request: request, library: library))
+                return .data(await handleSaveSyncPost(titleID: tid, request: request, library: library))
             }
         }
 
@@ -1848,7 +1889,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         }
 
         if request.method == "GET" && path == "/api/v1/games" {
-            return .data(handleListGames(library: library))
+            return .data(await handleListGames(library: library))
         }
 
         if request.method == "POST" && path == "/api/v1/builds" {
@@ -1889,7 +1930,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         }
 
         if request.method == "GET" && path == "/api/v1/miis/model-archive" {
-            return .data(handleMiiModelArchive())
+            return .data(await handleMiiModelArchive())
         }
 
         let segments = path.split(separator: "/").map(String.init)
@@ -1960,14 +2001,20 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
 
     nonisolated static func resolveShaderWorkerPython(checkout: NX18Checkout) -> String? {
         let fm = FileManager.default
-        var candidates: [String] = [
-            checkout.folder.appending(path: ".venv/bin/python3").path,
-            "/Volumes/LaCie/venv/bin/python3",
-        ]
+        var candidates: [String] = []
+        if let envPy = ProcessInfo.processInfo.environment["NX18_PYTHON"], !envPy.isEmpty {
+            candidates.append(envPy)
+        }
+        candidates.append(checkout.folder.appending(path: ".venv/bin/python3").path)
         if let checkoutPy = checkout.python(checkModules: false)?.path, !candidates.contains(checkoutPy) {
             candidates.append(checkoutPy)
         }
-        candidates.append("/usr/bin/python3")
+        candidates += [
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/usr/bin/python3",
+            "/Volumes/LaCie/venv/bin/python3",
+        ]
         return candidates.first { fm.isExecutableFile(atPath: $0) }
     }
 
@@ -2584,46 +2631,62 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         )
     }
 
-    private func handleListGames(library: Library) -> Data {
+    private func handleListGames(library: Library) async -> Data {
         let ordered = HomeShelf.order(library.games, installs: library.installs)
-        let summaries: [GameSummary] = ordered.map { g in
-            let tid = g.identity?.titleId.uppercased()
-            let hasMac = Self.resolveStreamMacApp(for: g, in: library) != nil
-            let hasIOS = BeamIOSInstaller.hasIOSBuild(for: g, settings: library.settings, installs: library.installs)
-            let romfsBytes = BeamIOSInstaller.romfsSizeBytes(for: g, settings: library.settings)
-            let ipaURL = BeamIOSInstaller.iosIPAURL(for: g, settings: library.settings)
-            let cartURL = BeamIOSInstaller.cartridgeArchiveURL(for: g, settings: library.settings)
-            let ipaSize = ipaURL.flatMap { (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) }
-            let cartSize = cartURL.flatMap { (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) }
-            let nxURL = VirtualCartManager.resolveVirtualCartURL(for: g) ?? VirtualCartManager.siblingVirtualCartURL(for: g)
-            let nxSize = nxURL.flatMap { (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) }
-            let nxPlayableReady = nxURL.map { Self.nxArchiveHasExtraFiles(at: $0) } ?? false
-            let isSw2 = tid?.hasPrefix("0400") == true || g.identity?.isSwitch2 == true
-            return GameSummary(
-                id: g.id.uuidString,
-                title: g.title,
-                titleID: tid,
-                isSwitch2: isSw2,
-                hasMacApp: hasMac,
-                hasIOSBuild: hasIOS,
-                romfsBytes: romfsBytes,
-                lastPlayed: HomeShelf.lastPlayed(g, installs: library.installs),
-                title_id: tid ?? g.id.uuidString,
-                version: g.lastBuild?.package ?? g.identity?.versions.first?.display ?? "1.0.0",
-                build_id: g.lastBuild?.build ?? g.identity?.versions.first?.build,
-                is_switch2: isSw2,
-                has_cartridge: hasIOS,
-                has_ipa: ipaURL != nil,
-                cartridge_size_bytes: cartSize ?? ipaSize ?? romfsBytes,
-                ipa_size_bytes: ipaSize,
-                has_nx_cart: nxURL != nil,
-                nx_size_bytes: nxSize,
-                nx_playable_ready: nxPlayableReady,
-                has_virtual_cart: nxURL != nil,
-                virtual_cart_playable: nxPlayableReady,
-                can_stream: hasMac
+        let installs = library.installs
+        struct GameInput: Sendable {
+            let game: LibraryGame
+            let hasMac: Bool
+            let lastPlayed: Date?
+        }
+        let inputs: [GameInput] = ordered.map { g in
+            GameInput(
+                game: g,
+                hasMac: Self.resolveStreamMacApp(for: g, in: library) != nil,
+                lastPlayed: HomeShelf.lastPlayed(g, installs: installs)
             )
         }
+        let buildSpace = library.settings.buildSpace
+        let summaries: [GameSummary] = await Task.detached(priority: .userInitiated) {
+            inputs.map { item in
+                let g = item.game
+                let tid = g.identity?.titleId.uppercased()
+                let hasIOS = BeamIOSInstaller.hasIOSBuildSync(game: g, buildSpace: buildSpace, installs: installs)
+                let romfsBytes = BeamIOSInstaller.romfsSizeBytesSync(game: g, buildSpace: buildSpace)
+                let ipaURL = BeamIOSInstaller.iosIPAURLSync(game: g, buildSpace: buildSpace)
+                let cartURL = BeamIOSInstaller.cartridgeArchiveURLSync(game: g, buildSpace: buildSpace)
+                let ipaSize = ipaURL.flatMap { (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) }
+                let cartSize = cartURL.flatMap { (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) }
+                let nxURL = VirtualCartManager.resolveVirtualCartURL(for: g) ?? VirtualCartManager.siblingVirtualCartURL(for: g)
+                let nxSize = nxURL.flatMap { (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) }
+                let nxPlayableReady = nxURL.map { Self.nxArchiveHasExtraFiles(at: $0) } ?? false
+                let isSw2 = tid?.hasPrefix("0400") == true || g.identity?.isSwitch2 == true
+                return GameSummary(
+                    id: g.id.uuidString,
+                    title: g.title,
+                    titleID: tid,
+                    isSwitch2: isSw2,
+                    hasMacApp: item.hasMac,
+                    hasIOSBuild: hasIOS,
+                    romfsBytes: romfsBytes,
+                    lastPlayed: item.lastPlayed,
+                    title_id: tid ?? g.id.uuidString,
+                    version: g.lastBuild?.package ?? g.identity?.versions.first?.display ?? "1.0.0",
+                    build_id: g.lastBuild?.build ?? g.identity?.versions.first?.build,
+                    is_switch2: isSw2,
+                    has_cartridge: hasIOS,
+                    has_ipa: ipaURL != nil,
+                    cartridge_size_bytes: cartSize ?? ipaSize ?? romfsBytes,
+                    ipa_size_bytes: ipaSize,
+                    has_nx_cart: nxURL != nil,
+                    nx_size_bytes: nxSize,
+                    nx_playable_ready: nxPlayableReady,
+                    has_virtual_cart: nxURL != nil,
+                    virtual_cart_playable: nxPlayableReady,
+                    can_stream: item.hasMac
+                )
+            }
+        }.value
         return BeamLinkHTTP.jsonResponse(GamesResponsePayload(games: summaries))
     }
 
@@ -2691,6 +2754,16 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         buildSocialSyncResponse(library: library)
     }
 
+    private nonisolated static func isValidAvatarImageData(_ data: Data) -> Bool {
+        guard data.count >= 16, data.count <= 1_048_576 else { return false }
+        let bytes = [UInt8](data.prefix(8))
+        let isJPEG = bytes.count >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
+        let isPNG = bytes.count >= 8
+            && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47
+            && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A
+        return isJPEG || isPNG
+    }
+
     private func handleSocialSyncPost(_ request: BeamLinkHTTP.Request, library: Library) -> Data {
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
@@ -2711,7 +2784,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             wroteProfile = true
         }
         if let picB64 = payload.profile_picture_base64, !picB64.isEmpty {
-            guard let picData = Data(base64Encoded: picB64), picData.count >= 16, picData.count <= 1_048_576 else {
+            guard let picData = Data(base64Encoded: picB64), Self.isValidAvatarImageData(picData) else {
                 return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid profile picture payload")
             }
             try? FileManager.default.createDirectory(at: localRoot, withIntermediateDirectories: true)
@@ -2733,8 +2806,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         }
 
         if let incomingState = payload.social_state {
-            let merged = SocialStateSnapshot.merge(local: SocialStore.shared.load(), remote: incomingState)
-            SocialStore.shared.save(merged)
+            _ = SocialManager.shared.applySyncedSnapshot(incomingState)
         }
 
         return buildSocialSyncResponse(library: library)
@@ -2758,43 +2830,52 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         saveSyncTitleID(from: path) != nil
     }
 
-    private func handleSaveSyncManifest(_ request: BeamLinkHTTP.Request, library: Library) -> Data {
+    private func handleSaveSyncManifest(_ request: BeamLinkHTTP.Request, library: Library) async -> Data {
+        let provider = saveRootProvider
         if let qtid = request.query["title_id"]?.trimmingCharacters(in: .whitespacesAndNewlines), !qtid.isEmpty {
             let tid = qtid.uppercased()
             guard BeamSaveSync.isValidTitleID(tid) else {
                 return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid title_id")
             }
-            let entry = BeamSaveSync.manifest(titleID: tid, saveRootProvider: saveRootProvider)
+            let entry = await Task.detached(priority: .userInitiated) {
+                BeamSaveSync.manifest(titleID: tid, saveRootProvider: provider)
+            }.value
             return BeamLinkHTTP.jsonResponse(SaveSyncManifestResponsePayload(saves: [entry]))
         }
         var seen = Set<String>()
-        var entries: [SaveSyncManifestEntry] = []
+        var tids: [String] = []
         for g in library.games {
             guard let raw = g.identity?.titleId.uppercased(), BeamSaveSync.isValidTitleID(raw),
                   seen.insert(raw).inserted else {
                 continue
             }
-            entries.append(BeamSaveSync.manifest(titleID: raw, saveRootProvider: saveRootProvider))
+            tids.append(raw)
         }
-        entries.sort { $0.title_id < $1.title_id }
+        let entries = await Task.detached(priority: .userInitiated) {
+            tids.map { BeamSaveSync.manifest(titleID: $0, saveRootProvider: provider) }
+                .sorted { $0.title_id < $1.title_id }
+        }.value
         return BeamLinkHTTP.jsonResponse(SaveSyncManifestResponsePayload(saves: entries))
     }
 
-    private func handleSaveSyncGet(titleID: String) -> Data {
+    private func handleSaveSyncGet(titleID: String) async -> Data {
         guard BeamSaveSync.isValidTitleID(titleID) else {
             return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid title_id")
         }
-        do {
-            let bundle = try BeamSaveSync.exportBundle(titleID: titleID, saveRootProvider: saveRootProvider)
-            return BeamLinkHTTP.jsonResponse(bundle)
-        } catch let err as BeamSaveSyncError {
-            return BeamLinkHTTP.errorResponse(status: err.httpStatus, message: err.localizedDescription)
-        } catch {
-            return BeamLinkHTTP.errorResponse(status: 500, message: error.localizedDescription)
-        }
+        let provider = saveRootProvider
+        return await Task.detached(priority: .userInitiated) {
+            do {
+                let bundle = try BeamSaveSync.exportBundle(titleID: titleID, saveRootProvider: provider)
+                return BeamLinkHTTP.jsonResponse(bundle)
+            } catch let err as BeamSaveSyncError {
+                return BeamLinkHTTP.errorResponse(status: err.httpStatus, message: err.localizedDescription)
+            } catch {
+                return BeamLinkHTTP.errorResponse(status: 500, message: error.localizedDescription)
+            }
+        }.value
     }
 
-    private func handleSaveSyncPost(titleID: String, request: BeamLinkHTTP.Request, library: Library) -> Data {
+    private func handleSaveSyncPost(titleID: String, request: BeamLinkHTTP.Request, library: Library) async -> Data {
         let tid = titleID.uppercased()
         guard BeamSaveSync.isValidTitleID(tid) else {
             return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid title_id")
@@ -2807,31 +2888,35 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
            playingGame.identity?.titleId.uppercased() == tid {
             return BeamLinkHTTP.errorResponse(status: 409, message: "Cannot overwrite save while this title is running")
         }
-        let rawBody: Data
-        if let fileURL = request.bodyFileURL {
-            guard let loaded = try? Data(contentsOf: fileURL, options: .mappedIfSafe) else {
-                return BeamLinkHTTP.errorResponse(status: 500, message: "Could not read uploaded save bundle")
+        let provider = saveRootProvider
+        let snapMgr = saveSnapshotManager
+        return await Task.detached(priority: .userInitiated) {
+            let rawBody: Data
+            if let fileURL = request.bodyFileURL {
+                guard let loaded = try? Data(contentsOf: fileURL, options: .mappedIfSafe) else {
+                    return BeamLinkHTTP.errorResponse(status: 500, message: "Could not read uploaded save bundle")
+                }
+                rawBody = loaded
+            } else {
+                rawBody = request.body
             }
-            rawBody = loaded
-        } else {
-            rawBody = request.body
-        }
-        guard let bundle = try? JSONDecoder().decode(SaveSyncBundlePayload.self, from: rawBody) else {
-            return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid save bundle JSON")
-        }
-        do {
-            let updated = try BeamSaveSync.importBundle(
-                bundle,
-                expectedTitleID: tid,
-                snapshotManager: saveSnapshotManager,
-                saveRootProvider: saveRootProvider
-            )
-            return BeamLinkHTTP.jsonResponse(updated)
-        } catch let err as BeamSaveSyncError {
-            return BeamLinkHTTP.errorResponse(status: err.httpStatus, message: err.localizedDescription)
-        } catch {
-            return BeamLinkHTTP.errorResponse(status: 500, message: error.localizedDescription)
-        }
+            guard let bundle = try? JSONDecoder().decode(SaveSyncBundlePayload.self, from: rawBody) else {
+                return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid save bundle JSON")
+            }
+            do {
+                let updated = try BeamSaveSync.importBundle(
+                    bundle,
+                    expectedTitleID: tid,
+                    snapshotManager: snapMgr,
+                    saveRootProvider: provider
+                )
+                return BeamLinkHTTP.jsonResponse(updated)
+            } catch let err as BeamSaveSyncError {
+                return BeamLinkHTTP.errorResponse(status: err.httpStatus, message: err.localizedDescription)
+            } catch {
+                return BeamLinkHTTP.errorResponse(status: 500, message: error.localizedDescription)
+            }
+        }.value
     }
 
     // MARK: - Beam Stream v1 Control Plane
@@ -3165,9 +3250,6 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         }
         session.task?.cancel()
         SocialManager.shared.setStreamQuietMode(false)
-        if isRunning, port > 0, bonjourRef == nil {
-            registerBonjourService(port: port)
-        }
         return session.pid
     }
 
@@ -3219,10 +3301,8 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
 
     private func handleStreamJoin(_ request: BeamLinkHTTP.Request) -> Data {
         let now = Date()
-        let peerKey = request.headers["x-forwarded-for"]
-            ?? request.headers["x-real-ip"]
-            ?? request.headers["host"]
-            ?? "default"
+        // Key rate limiting strictly on the socket peer IP (never spoofable client headers).
+        let peerKey = request.peerAddress ?? "local"
         var bucket = (failedJoinAttempts[peerKey] ?? []).filter { now.timeIntervalSince($0) < 60 }
         if bucket.count >= Self.maxFailedJoinAttemptsPerMinute {
             failedJoinAttempts[peerKey] = bucket
@@ -3231,8 +3311,13 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         func recordFailure() {
             bucket.append(now)
             if failedJoinAttempts.count >= 64 && failedJoinAttempts[peerKey] == nil {
-                if let oldestKey = failedJoinAttempts.keys.first {
-                    failedJoinAttempts.removeValue(forKey: oldestKey)
+                // Prune expired buckets first; if still at cap, evict the oldest-last-attempt (LRU) bucket.
+                for (k, times) in failedJoinAttempts where times.allSatisfy({ now.timeIntervalSince($0) >= 60 }) {
+                    failedJoinAttempts.removeValue(forKey: k)
+                }
+                if failedJoinAttempts.count >= 64,
+                   let lruKey = failedJoinAttempts.min(by: { ($0.value.last ?? .distantPast) < ($1.value.last ?? .distantPast) })?.key {
+                    failedJoinAttempts.removeValue(forKey: lruKey)
                 }
             }
             failedJoinAttempts[peerKey] = bucket
@@ -3382,6 +3467,20 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         Self.streamTunnelRegistry.isAuthorizedGuestToken(token, sessionID: sessionID)
     }
 
+    private final class MonotonicCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: UInt64 = 0
+        func next() -> UInt64 {
+            lock.withLock {
+                value &+= 1
+                if value == 0 { value = 1 }
+                return value
+            }
+        }
+    }
+
+    private nonisolated static let punchSeq = MonotonicCounter()
+
     nonisolated private static func buildPunchReqPacket(
         masterKeyHex: String,
         slot: UInt8,
@@ -3423,7 +3522,8 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         payload.append(contentsOf: addr16)
 
         // Pack NX1S datagram under master key (DIR_C2H = 0x00483243, pktType = 0x14 DM_SPKT_PUNCH_REQ)
-        let seq: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000) | 1
+        // Strictly monotonic counter starting at 1 so (master_key, nonce) is never reused.
+        let seq: UInt64 = Self.punchSeq.next()
         var hdr = Data(capacity: 16)
         var magic = UInt32(0x5331_584E).littleEndian
         withUnsafeBytes(of: &magic) { hdr.append(contentsOf: $0) }
@@ -3606,6 +3706,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             task: nil
         )
         session.task = Task { @MainActor [weak self] in
+            defer { try? FileManager.default.removeItem(at: stunFileURL) }
             guard let server = self else { return }
             do {
                 if !Self.appHasCurrentStreamHost(appURL) || !Self.appHasMatchingShaderLibrary(appURL) {
@@ -3619,23 +3720,27 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
                         )
                     }.value
                 }
+                guard !Task.isCancelled, server.activeStream?.sessionID == sessionID else {
+                    return
+                }
                 _ = try await GamePlayer.play(appURL, extraEnvironment: env, onStart: { [weak server] pid in
                     Task { @MainActor in
                         if server?.activeStream?.sessionID == sessionID {
                             server?.activeStream?.pid = pid
+                        } else if pid > 0 {
+                            _ = Darwin.kill(pid, SIGTERM)
                         }
                     }
                 })
             } catch {
-                server.lastError = "Beam Stream failed to launch: \(error.localizedDescription)"
+                if server.activeStream?.sessionID == sessionID {
+                    server.lastError = "Beam Stream failed to launch: \(error.localizedDescription)"
+                }
             }
             if server.activeStream?.sessionID == sessionID {
                 server.activeStream = nil
                 Self.streamTunnelRegistry.deactivateSession(sessionID)
                 SocialManager.shared.setStreamQuietMode(false)
-                if server.isRunning, server.port > 0, server.bonjourRef == nil {
-                    server.registerBonjourService(port: server.port)
-                }
             }
         }
         Self.streamTunnelRegistry.activateSession(sessionID)
@@ -4083,12 +4188,22 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         guard let nxURL = VirtualCartManager.resolveVirtualCartURL(for: game) ?? VirtualCartManager.siblingVirtualCartURL(for: game) else {
             return .data(BeamLinkHTTP.errorResponse(status: 404, message: "Virtual Cart (.nx) not found for \(game.title)"))
         }
-        if let fh = try? FileHandle(forReadingFrom: nxURL) {
-            let magic = try? fh.read(upToCount: 4)
-            try? fh.close()
-            guard magic == Data("N18C".utf8) else {
-                return .data(BeamLinkHTTP.errorResponse(status: 409, message: "Virtual Cart must be NX 18 N18C-sealed; rebuild or upgrade required"))
-            }
+        let stdPath = nxURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let fd = Darwin.open(stdPath, O_RDONLY)
+        guard fd >= 0 else {
+            return .data(BeamLinkHTTP.errorResponse(status: 500, message: "Virtual Cart (.nx) could not be opened for verification"))
+        }
+        var st = stat()
+        let fstatOK = Darwin.fstat(fd, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
+        let sealedSlot: N18CActiveSlot? = (fstatOK && st.st_size >= 8192)
+            ? Self.readN18CActiveSlot(fd: fd, fileSize: UInt64(st.st_size))
+            : nil
+        Darwin.close(fd)
+        guard fstatOK else {
+            return .data(BeamLinkHTTP.errorResponse(status: 500, message: "Virtual Cart (.nx) could not be verified"))
+        }
+        guard sealedSlot != nil else {
+            return .data(BeamLinkHTTP.errorResponse(status: 409, message: "Virtual Cart must be NX 18 N18C-sealed; rebuild or upgrade required"))
         }
         var safeName = Self.sanitizeDownloadFilename(nxURL.lastPathComponent, fallback: VirtualCartManager.sanitizeFilename(game.title) + ".nx")
         if !safeName.lowercased().hasSuffix(".nx") {
@@ -4229,36 +4344,43 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         if let cached = nxExtraCache.get(key) {
             return cached
         }
-        let found = readNXArchiveHasExtraFiles(path: stdPath, fileSize: fileSize)
+        let found = readNXArchiveHasExtraFiles(fd: fd, fileSize: fileSize)
         nxExtraCache.set(key, value: found)
         return found
     }
 
-    private nonisolated static func readNXArchiveHasExtraFiles(path: String, fileSize: UInt64) -> Bool {
-        let fd = Darwin.open(path, O_RDONLY)
-        guard fd >= 0 else { return false }
-        defer { Darwin.close(fd) }
+    private struct N18CActiveSlot: Sendable {
+        let generation: UInt64
+        let catOff: UInt64
+        let catSize: UInt64
+        let key: [UInt8]
+        let ivPrefix: [UInt8]
+    }
 
-        func preadExact(offset: UInt64, count: Int) -> [UInt8]? {
-            guard count >= 0, offset <= fileSize, UInt64(count) <= fileSize - offset else { return nil }
-            var buf = [UInt8](repeating: 0, count: count)
-            var done = 0
-            while done < count {
-                let n = buf.withUnsafeMutableBytes { raw -> Int in
-                    guard let base = raw.baseAddress else { return -1 }
-                    return Darwin.pread(fd, base.advanced(by: done), count - done, off_t(offset + UInt64(done)))
-                }
-                if n > 0 {
-                    done += n
-                } else if n < 0 && errno == EINTR {
-                    continue
-                } else {
-                    return nil
-                }
+    private nonisolated static func preadExact(fd: Int32, fileSize: UInt64, offset: UInt64, count: Int) -> [UInt8]? {
+        guard count >= 0, offset <= fileSize, UInt64(count) <= fileSize - offset else { return nil }
+        var buf = [UInt8](repeating: 0, count: count)
+        var done = 0
+        while done < count {
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.pread(fd, base.advanced(by: done), count - done, off_t(offset + UInt64(done)))
             }
-            return buf
+            if n > 0 {
+                done += n
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
         }
+        return buf
+    }
 
+    /// Validates strictly sealed NX 18 `N18C` header slots (magic `"N18C"`, seal tag `"NX18S001"`,
+    /// non-zero 16-byte nonce, XOR-sealed CRC32C `^ 0x4E583138`) and returns the highest-generation
+    /// valid slot. Legacy unsealed `NXAR` archives are strictly rejected.
+    private nonisolated static func readN18CActiveSlot(fd: Int32, fileSize: UInt64) -> N18CActiveSlot? {
         func readU16LE(_ b: [UInt8], _ o: Int) -> UInt16 {
             UInt16(b[o]) | (UInt16(b[o + 1]) << 8)
         }
@@ -4272,78 +4394,15 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             UInt64(readU32LE(b, o)) | (UInt64(readU32LE(b, o + 4)) << 32)
         }
 
-        func unsealPayload(_ buf: inout [UInt8], offset: UInt64, seal: (key: [UInt8], ivPrefix: [UInt8])?) -> Bool {
-            guard let seal, !buf.isEmpty else { return true }
-            let dataStart: UInt64 = 8192
-            let endOff = offset &+ UInt64(buf.count)
-            if endOff <= dataStart { return true }
-            var pos = 0
-            var curOff = offset
-            if curOff < dataStart {
-                let skip = Int(dataStart - curOff)
-                pos += skip
-                curOff = dataStart
-            }
-            var blk = curOff >> 4
-            let rem = Int(curOff & 15)
-            if rem != 0 {
-                var ctrBlk = [UInt8](repeating: 0, count: 16)
-                for i in 0..<8 { ctrBlk[i] = seal.ivPrefix[i] }
-                for i in 0..<8 { ctrBlk[8 + i] = UInt8((blk >> (56 - 8 * i)) & 0xFF) }
-                var ks = [UInt8](repeating: 0, count: 16)
-                var moved = 0
-                let st = CCCrypt(
-                    CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES), CCOptions(kCCOptionECBMode),
-                    seal.key, 16, nil, ctrBlk, 16, &ks, 16, &moved
-                )
-                guard st == kCCSuccess, moved == 16 else { return false }
-                let first = min(16 - rem, buf.count - pos)
-                for i in 0..<first { buf[pos + i] ^= ks[rem + i] }
-                pos += first
-                blk &+= 1
-            }
-            if pos < buf.count {
-                var iv = [UInt8](repeating: 0, count: 16)
-                for i in 0..<8 { iv[i] = seal.ivPrefix[i] }
-                for i in 0..<8 { iv[8 + i] = UInt8((blk >> (56 - 8 * i)) & 0xFF) }
-                var cref: CCCryptorRef?
-                let st = CCCryptorCreateWithMode(
-                    CCOperation(kCCEncrypt), CCMode(kCCModeCTR), CCAlgorithm(kCCAlgorithmAES),
-                    CCPadding(ccNoPadding), iv, seal.key, 16, nil, 0, 0,
-                    CCModeOptions(kCCModeOptionCTR_BE), &cref
-                )
-                guard st == kCCSuccess, let cref else { return false }
-                defer { CCCryptorRelease(cref) }
-                let restLen = buf.count - pos
-                var moved = 0
-                let ust = buf.withUnsafeMutableBytes { raw -> CCCryptorStatus in
-                    guard let base = raw.baseAddress?.advanced(by: pos) else { return CCCryptorStatus(kCCMemoryFailure) }
-                    return CCCryptorUpdate(cref, base, restLen, base, restLen, &moved)
-                }
-                guard ust == kCCSuccess, moved == restLen else { return false }
-            }
-            return true
-        }
-
-        // Select the valid header slot (0 or 4096) with the highest generation.
-        var bestSlot: (generation: UInt64, catOff: UInt64, catSize: UInt64, seal: (key: [UInt8], ivPrefix: [UInt8])?)?
+        let sealTag: [UInt8] = [0x4E, 0x58, 0x31, 0x38, 0x53, 0x30, 0x30, 0x31] // "NX18S001"
+        var bestSlot: N18CActiveSlot?
         for slotOff: UInt64 in [0, 4096] {
-            guard let hdr = preadExact(offset: slotOff, count: 256) else { continue }
-            let isN18C = hdr[0] == 0x4E && hdr[1] == 0x31 && hdr[2] == 0x38 && hdr[3] == 0x43 // "N18C"
-            let isNXAR = hdr[0] == 0x4E && hdr[1] == 0x58 && hdr[2] == 0x41 && hdr[3] == 0x52 // "NXAR"
-            guard isN18C || isNXAR else { continue }
-            let wantCRC = crc32c(hdr[0..<252]) ^ (isN18C ? 0x4E58_3138 : 0)
+            guard let hdr = preadExact(fd: fd, fileSize: fileSize, offset: slotOff, count: 256) else { continue }
+            guard hdr[0] == 0x4E && hdr[1] == 0x31 && hdr[2] == 0x38 && hdr[3] == 0x43 else { continue } // "N18C" only
+            let wantCRC = crc32c(hdr[0..<252]) ^ 0x4E58_3138
             guard wantCRC == readU32LE(hdr, 252) else { continue }
-            var seal: (key: [UInt8], ivPrefix: [UInt8])? = nil
-            if isN18C {
-                let tag: [UInt8] = [0x4E, 0x58, 0x31, 0x38, 0x53, 0x30, 0x30, 0x31] // "NX18S001"
-                guard Array(hdr[228..<236]) == tag, hdr[236..<252].contains(where: { $0 != 0 }) else {
-                    continue
-                }
-                var kdfIn = Array("NX18-EXCLUSIVE-VIRTUAL-CART-V01!".utf8)
-                kdfIn.append(contentsOf: hdr[236..<252])
-                let dk = Array(SHA256.hash(data: kdfIn))
-                seal = (Array(dk[0..<16]), Array(dk[16..<24]))
+            guard Array(hdr[228..<236]) == sealTag, hdr[236..<252].contains(where: { $0 != 0 }) else {
+                continue
             }
             let major = readU16LE(hdr, 4)
             let minor = readU16LE(hdr, 6)
@@ -4359,13 +4418,93 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
                   catOff <= archiveSize, catSize <= archiveSize - catOff else {
                 continue
             }
+            var kdfIn = Array("NX18-EXCLUSIVE-VIRTUAL-CART-V01!".utf8)
+            kdfIn.append(contentsOf: hdr[236..<252])
+            let dk = Array(SHA256.hash(data: kdfIn))
             if bestSlot == nil || generation > bestSlot!.generation {
-                bestSlot = (generation, catOff, catSize, seal)
+                bestSlot = N18CActiveSlot(
+                    generation: generation,
+                    catOff: catOff,
+                    catSize: catSize,
+                    key: Array(dk[0..<16]),
+                    ivPrefix: Array(dk[16..<24])
+                )
             }
         }
-        guard let active = bestSlot,
-              var catHead = preadExact(offset: active.catOff, count: 128),
-              unsealPayload(&catHead, offset: active.catOff, seal: active.seal),
+        return bestSlot
+    }
+
+    private nonisolated static func readNXArchiveHasExtraFiles(fd: Int32, fileSize: UInt64) -> Bool {
+        func readU16LE(_ b: [UInt8], _ o: Int) -> UInt16 {
+            UInt16(b[o]) | (UInt16(b[o + 1]) << 8)
+        }
+        func readU32LE(_ b: [UInt8], _ o: Int) -> UInt32 {
+            UInt32(b[o])
+                | (UInt32(b[o + 1]) << 8)
+                | (UInt32(b[o + 2]) << 16)
+                | (UInt32(b[o + 3]) << 24)
+        }
+        func readU64LE(_ b: [UInt8], _ o: Int) -> UInt64 {
+            UInt64(readU32LE(b, o)) | (UInt64(readU32LE(b, o + 4)) << 32)
+        }
+
+        func unsealPayload(_ buf: inout [UInt8], offset: UInt64, slot: N18CActiveSlot) -> Bool {
+            guard !buf.isEmpty else { return true }
+            let dataStart: UInt64 = 8192
+            let endOff = offset &+ UInt64(buf.count)
+            if endOff <= dataStart { return true }
+            var pos = 0
+            var curOff = offset
+            if curOff < dataStart {
+                let skip = Int(dataStart - curOff)
+                pos += skip
+                curOff = dataStart
+            }
+            var blk = curOff >> 4
+            let rem = Int(curOff & 15)
+            if rem != 0 {
+                var ctrBlk = [UInt8](repeating: 0, count: 16)
+                for i in 0..<8 { ctrBlk[i] = slot.ivPrefix[i] }
+                for i in 0..<8 { ctrBlk[8 + i] = UInt8((blk >> (56 - 8 * i)) & 0xFF) }
+                var ks = [UInt8](repeating: 0, count: 16)
+                var moved = 0
+                let st = CCCrypt(
+                    CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES), CCOptions(kCCOptionECBMode),
+                    slot.key, 16, nil, ctrBlk, 16, &ks, 16, &moved
+                )
+                guard st == kCCSuccess, moved == 16 else { return false }
+                let first = min(16 - rem, buf.count - pos)
+                for i in 0..<first { buf[pos + i] ^= ks[rem + i] }
+                pos += first
+                blk &+= 1
+            }
+            if pos < buf.count {
+                var iv = [UInt8](repeating: 0, count: 16)
+                for i in 0..<8 { iv[i] = slot.ivPrefix[i] }
+                for i in 0..<8 { iv[8 + i] = UInt8((blk >> (56 - 8 * i)) & 0xFF) }
+                var cref: CCCryptorRef?
+                let st = CCCryptorCreateWithMode(
+                    CCOperation(kCCEncrypt), CCMode(kCCModeCTR), CCAlgorithm(kCCAlgorithmAES),
+                    CCPadding(ccNoPadding), iv, slot.key, 16, nil, 0, 0,
+                    CCModeOptions(kCCModeOptionCTR_BE), &cref
+                )
+                guard st == kCCSuccess, let cref else { return false }
+                defer { CCCryptorRelease(cref) }
+                let restLen = buf.count - pos
+                var moved = 0
+                let ust = buf.withUnsafeMutableBytes { raw -> CCCryptorStatus in
+                    guard let base = raw.baseAddress?.advanced(by: pos) else { return CCCryptorStatus(kCCMemoryFailure) }
+                    return CCCryptorUpdate(cref, base, restLen, base, restLen, &moved)
+                }
+                guard ust == kCCSuccess, moved == restLen else { return false }
+            }
+            return true
+        }
+
+        // Strict N18C-only active slot validation (legacy unsealed NXAR reports false so conversion upgrades it).
+        guard let active = readN18CActiveSlot(fd: fd, fileSize: fileSize),
+              var catHead = preadExact(fd: fd, fileSize: fileSize, offset: active.catOff, count: 128),
+              unsealPayload(&catHead, offset: active.catOff, slot: active),
               catHead[0] == 0x4E, catHead[1] == 0x58, catHead[2] == 0x43, catHead[3] == 0x54, // "NXCT"
               readU16LE(catHead, 4) == 1,
               readU16LE(catHead, 6) == 128,
@@ -4378,8 +4517,8 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         guard nexts > 0, nexts <= 4096, extOff != 0, (extOff % 8) == 0 else { return false }
         let extBytes = UInt64(nexts) * 32
         guard extOff <= active.catSize, extBytes <= active.catSize - extOff,
-              var extTable = preadExact(offset: active.catOff + extOff, count: Int(extBytes)),
-              unsealPayload(&extTable, offset: active.catOff + extOff, seal: active.seal) else {
+              var extTable = preadExact(fd: fd, fileSize: fileSize, offset: active.catOff + extOff, count: Int(extBytes)),
+              unsealPayload(&extTable, offset: active.catOff + extOff, slot: active) else {
             return false
         }
 
@@ -4393,8 +4532,8 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             let pSize = readU64LE(extTable, base + 24)
             guard eflags == 0, okind == 0, pSize == 16,
                   pOff <= active.catSize, pSize <= active.catSize - pOff,
-                  var payload = preadExact(offset: active.catOff + pOff, count: 16),
-                  unsealPayload(&payload, offset: active.catOff + pOff, seal: active.seal) else {
+                  var payload = preadExact(fd: fd, fileSize: fileSize, offset: active.catOff + pOff, count: 16),
+                  unsealPayload(&payload, offset: active.catOff + pOff, slot: active) else {
                 return false
             }
             // "NXEX", version == 1, header_size == 16, reserved == 0
@@ -4651,10 +4790,16 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         ))
     }
 
-    func handleMiiModelArchive(store: NX18MiiStore = .shared) -> Data {
+    func handleMiiModelArchive(store: NX18MiiStore = .shared) async -> Data {
         store.refreshMiiModelStatus()
-        guard store.hasMiiModelAssets,
-              let archive = try? NX18MiiStore.packMiiModelArchiveData(from: store.modelRoot) else {
+        guard store.hasMiiModelAssets else {
+            return BeamLinkHTTP.errorResponse(status: 404, message: "MiiModel (0100000000000802) assets are not imported on this Mac")
+        }
+        let root = store.modelRoot
+        let archive = await Task.detached(priority: .userInitiated) {
+            try? NX18MiiStore.packMiiModelArchiveData(from: root)
+        }.value
+        guard let archive else {
             return BeamLinkHTTP.errorResponse(status: 404, message: "MiiModel (0100000000000802) assets are not imported on this Mac")
         }
         return BeamLinkHTTP.response(

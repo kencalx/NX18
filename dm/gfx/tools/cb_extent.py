@@ -59,19 +59,34 @@ def extents(source, bindings):
 
 
 WRITE = re.compile(r"\s*(?:=(?!=)|[-+*/%&|^]=|<<=|>>=|\+\+|--)")
+MUT_DEV_REF_FN = re.compile(
+    r"\b([A-Za-z_]\w*)\s*\([^;{}]*?(?<!const\s)\bdevice\s+(?!const\b)[^,;{}()]*&\s*[A-Za-z_]\w*[^;{}]*\)\s*\{"
+)
 
 
 def unwritten(source, bindings):
     """The storage slots (sbuf bindings) the shader never writes: every use of the name is (*<set>.<name>)._m0[...] read as a value. A use followed by an assignment, after
-    an address-of (atomics take &...), or of any other form (the pointer handed to a function) counts as a write. SPIRV-Cross types every storage buffer Ryujinx emits as
-    writable (device, not const device), so the host takes a binding as written unless the table lists it"""
+    an address-of (atomics take &...), prefixed by ++/--, passed to a helper taking a mutable `device T&` reference, or of any other form (the pointer handed to a function)
+    counts as a write. SPIRV-Cross types every storage buffer Ryujinx emits as writable (device, not const device), so the host takes a binding as written unless the table lists it"""
+    mut_ref_fns = set(MUT_DEV_REF_FN.findall(source))
     out = []
     for b in bindings:
         if b.get("kind") != abi.KIND_SBUF or "reg" not in b: continue
         name = "spvDescriptorSet0." + b["msl_name"]; ok = True
         for m in re.finditer(r"\(\*" + re.escape(name) + r"\b", source):
             j = m.end()
-            if source[m.start() - 1:m.start()] == "&" or not source.startswith(")._m0[", j): ok = False; break
+            # Reject address-of (& (*...)) and prefix ++/-- (including through optional enclosing parens).
+            li = m.start() - 1
+            while li >= 0 and source[li] in " \t": li -= 1
+            if li >= 0 and (source[li] == "&" or (li >= 1 and source[li - 1:li + 1] in ("++", "--"))):
+                ok = False; break
+            lp = li
+            while lp >= 0 and source[lp] == "(":
+                lp -= 1
+                while lp >= 0 and source[lp] in " \t": lp -= 1
+            if lp != li and lp >= 0 and (source[lp] == "&" or (lp >= 1 and source[lp - 1:lp + 1] in ("++", "--"))):
+                ok = False; break
+            if not source.startswith(")._m0[", j): ok = False; break
             j += len(")._m0"); depth = 0
             while j < len(source):   # the index and any further [..] or .member
                 c = source[j]
@@ -80,6 +95,24 @@ def unwritten(source, bindings):
                 elif depth == 0 and not (c == "." or c.isalnum() or c == "_"): break
                 j += 1
             if WRITE.match(source, j): ok = False; break
+            # Reject passing the lvalue element directly to a helper function declaring a mutable `device T&` parameter.
+            if mut_ref_fns and li >= 0 and source[li] in "(,":
+                ri = j
+                while ri < len(source) and source[ri] in " \t": ri += 1
+                if ri < len(source) and source[ri] in ",)":
+                    # Walk back to the enclosing call's opening `(` to identify the callee name.
+                    k, pd = li, 0
+                    while k >= 0:
+                        ch = source[k]
+                        if ch == ")": pd += 1
+                        elif ch == "(":
+                            if pd == 0: break
+                            pd -= 1
+                        k -= 1
+                    if k > 0:
+                        cm = re.search(r"([A-Za-z_]\w*)\s*$", source[max(0, k - 80):k])
+                        if cm and cm.group(1) in mut_ref_fns:
+                            ok = False; break
         if ok and len(re.findall(re.escape(name) + r"\b", source)) == len(re.findall(r"\(\*" + re.escape(name) + r"\b", source)):
             out.append(b["reg"])
     return sorted(set(out))

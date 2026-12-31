@@ -37,7 +37,7 @@ final class PackagingManager {
     private let serverQueue = DispatchQueue(label: "org.nx18.beam.ios.ipaserver")
     private var servedIPADataURL: URL?
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
-    private var gameplayObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var gameplayObserver: NSObjectProtocol?
 
     init() {
         refreshVaultStatus()
@@ -49,6 +49,12 @@ final class PackagingManager {
             MainActor.assumeIsolated {
                 self?.stopLocalIPAServer()
             }
+        }
+    }
+
+    deinit {
+        if let obs = gameplayObserver {
+            NotificationCenter.default.removeObserver(obs)
         }
     }
 

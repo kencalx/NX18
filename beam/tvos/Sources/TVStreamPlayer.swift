@@ -191,6 +191,7 @@ final class TVStreamPlayer {
         }
         hapticEngines.removeAll()
         displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: true)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         phase = .stopped
     }
 
@@ -236,6 +237,16 @@ final class TVStreamPlayer {
             let objID = ObjectIdentifier(ctrl)
             if hasHaptics && hapticEngines[objID] == nil,
                let eng = ctrl.haptics?.createEngine(withLocality: .default) {
+                eng.resetHandler = { [weak self] in
+                    Task { @MainActor [weak self] in
+                        try? self?.hapticEngines[objID]?.start()
+                    }
+                }
+                eng.stoppedHandler = { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        _ = self?.hapticEngines.removeValue(forKey: objID)
+                    }
+                }
                 try? eng.start()
                 hapticEngines[objID] = eng
             }
@@ -418,12 +429,18 @@ private final class TVStreamWorker: @unchecked Sendable {
             pendingAudioBuffers = 0
             audioStarted = false
         }
-        lock.withLock {
-            if sockFD >= 0 {
-                _ = Darwin.shutdown(sockFD, SHUT_RDWR)
-                Darwin.close(sockFD)
-                sockFD = -1
-            }
+        let fdToClose = lock.withLock { () -> Int32 in
+            let f = sockFD
+            sockFD = -1
+            return f
+        }
+        if fdToClose >= 0 {
+            _ = Darwin.shutdown(fdToClose, SHUT_RDWR)
+        }
+        // Wait for runSocketLoop on ioQueue to observe running == false and exit poll/recvmsg before closing fd.
+        ioQueue.sync {}
+        if fdToClose >= 0 {
+            Darwin.close(fdToClose)
         }
     }
 
@@ -725,6 +742,9 @@ private final class TVStreamWorker: @unchecked Sendable {
             kCVPixelBufferPixelFormatTypeKey: Int(pixFmt),
             kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
         ]
+        if CMFormatDescriptionGetMediaSubType(fd) == kCMVideoCodecType_AV1 {
+            VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_AV1)
+        }
         var sess: VTDecompressionSession?
         let st = VTDecompressionSessionCreate(
             allocator: kCFAllocatorDefault,

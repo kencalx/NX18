@@ -124,8 +124,8 @@ final class BeamMultiplayerCapability {
             }
 
             let finishedStamps = pending.map(\.stamp)
-            await MainActor.run {
-                let mgr = BeamMultiplayerCapability.shared
+            await MainActor.run { [weak self] in
+                guard let mgr = self else { return }
                 for st in finishedStamps {
                     mgr.inFlightStamps.remove(st)
                 }
@@ -341,15 +341,60 @@ final class BeamMultiplayerCapability {
         let outPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = FileHandle.nullDevice
+        proc.standardInput = FileHandle.nullDevice
+
+        final class ProbeBox: @unchecked Sendable {
+            let lock = NSLock()
+            var data = Data()
+            var timedOut = false
+            func append(_ chunk: Data) {
+                guard !chunk.isEmpty else { return }
+                lock.lock(); data.append(chunk); lock.unlock()
+            }
+            func finish(_ tail: Data) -> Data {
+                lock.lock()
+                if !tail.isEmpty { data.append(tail) }
+                let copy = data
+                lock.unlock()
+                return copy
+            }
+        }
+        let box = ProbeBox()
+        let doneSem = DispatchSemaphore(value: 0)
+        let readFH = outPipe.fileHandleForReading
+        readFH.readabilityHandler = { fh in
+            let chunk = fh.availableData
+            if chunk.isEmpty {
+                fh.readabilityHandler = nil
+            } else {
+                box.append(chunk)
+            }
+        }
+        proc.terminationHandler = { _ in
+            doneSem.signal()
+        }
         do {
             try proc.run()
+            try? outPipe.fileHandleForWriting.close()
         } catch {
+            proc.terminationHandler = nil
+            readFH.readabilityHandler = nil
+            try? readFH.close()
+            try? outPipe.fileHandleForWriting.close()
             return [:]
         }
-        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        guard proc.terminationStatus == 0,
-              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        if doneSem.wait(timeout: .now() + .seconds(30)) == .timedOut {
+            box.lock.withLock { box.timedOut = true }
+            if proc.isRunning { proc.terminate() }
+            _ = doneSem.wait(timeout: .now() + .seconds(2))
+        }
+        readFH.readabilityHandler = nil
+        let tail = box.lock.withLock { box.timedOut } ? Data() : readFH.readDataToEndOfFile()
+        try? readFH.close()
+        let timedOut = box.lock.withLock { box.timedOut }
+        guard !timedOut, proc.terminationStatus == 0 else { return [:] }
+        let data = box.finish(tail)
+        guard let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return [:]
         }
         var out: [String: Bool?] = [:]
@@ -376,7 +421,15 @@ final class BeamMultiplayerCapability {
     private static func cacheKey(source: URL, macApp: URL?) -> String {
         if let macApp {
             let dmDir = macApp.appending(path: "Contents/Resources/dm", directoryHint: .isDirectory)
-            return "app|\(fileStamp(dmDir))"
+            // Include .patched.bin file stamps so in-place binary updates invalidate cached capability.
+            var parts = [fileStamp(dmDir)]
+            if let items = try? FileManager.default.contentsOfDirectory(at: dmDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                for item in items where item.lastPathComponent.hasSuffix(".patched.bin") {
+                    parts.append(fileStamp(item))
+                }
+            }
+            parts.sort()
+            return "app|\(parts.joined(separator: ";"))"
         }
         return "src|\(fileStamp(source))"
     }

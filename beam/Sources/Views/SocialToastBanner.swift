@@ -68,18 +68,11 @@ struct SocialToastBannerView: View {
         social.dismissToast()
         if let roomStr = toast.roomURL,
            let url = URL(string: roomStr),
-           let invite = BeamMultiplayerInvite.parse(url) {
-            if invite.mode == .zerotier, let net = invite.zeroTierNetworkID, !settings.isZeroTierNetworkIDValid {
-                settings.zeroTierNetworkID = net
-            }
-            if let match = library.games.first(where: { $0.identity?.titleId.uppercased() == invite.titleID }) {
-                library.openPage(match.id)
-                if library.macApp(match.id) != nil {
-                    library.play(match.id, multiplayerOverride: invite.launchOverride)
-                }
-                return
-            }
+           let invite = BeamMultiplayerInvite.parse(url),
+           library.joinMultiplayerInvite(invite) {
+            return
         }
+        social.requestedConversationCode = toast.friendCode
         openWindow(id: "friends")
     }
 }

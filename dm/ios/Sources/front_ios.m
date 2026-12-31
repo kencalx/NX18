@@ -491,7 +491,7 @@ static const char *picture_name(DmPictureMode m) { return m == DmPictureFill ? "
     }
 }
 - (void)applyVitals:(int)level {   // Vitals: DM_SHOW_FPS at Play (0 off, 1 Standard, 2 Detailed), then the in-game menu's tile (on writes 1)
-    if (level && !self.vitals) { self.vitals = dm_vitals_view(); [self.view addSubview:self.vitals]; }   // above the pad, which hides while a controller is connected
+    if (!self.vitals) { self.vitals = dm_vitals_view(); [self.view addSubview:self.vitals]; }   // always attached (hidden while level == 0) so double-tap peek, controller chord & 30 s Benchmark work when launched with DM_SHOW_FPS=0
     dm_vitals_set_level(level);
     [self.view setNeedsLayout];
 }
@@ -867,6 +867,8 @@ static void front_ios_heat_timer_set_active(int active) {
     }
 }
 static void front_ios_power_watch(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
     dm_thermal_set((int)NSProcessInfo.processInfo.thermalState);
     (void)dm_power_detail_on();
     UIDevice.currentDevice.batteryMonitoringEnabled = YES; battery_cache(); atomic_store(&g_bat_on, 1);
@@ -914,6 +916,7 @@ static void front_ios_power_watch(void) {
         if (level >= 1 && dm_fs_memory_pressure) dm_fs_memory_pressure(level);
     });
     dispatch_resume(mp);
+    });
 }
 
 // Vitals' level (DmVitals.m, NX18-X2.0 vitals.md §4): DM_SHOW_FPS (the launcher, Documents/env.txt) as 0 off, 1 Standard, 2 Detailed, or YES / NO; without it the IPA's DMShowFPS
@@ -941,7 +944,7 @@ void front_progress(const char *title, long done, long total) {
     void (*hook)(const char *, long, long) = front_progress_hook;
     if (hook) { dispatch_async(dispatch_get_main_queue(), ^{ hook(tt.UTF8String, done, total); if (!tt) dm_gamepad_hint(); }); return; }   // the host app draws it (front.h)
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!tt) { [g_prog removeFromSuperview]; g_prog = nil; dm_gamepad_hint(); return; }   // the screen goes: the menu button it covered shows for 5 s (DmGamepad.m)
+        if (!tt) { [g_prog removeFromSuperview]; g_prog = nil; g_prog_title = nil; g_prog_bar = nil; g_prog_count = nil; dm_gamepad_hint(); return; }   // the screen goes: the menu button it covered shows for 5 s (DmGamepad.m)
         if (!g_prog) {
             UIView *root = g_root.view; if (!root) return;
             g_prog = [[UIView alloc] initWithFrame:root.bounds]; g_prog.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -1001,10 +1004,10 @@ static void front_ios_notify_setup(void) {   // at each start: the delegate, and
     g_notify_delegate = [DmNotifyDelegate new]; c.delegate = g_notify_delegate;
     [c removeAllPendingNotificationRequests]; [c removeAllDeliveredNotifications];
 }
-extern int dm_beam_is_console_app(void) __attribute__((weak));
-extern void dm_beam_prepare_exit_to_overview(void) __attribute__((weak));
+__attribute__((weak)) int dm_beam_is_console_app(void) { return 0; }
+__attribute__((weak)) void dm_beam_prepare_exit_to_overview(void) {}
 static void front_ios_notify_ask(void) {   // iOS asks the player only while the choice is not made, so this shows a prompt at the first start alone
-    if (!multi_program() && !(dm_beam_is_console_app && dm_beam_is_console_app())) return;
+    if (!multi_program() && !dm_beam_is_console_app()) return;
     [UNUserNotificationCenter.currentNotificationCenter requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound completionHandler:^(BOOL granted, NSError *e) {
         LOG("front end: notifications %s%s%s", granted ? "allowed" : "not allowed", e ? ": " : "", e ? e.localizedDescription.UTF8String : ""); }];
 }
@@ -1409,6 +1412,8 @@ static void front_ios_audio_io_poll(void) {
 }
 static void front_ios_audio_apply(void) { dm_audio_suspend(g_audio_bg || g_audio_intr); }
 static void front_ios_audio_watch(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserverForName:AVAudioSessionDidBecomeInactiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
         AVAudioSessionDeactivationContext *c = n.userInfo[AVAudioSessionDeactivationContextKey];
@@ -1464,6 +1469,7 @@ static void front_ios_audio_watch(void) {
         front_ios_spatial_route(s);
         dm_audio_route_changed();
     }];
+    });
 }
 
 // Scene lifecycle (called by SceneDelegate in main.m): 0 resign active, 1 enter background, 2 return to foreground, 3 become active. On entering background, freeze the guest clock and suspend after in-flight GPU work completes (submitting GPU work in background gets the process killed).
@@ -1694,15 +1700,8 @@ static void amiibo_record_recent(NSString *fileName) {
 }
 
 static NSString *amiibo_resolve_dir_path(void) {
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *preferred = nil;
     NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSString *docAmiibo = doc.length > 0 ? [doc stringByAppendingPathComponent:@"amiibo"] : nil;
-    if (docAmiibo.length > 0) {
-        BOOL isDir = NO;
-        if ([fm fileExistsAtPath:docAmiibo isDirectory:&isDir] && isDir) return docAmiibo;
-    }
-    return preferred.length > 0 ? preferred : docAmiibo;
+    return doc.length > 0 ? [doc stringByAppendingPathComponent:@"amiibo"] : nil;
 }
 
 static void amiibo_scan_url_and_report(NSURL *url, BOOL removeTemp, BOOL scoped, uint64_t gen, UIViewController *dismissingController) {

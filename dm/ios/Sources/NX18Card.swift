@@ -15,7 +15,7 @@ enum NX18ProfileMiiHook {
     @MainActor static var openStudio: (() -> Void)? = nil
 }
 
-enum NX18CardItem: String, Sendable, CaseIterable { case close, appearance, orientation, gateAtStart, picture, name, profile, folder, saves, captures, art, manual, discord }
+enum NX18CardItem: String, Sendable, CaseIterable { case close, appearance, orientation, gateAtStart, picture, name, miiStudio, discordImport, profile, folder, saves, captures, art, manual, discord }
 
 // What the card's Profile rows show and do; the platform builds it (iOS: from NX18ProfileFlow). nil: the card shows no Profile section
 struct NX18CardProfile {
@@ -31,6 +31,7 @@ struct NX18CardProfile {
 }
 
 struct NX18Card: View {
+    nonisolated static let discordImportTrigger = Notification.Name("nx18.card.discordImport")
     let gameVersion: String?
     let focused: NX18CardItem?            // the pad's focus inside the card (nil: no pad)
     let glyphs: NXPadGlyphs?
@@ -40,6 +41,9 @@ struct NX18Card: View {
     var scrolls = false                   // iPhone landscape: the header stays, the body scrolls under it
     var adjustArt: (() -> Void)? = nil    // Adjust art: the Gate's framing mode for the key art (ArtFocus.swift); nil without key art, and the row is not shown
     var openManual: (() -> Void)? = NX18Manual.url == nil ? nil : { NX18Manual.open() }   // the NX 18 Manual (docs/manual): shown when the app carries it
+    var gateAtStartOn: Bool? = nil
+    var gateAtStartLocked: Bool? = nil
+    var toggleGateAtStart: (() -> Void)? = nil
     @State private var look = NX18Appearance.current
     @State private var discordOnline: Int? = NX18Discord.cachedOnlineCount
     @State private var discordImporting = false
@@ -66,6 +70,7 @@ struct NX18Card: View {
         .nx18Surface(RoundedRectangle(cornerRadius: 26, style: .continuous), fill: GateColor.slab, hairline: GateColor.hairline, tint: Color.black.opacity(0.25), art: art)
         .shadow(color: .black.opacity(0.35), radius: 18, y: 8)
         .onReceive(NotificationCenter.default.publisher(for: NX18Appearance.changed)) { _ in look = NX18Appearance.current }
+        .onReceive(NotificationCenter.default.publisher(for: Self.discordImportTrigger)) { _ in triggerDiscordImport() }
         #if os(iOS)
         .onReceive(NotificationCenter.default.publisher(for: DmOrientation.changed)) { _ in
             orientation = UserDefaults.standard.string(forKey: "launcher.DM_ORIENTATION")
@@ -134,7 +139,8 @@ struct NX18Card: View {
         case .profile?, .saves?, .captures?: return "Change"
         case .folder?: return "Choose"
         case .art?: return "Adjust"
-        case .manual?, .discord?: return "Open"
+        case .manual?, .discord?, .miiStudio?: return "Open"
+        case .discordImport?: return "Import"
         case .picture?, .name?: return "Edit"
         default: return "Close"
         }
@@ -217,25 +223,14 @@ struct NX18Card: View {
                     Text("Open").nxFont(.caption, weight: .semibold).foregroundStyle(GateColor.line)
                 }
                 .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 44)
-                .background(Capsule(style: .continuous).fill(GateColor.tile))
+                .background(Capsule(style: .continuous).fill(focused == .miiStudio ? GateColor.lit : GateColor.tile))
+                .overlay { if focused == .miiStudio { Capsule(style: .continuous).strokeBorder(GateColor.ring, lineWidth: 2).padding(-3).allowsHitTesting(false) } }
                 .contentShape(Capsule(style: .continuous))
             }
-            .buttonStyle(NX18PressStyle())
+            .buttonStyle(NX18PressStyle()).id(NX18CardItem.miiStudio)
         }
         if p.choosePicture != nil || p.editName != nil {
-            Button {
-                guard !discordImporting else { return }
-                discordImporting = true
-                discordNote = nil
-                Task { @MainActor in
-                    let res = await NX18Discord.importProfile()
-                    discordImporting = false
-                    switch res {
-                    case .success(let summary): discordNote = summary
-                    case .failure(let err): if err != .cancelled { discordNote = err.message }
-                    }
-                }
-            } label: {
+            Button { triggerDiscordImport() } label: {
                 HStack(spacing: 8) {
                     if discordImporting {
                         ProgressView().controlSize(.small)
@@ -251,10 +246,11 @@ struct NX18Card: View {
                     Text("Discord").nxFont(.caption, weight: .semibold).foregroundStyle(GateColor.line)
                 }
                 .padding(.horizontal, 12).frame(maxWidth: .infinity, minHeight: 44)
-                .background(Capsule(style: .continuous).fill(GateColor.tile))
+                .background(Capsule(style: .continuous).fill(focused == .discordImport ? GateColor.lit : GateColor.tile))
+                .overlay { if focused == .discordImport { Capsule(style: .continuous).strokeBorder(GateColor.ring, lineWidth: 2).padding(-3).allowsHitTesting(false) } }
                 .contentShape(Capsule(style: .continuous))
             }
-            .buttonStyle(NX18PressStyle())
+            .buttonStyle(NX18PressStyle()).id(NX18CardItem.discordImport)
             .disabled(discordImporting)
             if let note = discordNote {
                 Text(note).nxFont(.caption).foregroundStyle(GateColor.muted).fixedSize(horizontal: false, vertical: true)
@@ -355,27 +351,42 @@ struct NX18Card: View {
     }
     #endif
 
+    private func triggerDiscordImport() {
+        guard !discordImporting else { return }
+        discordImporting = true
+        discordNote = nil
+        Task { @MainActor in
+            let res = await NX18Discord.importProfile()
+            discordImporting = false
+            switch res {
+            case .success(let summary): discordNote = summary
+            case .failure(let err): if err != .cancelled { discordNote = err.message }
+            }
+        }
+    }
+
     @AppStorage("launcher.skip") private var skipAtStart = false
     private var gateAtStartRow: some View {
-        let locked = ProcessInfo.processInfo.environment["DM_ENV_FILE_KEYS"]?.split(separator: " ").contains("DM_LAUNCHER") == true
+        let locked = gateAtStartLocked ?? LauncherModel.launcherSetByEnv()
+        let isOn = gateAtStartOn ?? !skipAtStart
         return Button {
             guard !locked else { return }
-            skipAtStart.toggle()
+            if let toggleGateAtStart { toggleGateAtStart() } else { skipAtStart.toggle() }
         } label: {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Gate at start").nxFont(.subheadline, weight: .semibold).foregroundStyle(locked ? GateColor.disabled : GateColor.text)
-                    Text(locked ? "Set by an env file" : "Show this launcher before the game starts.").nxFont(.caption).foregroundStyle(GateColor.muted)
+                    Text(locked ? "Set by an env file or launch" : "Show this launcher before the game starts.").nxFont(.caption).foregroundStyle(GateColor.muted)
                 }
                 Spacer(minLength: 8)
-                OnOffCapsule(on: !skipAtStart, enabled: !locked)
+                OnOffCapsule(on: isOn, enabled: !locked)
             }
             .padding(.horizontal, 12).frame(minHeight: 46)
             .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(focused == .gateAtStart ? GateColor.lit : GateColor.tile))
             .overlay { if focused == .gateAtStart { RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(GateColor.ring, lineWidth: 2).padding(-3).allowsHitTesting(false) } }
         }
         .buttonStyle(NX18PressStyle())
-        .accessibilityLabel("Gate at start").accessibilityValue(skipAtStart ? "Off" : "On").accessibilityAddTraits(.isToggle)
+        .accessibilityLabel("Gate at start").accessibilityValue(isOn ? "On" : "Off").accessibilityAddTraits(.isToggle)
     }
 
     // "Appearance ‹ Match device ›": ‹ and › step it (44 × 46 pt), a tap on the value steps it on, a sideways swipe steps it. Each step applies at once (§20.5b)
@@ -847,7 +858,7 @@ enum NX18Manual {
 #if os(iOS)
 import QuickLook
 /// Quick Look over whatever the key window shows (the Gate, or the in-game menu's card)
-@MainActor final class NX18ManualPreview: NSObject, QLPreviewControllerDataSource {
+@MainActor final class NX18ManualPreview: NSObject, QLPreviewControllerDataSource, QLPreviewControllerDelegate {
     private static var current: NX18ManualPreview?
     nonisolated private let item: URL
     private init(_ u: URL) { item = u }
@@ -855,11 +866,14 @@ import QuickLook
         guard let root = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first?.rootViewController else { return }
         var top = root; while let p = top.presentedViewController { top = p }
         let src = NX18ManualPreview(u); current = src
-        let q = QLPreviewController(); q.dataSource = src
+        let q = QLPreviewController(); q.dataSource = src; q.delegate = src
         top.present(q, animated: true)
     }
     nonisolated func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
     nonisolated func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { item as NSURL }
+    nonisolated func previewControllerDidDismiss(_ controller: QLPreviewController) {
+        Task { @MainActor in NX18ManualPreview.current = nil }
+    }
 }
 
 /// Renders a crisp Switch 2–style "Play Card" PNG on demand via SwiftUI `ImageRenderer` (zero idle/in-game cost).
@@ -1120,7 +1134,7 @@ enum NX18ShareCode {
                 guard m.canPick(s, val) else { continue }
                 m.pick(s, val); applied += 1
             } else if s.kind == "range" {
-                guard s.validRangeValue(val) != nil else { continue }
+                guard !m.locked(s), m.inactiveWhy(s) == nil, s.validRangeValue(val) != nil else { continue }
                 m.values[env] = val; applied += 1
             } else {
                 guard val == s.onValue || val == s.offValue else { continue }

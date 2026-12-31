@@ -54,17 +54,6 @@ static inline int deswz_direct_bpp_idx(uint32_t bpb) {
     }
 }
 
-static inline MTLPixelFormat deswz_direct_view_pf(uint32_t bpb) {
-    switch (bpb) {
-        case 1: return MTLPixelFormatR8Uint;
-        case 2: return MTLPixelFormatR16Uint;
-        case 4: return MTLPixelFormatR32Uint;
-        case 8: return MTLPixelFormatRG32Uint;
-        case 16: return MTLPixelFormatRGBA32Uint;
-        default: return MTLPixelFormatInvalid;
-    }
-}
-
 // Uncompressed ordinary color formats whose bits can be written through an integer view (R8/R16/R32/RG32/RGBA32Uint).
 // Excludes depth/stencil, packed 16-bit (RGB565/RGBA4/BGR5A1 — distinct Metal view class), 3-component, and block-compressed formats.
 static int deswz_direct_fmt_ok(int fmt, uint32_t *out_bpb) {
@@ -203,21 +192,6 @@ int nvn_deswz_gpu_direct_rid_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4Argume
     [table setTexture:uint_view_rid atIndex:0];
     [enc dispatchThreadgroups:MTLSizeMake((w + 7u) / 8u, (h + 3u) / 4u, z_count) threadsPerThreadgroup:MTLSizeMake(8, 4, 1)];
     return 0;
-}
-int nvn_deswz_gpu_direct_b_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table, int *bound,
-                              id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off,
-                              const nvn_texdesc *d, unsigned level, id<MTLTexture> view) {
-    uint32_t bpb = 0;
-    if (!d || !view || !deswz_direct_fmt_ok(d->format, &bpb)) return -1;
-    MTLTextureType want_tt = (d->target == 2) ? MTLTextureType3D : MTLTextureType2DArray;
-    if (view.pixelFormat != deswz_direct_view_pf(bpb) || view.textureType != want_tt) return -1;
-    return nvn_deswz_gpu_direct_rid_m4(enc, table, bound, params, params_off, src, src_off, d, level,
-                                       view.gpuResourceID, view.mipmapLevelCount, view.arrayLength);
-}
-int nvn_deswz_gpu_direct_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table,
-                            id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off,
-                            const nvn_texdesc *d, unsigned level, id<MTLTexture> view) {
-    return nvn_deswz_gpu_direct_b_m4(enc, table, NULL, params, params_off, src, src_off, d, level, view);
 }
 
 // Block rows [row0, row0 + nrows) of one level and layer (row0 a multiple of a GOB block's rows, 8 << th; nrows clipped to the level), into dst from dst_off on: the band's GOB blocks lie
