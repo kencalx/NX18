@@ -84,8 +84,9 @@ import argparse, concurrent.futures, contextlib, filecmp, hashlib, json, os, re,
 from pathlib import Path
 from typing import NamedTuple
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_DM_ROOT = Path(os.environ['NX18_REPO']) / 'dm' if os.environ.get('NX18_REPO') else Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(_DM_ROOT / 'tools'))
+sys.path.insert(0, str(_DM_ROOT / 'gfx' / 'tools'))
 import romfs, shader_lib, shared_cache   # the libraries may be one file (shader_lib.py), read in place; metal-tt alone needs files of its own (real_libraries)
 import dmsh_abi as abi, dmsh_side
 import vol_space   # the space metal-tt may write, with what APFS frees on demand
@@ -189,7 +190,7 @@ MESH_NOP_LIB, MESH_NOP_ENTRY = 'host_mesh_nop', 'dm_mesh_nop'
 HOST_MSL = {NOP_LIB: 'nop_frag.metal', MESH_NOP_LIB: 'mesh_nop.metal'}
 HOST_MSL_STD = '-std=metal4.1'   # host_msl.py's STD: the host compiles its own shaders as MSL 4.1
 HOST_LIBS = {}
-DM = Path(__file__).resolve().parents[2]
+DM = _DM_ROOT
 
 
 def lib_path(lib_dir, lib):
@@ -1475,7 +1476,7 @@ def tool_version(platform):
     return r.stdout.strip().splitlines()[0]
 
 
-IOS_PROJECT = Path(__file__).resolve().parents[2] / 'ios' / 'project.yml'
+IOS_PROJECT = DM / 'ios' / 'project.yml'
 
 
 def ios_deployment_target(project=IOS_PROJECT):
@@ -2949,7 +2950,7 @@ def main(argv=None):
     if a.batch_size < 0: ap.error('--batch-size must be zero or positive')
     g, game_mod = None, None
     if a.game:
-        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'games')); import game as game_mod
+        sys.path.insert(0, str(DM / 'games')); import game as game_mod
         g = game_mod.load(a.game)
         a.pairs = a.pairs or [str(g.table('shader_pairs.tsv')), str(g.table('pso_pairs.tsv'))]
         a.shader_map = a.shader_map or [str(g.table('shader_map.tsv'))]; a.manifest = a.manifest or [str(g.table('pso_manifest.tsv'))]

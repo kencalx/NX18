@@ -162,12 +162,14 @@ fn push_video_bounded(q: &mut VecDeque<QueuedVideo>, item: QueuedVideo) {
     q.push_back(item);
 }
 
+/// Frees a heap-allocated NUL-terminated string previously returned by `nx18_ray_*`.
+///
+/// # Safety
+/// `ptr` must be null or a pointer previously returned by this crate that has not yet been freed.
 #[no_mangle]
-pub extern "C" fn nx18_ray_string_free(ptr: *mut c_char) {
+pub unsafe extern "C" fn nx18_ray_string_free(ptr: *mut c_char) {
     if !ptr.is_null() {
-        unsafe {
-            let _ = CString::from_raw(ptr);
-        }
+        let _ = CString::from_raw(ptr);
     }
 }
 
@@ -235,12 +237,16 @@ pub extern "C" fn nx18_ray_set_profile_name(name: *const c_char) -> *mut c_char 
     into_cstr(&out)
 }
 
+/// Updates the local profile avatar image from raw encoded bytes.
+///
+/// # Safety
+/// If `len > 0` and `bytes` is non-null, `bytes` must point to at least `len` readable bytes.
 #[no_mangle]
-pub extern "C" fn nx18_ray_set_profile_avatar(bytes: *const u8, len: usize) -> *mut c_char {
+pub unsafe extern "C" fn nx18_ray_set_profile_avatar(bytes: *const u8, len: usize) -> *mut c_char {
     let raw = if bytes.is_null() || len == 0 {
         &[][..]
     } else {
-        unsafe { std::slice::from_raw_parts(bytes, len) }
+        std::slice::from_raw_parts(bytes, len)
     };
     let out = with_core(|c| match c.profile.set_picture_bytes(raw) {
         Ok(()) => {
@@ -674,8 +680,13 @@ pub extern "C" fn nx18_ray_poll_haptics_json() -> *mut c_char {
     }
 }
 
+/// Sends the latest controller, motion, and touch state to the active stream worker.
+///
+/// # Safety
+/// If `touch_floats` is non-null and `touch_float_count >= 3`, `touch_floats` must point to at
+/// least `touch_float_count.min(12)` readable `f32` values.
 #[no_mangle]
-pub extern "C" fn nx18_ray_send_input_state(
+pub unsafe extern "C" fn nx18_ray_send_input_state(
     buttons: u64,
     lx: i32,
     ly: i32,
@@ -704,7 +715,7 @@ pub extern "C" fn nx18_ray_send_input_state(
     };
     if !touch_floats.is_null() && touch_float_count >= 3 {
         let n = touch_float_count.min(12);
-        let slice = unsafe { std::slice::from_raw_parts(touch_floats, n) };
+        let slice = std::slice::from_raw_parts(touch_floats, n);
         for chunk in slice.chunks_exact(3).take(4) {
             inp.touches.push(TouchPoint {
                 id: chunk[0] as u8,
@@ -1024,12 +1035,12 @@ mod tests {
         let cdir = CString::new(tmp.to_string_lossy().as_ref()).unwrap();
         let init_ptr = nx18_ray_init(cdir.as_ptr());
         let init_str = read_cstr(init_ptr);
-        nx18_ray_string_free(init_ptr);
+        unsafe { nx18_ray_string_free(init_ptr) };
         assert!(init_str.contains("\"ok\":true"), "{init_str}");
 
         let prof_ptr = nx18_ray_get_profile_json();
         let prof_str = read_cstr(prof_ptr);
-        nx18_ray_string_free(prof_ptr);
+        unsafe { nx18_ray_string_free(prof_ptr) };
         assert!(prof_str.contains("\"friend_code\":\"NX-"), "{prof_str}");
     }
 }

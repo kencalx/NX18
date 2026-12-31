@@ -10,6 +10,7 @@ export const EnvelopeIdSchema = type(/^[0-9A-Za-z_-]{8,80}$/);
 export const HostIdSchema = type(/^[0-9A-Za-z_-]{16,80}$/);
 
 export const PlayActivityItemSchema = type({
+  "+": "reject",
   titleID: "0 < string <= 64",
   gameName: "string <= 160",
   totalMinutes: "number",
@@ -22,6 +23,7 @@ export const PlayActivityItemSchema = type({
  * Optional fields accept either omitted keys or explicit JSON `null`.
  */
 export const PublicProfileSchema = type({
+  "+": "reject",
   friendCode: FRIEND_CODE_RE,
   displayName: "string <= 64",
   signingPublicKeyBase64: "20 <= string <= 128",
@@ -39,6 +41,7 @@ export type PublicProfile = typeof PublicProfileSchema.infer;
  * Wire-compatible with Swift `SocialSignedEnvelope` and Rust `SocialSignedEnvelope`.
  */
 export const SignedEnvelopeSchema = type({
+  "+": "reject",
   "version?": "number",
   id: ENVELOPE_ID_RE,
   envelopeType: "0 < string <= 64",
@@ -59,6 +62,7 @@ export type SignedEnvelope = typeof SignedEnvelopeSchema.infer;
  * Wire-compatible with `POST /v1/ack` from Beam and Ray clients.
  */
 export const AckRequestSchema = type({
+  "+": "reject",
   code: FRIEND_CODE_RE,
   ids: "string[]",
 });

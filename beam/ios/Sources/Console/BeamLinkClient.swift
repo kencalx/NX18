@@ -2,6 +2,7 @@
 // 6-digit pairing code -> Keychain token exchange, Mac library browsing, remote build triggering +
 // polling with Dynamic Island Live Activity updates, and HTTP Range resumable downloads.
 import ActivityKit
+import CoreMedia
 import Darwin
 import Foundation
 import Network
@@ -9,6 +10,26 @@ import Observation
 import Security
 import SwiftUI
 import UIKit
+import VideoToolbox
+
+enum BeamStreamCodecProbe {
+    static var hasAV1Hardware: Bool { VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) }
+    static var hasHEVCHardware: Bool { VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) }
+
+    static var preferredCodec: String {
+        if hasAV1Hardware { return "av1" }
+        if hasHEVCHardware { return "hevc10" }
+        return "h264"
+    }
+
+    static var preferredLabel: String {
+        switch preferredCodec {
+        case "av1": return "AV1"
+        case "hevc10": return "HEVC 10"
+        default: return "H.264"
+        }
+    }
+}
 
 struct DiscoveredBeamMac: Identifiable, Hashable, Sendable {
     let id: String
@@ -2062,6 +2083,7 @@ final class BeamLinkClient {
         height: Int = 1080,
         fps: Int = 60,
         bitrateKbps: Int = 9000,
+        codec: String = "auto",
         hdr: Bool = false,
         muteMacAudio: Bool = true,
         hostPlaysP1: Bool? = nil
@@ -2087,13 +2109,22 @@ final class BeamLinkClient {
             req.timeoutInterval = isDirectLAN ? 3.5 : 20.0
             let effectiveBitrate = (isLoopback && bitrateKbps >= 8000) ? min(bitrateKbps, 5500) : bitrateKbps
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let rawCodec = codec.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let resolvedCodec: String
+            if rawCodec.isEmpty || rawCodec == "auto" {
+                resolvedCodec = BeamStreamCodecProbe.preferredCodec
+            } else if rawCodec == "hevc" && hdr {
+                resolvedCodec = "hevc10"
+            } else {
+                resolvedCodec = rawCodec
+            }
             var body: [String: Any] = [
                 "title_id": game.titleID,
                 "width": width,
                 "height": height,
                 "fps": fps,
                 "bitrate_kbps": effectiveBitrate,
-                "codec": hdr ? "hevc10" : "hevc",
+                "codec": resolvedCodec,
                 "hdr": hdr,
                 "mute_mac_audio": muteMacAudio,
             ]

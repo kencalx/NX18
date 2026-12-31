@@ -906,7 +906,7 @@ def survey(image, text_end, entries, report=print):
 def registered_cuts(build_id, kind='CUTS'):
     """The CUTS (or OBS) the patch files register for a build ID (dm/tools/sdk_patches.py, dm/games/*/patches.py), or None"""
     import glob, os, runpy
-    here = os.path.dirname(os.path.abspath(__file__))
+    here = os.path.join(os.environ['NX18_REPO'], 'dm', 'tools') if os.environ.get('NX18_REPO') else os.path.dirname(os.path.abspath(__file__))
     for path in [os.path.join(here, 'sdk_patches.py')] + sorted(glob.glob(os.path.join(glob.escape(here), '../games/*/patches.py'))):   # escaped: brackets in a parent folder are a glob pattern
         cuts = runpy.run_path(path).get(kind, {})
         if build_id in cuts: return cuts[build_id]

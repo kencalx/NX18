@@ -870,6 +870,7 @@ impl FrameAssembler {
             pf.completed = Some(build_payload(pf));
             pf.frags.clear();
             pf.fec_packets.clear();
+            pf.rs_groups.clear();
         }
         let (frames, req) = self.drain_ready();
         (frames, drop_req || req)

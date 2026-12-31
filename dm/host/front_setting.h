@@ -29,6 +29,14 @@ static inline const char *front_setting_present_why(const char *env, int fx, int
     }
     return NULL;
 }
+static inline const char *front_setting_postfx_why(const char *env, int postfx, int share_log) {
+    if (!env || strcmp(env, "DM_POST_FX")) return NULL;
+    switch (postfx) {
+    case DM_POSTFX_FORMAT: return "Not supported for this game's picture";
+    case DM_POSTFX_FAILED: return share_log ? "Couldn't start: see Share log" : "Couldn't start: see Show log";
+    default: return NULL;
+    }
+}
 
 // The Frame generation row's status line (DM_FRAMEGEN): what it does right now, from the host's DM_FG_* (mtl_framegen_why) while it runs this start, else whether the player's
 // choice made in game waits for the next start (on: the host decides at the start; off in game steps aside within a second, so that needs no line). want: the row's value now

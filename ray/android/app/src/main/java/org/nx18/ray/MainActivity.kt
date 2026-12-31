@@ -72,8 +72,10 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -82,8 +84,31 @@ private val streamLifecycleExec = Executors.newSingleThreadExecutor { r ->
     Thread(r, "nx18-stream-lifecycle").apply { isDaemon = true }
 }
 private val streamSessionActive = AtomicBoolean(false)
+private val streamSessionGen = AtomicLong(0L)
+
+private fun startStreamSessionSerialized(block: () -> String): String {
+    val myGen = streamSessionGen.incrementAndGet()
+    return streamLifecycleExec.submit(Callable {
+        val raw = block()
+        val ok = try {
+            JSONObject(raw).optBoolean("ok")
+        } catch (_: Throwable) {
+            false
+        }
+        if (ok && streamSessionGen.get() == myGen) {
+            streamSessionActive.set(true)
+        } else if (ok) {
+            // A stop was requested while start was in flight; tear down immediately.
+            try {
+                RayBridge.stopStreamSession()
+            } catch (_: Throwable) {}
+        }
+        raw
+    }).get()
+}
 
 private fun stopStreamSessionSerialized() {
+    streamSessionGen.incrementAndGet()
     if (!streamSessionActive.getAndSet(false)) return
     streamLifecycleExec.execute {
         try {
@@ -286,11 +311,13 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 }
                 return true
             }
+            val isNintendoPad = event.device?.vendorId == 0x057e
             val bit: Long = when (event.keyCode) {
-                KeyEvent.KEYCODE_BUTTON_A -> 1L shl 0
-                KeyEvent.KEYCODE_BUTTON_B -> 1L shl 1
-                KeyEvent.KEYCODE_BUTTON_X -> 1L shl 2
-                KeyEvent.KEYCODE_BUTTON_Y -> 1L shl 3
+                // Match dm/host/pad_apple.h: Nintendo pads map label-for-label; all others map by Switch position.
+                KeyEvent.KEYCODE_BUTTON_A -> if (isNintendoPad) 1L shl 0 else 1L shl 1
+                KeyEvent.KEYCODE_BUTTON_B -> if (isNintendoPad) 1L shl 1 else 1L shl 0
+                KeyEvent.KEYCODE_BUTTON_X -> if (isNintendoPad) 1L shl 2 else 1L shl 3
+                KeyEvent.KEYCODE_BUTTON_Y -> if (isNintendoPad) 1L shl 3 else 1L shl 2
                 KeyEvent.KEYCODE_BUTTON_THUMBL -> 1L shl 4
                 KeyEvent.KEYCODE_BUTTON_THUMBR -> 1L shl 5
                 KeyEvent.KEYCODE_BUTTON_L1 -> 1L shl 6
@@ -771,12 +798,14 @@ private fun StreamHubScreen(
                                 scope.launch {
                                     val res = withContext(Dispatchers.IO) {
                                         JSONObject(
-                                            RayBridge.joinGameShareParty(
-                                                host,
-                                                gsPortInput.toIntOrNull() ?: 41818,
-                                                gsCodeInput.trim(),
-                                                "NX18 Ray Android"
-                                            )
+                                            startStreamSessionSerialized {
+                                                RayBridge.joinGameShareParty(
+                                                    host,
+                                                    gsPortInput.toIntOrNull() ?: 41818,
+                                                    gsCodeInput.trim(),
+                                                    "NX18 Ray Android"
+                                                )
+                                            }
                                         )
                                     }
                                     busy = false
@@ -1029,16 +1058,18 @@ private fun StreamHubScreen(
                                     val codec = prefs.resolveCodec()
                                     val res = withContext(Dispatchers.IO) {
                                         JSONObject(
-                                            RayBridge.startStreamSession(
-                                                tid,
-                                                prefs.resWidth,
-                                                prefs.resHeight,
-                                                prefs.fps,
-                                                prefs.bitrateKbps,
-                                                codec,
-                                                if (prefs.effectiveHdr()) 1 else 0,
-                                                if (prefs.muteMac) 1 else 0
-                                            )
+                                            startStreamSessionSerialized {
+                                                RayBridge.startStreamSession(
+                                                    tid,
+                                                    prefs.resWidth,
+                                                    prefs.resHeight,
+                                                    prefs.fps,
+                                                    prefs.bitrateKbps,
+                                                    codec,
+                                                    if (prefs.effectiveHdr()) 1 else 0,
+                                                    if (prefs.muteMac) 1 else 0
+                                                )
+                                            }
                                         )
                                     }
                                     busy = false
@@ -1234,6 +1265,7 @@ private fun FullScreenStreamView(
     val initialH = remember(session) { session.optInt("height", 1080).coerceAtLeast(16) }
     val sessionHdr = remember(session) { session.optBoolean("hdr", false) }
     val allowHdr = remember(prefs.hdr10) { prefs.hdr10 }
+    var activeHdr by remember(sessionHdr) { mutableStateOf(sessionHdr) }
     var showPad by remember { mutableStateOf(prefs.autoShowPad) }
     var hudVisible by remember { mutableStateOf(false) }
 
@@ -1269,25 +1301,34 @@ private fun FullScreenStreamView(
         }
     }
 
-    // Sticky immersive fullscreen + keep screen awake + explicit SDR/HDR window colorMode + Activity gamepad routing
-    DisposableEffect(view, player, allowHdr, sessionHdr) {
-        val activity = context.findActivity() as? MainActivity
-        activity?.attachStreamSession(player) {
-            view.post { hudVisible = !hudVisible }
-        }
-        val window = context.findActivity()?.window
-        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
-        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    val window = remember(context) { context.findActivity()?.window }
+
+    // Update window colorMode dynamically on mid-session HDR->SDR fallback without tearing down the stream.
+    LaunchedEffect(window, allowHdr, activeHdr) {
         if (Build.VERSION.SDK_INT >= 26) {
-            window?.colorMode = if (allowHdr && sessionHdr) {
+            window?.colorMode = if (allowHdr && activeHdr) {
                 ActivityInfo.COLOR_MODE_HDR
             } else {
                 ActivityInfo.COLOR_MODE_DEFAULT
             }
         }
+    }
+
+    // Sticky immersive fullscreen + keep screen awake + Activity gamepad routing
+    DisposableEffect(view, player) {
+        val activity = context.findActivity() as? MainActivity
+        player.onHdrStateChanged = { isHdr ->
+            view.post { activeHdr = isHdr }
+        }
+        activity?.attachStreamSession(player) {
+            view.post { hudVisible = !hudVisible }
+        }
+        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
+        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller?.hide(WindowInsetsCompat.Type.systemBars())
         onDispose {
+            player.onHdrStateChanged = null
             activity?.detachStreamSession(player)
             player.stop()
             if (Build.VERSION.SDK_INT >= 26) {

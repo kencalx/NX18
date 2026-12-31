@@ -2,7 +2,7 @@
 
 Welcome to the **NX18 Ray** tester package (`x3-preview`). **NX18 Ray** is the cross-platform companion app for **Windows (x64)**, **Linux (x64)**, and **Android (arm64-v8a)**.
 
-> **What Ray does (and doesn't do):** Ray lets you build, inspect, enrich, verify, split, and serve sealed `.nx` (`N18C`) Virtual Carts; pair with a Mac running **NX 18 Beam** for **Beam Stream** gameplay (AV1 / HEVC 10-bit / HEVC / H.264 over LAN or WAN/Cellular tunnel); and sync your **NX 18 Profile & E2EE Friends**. Ray does **not** run Switch games natively on Windows, Linux, or Android — native execution runs on Apple Silicon (Mac, iPhone, iPad) via Metal 4.
+> **What Ray does (and doesn't do):** Ray lets you build, inspect, enrich, verify, split, and serve sealed `.nx` (`N18C`) Virtual Carts; pair with a Mac running **NX 18 Beam** for **Beam Stream** gameplay (AV1 / HEVC 10-bit / HEVC / H.264 over LAN or WAN/Cellular tunnel, with an **HDR10 toggle**, **Rust-GPU post-FX filters**, and an **always-hidden HUD** revealed by double-tap or controller); and sync your **NX 18 Profile & E2EE Friends**. Ray does **not** run Switch games natively on Windows, Linux, or Android — native execution runs on Apple Silicon (Mac, iPhone, iPad) via Metal 4.
 
 > **Legal reminder:** NX18 Ray includes **no games, no `prod.keys`, and no system firmware**. Use only your own legally owned and dumped game files and keys. Never share keys, ROMs, NSPs, XCIs, Virtual Carts, or personal saves in Discord.
 
@@ -14,7 +14,7 @@ Welcome to the **NX18 Ray** tester package (`x3-preview`). **NX18 Ray** is the c
 |---|---|---|
 | `NX18-Ray-X3.0-preview-Windows-x64.exe` | Windows 10/11 (x64) | Single portable executable (double-click for GUI, pass flags for CLI). |
 | `NX18-Ray-X3.0-preview-Linux-x64.tar.gz` | Linux (x86_64) | `nx18-ray` binary + `.desktop` entry + icon + `install-local.sh`. |
-| `NX18-Ray-X3.0-preview-Android-arm64.apk` | Android 10+ (`arm64-v8a`) | Sideloadable APK with `libnx18_ray_jni.so` (hardware `MediaCodec` + low-latency `AudioTrack`). |
+| `NX18-Ray-X3.0-preview-Android-arm64.apk` | Android 10+ (`arm64-v8a`) | Sideloadable APK with `libnx18_ray_jni.so` (hardware `MediaCodec` + low-latency `AAudio` with `AudioTrack` fallback). |
 | `NX18-Manual.pdf` | All | 22-page A5 illustrated NX 18 System X3.0 manual. |
 | `RAY-TESTING-PLAN.md` | All | 6-suite Ray testing checklist and copy-paste Discord report template. |
 | `SHA256SUMS.txt` | All | SHA-256 checksums for verifying every file in this archive. |
@@ -59,6 +59,7 @@ Welcome to the **NX18 Ray** tester package (`x3-preview`). **NX18 Ray** is the c
    ```bash
    adb install -r NX18-Ray-X3.0-preview-Android-arm64.apk
    ```
+   - **Signing & upgrades:** CI builds signed with the persistent release keystore support in-place `adb install -r` upgrades. If a preview build was built without CI keystore secrets (falling back to an ephemeral debug keystore), upgrading from a build with a different signing certificate fails with `INSTALL_FAILED_UPDATE_INCOMPATIBLE` — run `adb uninstall org.nx18.ray` first (this clears app-private data), then install the new APK.
 2. Launch **NX18 Ray**. The top bar shows your device's auto-detected hardware decoder (`HW: AV1`, `HW: HEVC`, or `HW: H264`).
 3. Supports on-screen touch controls, Bluetooth gamepads, accelerometer/gyro motion forwarding, haptic rumble, and `nx18beam://friend` deep links.
 

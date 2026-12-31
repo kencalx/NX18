@@ -1973,7 +1973,13 @@ static _Atomic uint64_t g_fg_early_cb_commits;
 static double g_fg_gpu[600]; static int g_fg_gpu_n;   // under g_pq_mu
 // The last generated frame whose present pass ran the live present's MetalFX scaler or edge smoothing (g_fx_present, g_aa_present; under g_pq_mu): present_fx_idle releases
 // neither while that frame is still on the GPU, as it waits for the last real present that ran them
-static int g_fg_fx_ai, g_fg_aa_ai; static uint64_t g_fg_fx_seq, g_fg_aa_seq;
+static int g_fg_fx_ai, g_fg_aa_ai, g_fg_pfx_ai; static uint64_t g_fg_fx_seq, g_fg_aa_seq, g_fg_pfx_seq;
+static int fg_pfx_busy(void) {
+    pthread_mutex_lock(&g_pq_mu);
+    int b = g_fg_pfx_seq && g_fg_done[g_fg_pfx_ai] < g_fg_pfx_seq;
+    pthread_mutex_unlock(&g_pq_mu);
+    return b;
+}
 static _Atomic uint64_t g_fg_idle;   // frames the display link took in a row without a generated frame
 // A memory trim's request that the display link's side let go at its next frame without a generated frame: the generated frames counted when it was made (g_fg_gen_n), + 1; 0:
 // none. A generated frame takes it back (fg_present_gen), and one made from a g_fg_idle read before a generated frame lapses (fg_idle_tick): generation runs again, all of it in use
@@ -2862,7 +2868,8 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     }
     int want_aa = aa_mode(1) != AA_OFF;
     int fxm = fx_mode(1);
-    int want_fg_win = partial && !scale_in && (want_aa || fxm == UP_METALFX);
+    int want_pfx = (postfx_mode(1) != POSTFX_OFF) && !dm_movie_playing() && !(dm_heat_fx_off && dm_heat_fx_off());
+    int want_fg_win = partial && !scale_in && (want_aa || fxm == UP_METALFX || want_pfx);
     if (want_fg_win) {
         if (!g_fg_win || g_fg_win_tag.w != src_w || g_fg_win_tag.h != src_h || g_fg_win_tag.pf != src_pf) {
             if (g_fg_win) defer_obj_release(g_fg_win);
@@ -3463,11 +3470,14 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     id<MTLTexture> ah_gain = nil;
     uint64_t ah_seq = 0;
     g_present_reuse_gain = 1;
-    int kind = ((partial || scale_in) && !want_fg_win)
+    int fg_pfx_crop[4] = {0, 0, (int)g_fg_out.width, (int)g_fg_out.height};
+    const int *fg_pres_crop = (scale_in && !want_fg_win && want_pfx) ? fg_pfx_crop : it->crop;
+    int kind = ((partial || scale_in) && !want_fg_win && !want_pfx)
         ? fg_present_direct_crop_hud_m4_ex(pres_cb, src, g_fg_out, dr.texture, r, g_fg_uv[ai], ai,
                                            use_ui_present_hud ? scene_col : nil,
                                            use_ui_present_hud ? g_fg_ds_uv[ai] : nil, &ah_gain)
-        : present_encode_m4_ex(pres_cb, pres_src, dr.texture, it->crop, g_fg_uv[ai], &g_fx_present, &g_aa_present, &ah_gain, &ah_seq, nil, nil);
+        : present_encode_m4_ex(pres_cb, pres_src, dr.texture, fg_pres_crop, g_fg_uv[ai], &g_fx_present, &g_aa_present, &ah_gain, &ah_seq, nil, nil, NULL);
+    int fg_pfx_ran = t_postfx_ran_last;
     g_present_reuse_gain = 0;
     [pres_cb endCommandBuffer];
 #ifdef NX_AUTOHDR_OFFSCREEN_GUARD
@@ -3512,6 +3522,7 @@ static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawabl
     pthread_mutex_lock(&g_pq_mu); g_pq_inflight++;
     if (kind & PRESENT_AA) { g_fg_aa_ai = ai; g_fg_aa_seq = seq; }   // present_fx_idle keeps them until this command buffer has completed (fg_effect_busy)
     if ((kind & ~PRESENT_AA) == PRESENT_METALFX) { g_fg_fx_ai = ai; g_fg_fx_seq = seq; }
+    if (fg_pfx_ran) { g_fg_pfx_ai = ai; g_fg_pfx_seq = seq; }
     pthread_mutex_unlock(&g_pq_mu);
     if (gpu_gone()) {   // nothing more is sent to a GPU taken as lost; roll back inflight without touching dr
         if (ah_seq) autohdr_neural_note_done(ah_seq);

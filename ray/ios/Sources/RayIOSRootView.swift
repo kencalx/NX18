@@ -834,14 +834,40 @@ private struct IOSRayStreamScreen: View {
                     .padding(.horizontal, 10)
                     Spacer()
                 }
+            } else if showStats {
+                VStack {
+                    HStack {
+                        let net = player.isTunnel ? "WAN" : "LAN"
+                        Text("\(player.width)×\(player.height) · \(player.codecLabel) · \(player.liveFps) fps · \(net) · RTT \(String(format: "%.1f", player.rttMs))ms · Dec \(String(format: "%.1f", player.decodeMs))ms · Loss \(String(format: "%.1f", player.lossPct))%")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(RayPalette.cyan)
+                            .lineLimit(1)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color(red: 0.05, green: 0.07, blue: 0.11).opacity(0.76)))
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+                        Spacer()
+                    }
+                    .padding(.top, 10)
+                    .padding(.horizontal, 10)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
             }
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
+        .onChange(of: hudVisible) { _, visible in
+            player.inputSuppressed = visible
+        }
         .onAppear {
             showPad = prefs.autoShowPad
             UIApplication.shared.isIdleTimerDisabled = true
-            player.onToggleHUD = { hudVisible.toggle() }
+            player.onToggleHUD = {
+                hudVisible.toggle()
+                player.inputSuppressed = hudVisible
+            }
+            player.inputSuppressed = hudVisible
             player.start(
                 initialWidth: launch.width,
                 initialHeight: launch.height,

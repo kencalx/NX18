@@ -160,6 +160,7 @@ final class TVStreamPlayer {
                 self?.onToggleOverlay?()
             }
         }
+        refreshControllers()
         w.start()
 
         statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -336,6 +337,7 @@ private final class TVStreamWorker: @unchecked Sendable {
     private let audioQueue = DispatchQueue(label: "org.nx18.beam.tvos.stream.audio", qos: .userInteractive)
     private let inputQueue = DispatchQueue(label: "org.nx18.beam.tvos.stream.input", qos: .userInteractive)
     private let lock = NSLock()
+    private let sendLock = NSLock()
 
     private weak var displayLayer: AVSampleBufferDisplayLayer?
     private var running = false
@@ -436,18 +438,24 @@ private final class TVStreamWorker: @unchecked Sendable {
             pendingAudioBuffers = 0
             audioStarted = false
         }
-        let fdToClose = lock.withLock { () -> Int32 in
-            let f = sockFD
-            sockFD = -1
-            return f
+        sendLock.withLock {
+            let fd = lock.withLock { sockFD }
+            if fd >= 0 {
+                _ = Darwin.shutdown(fd, SHUT_RDWR)
+            }
         }
-        if fdToClose >= 0 {
-            _ = Darwin.shutdown(fdToClose, SHUT_RDWR)
-        }
-        // Wait for runSocketLoop on ioQueue to observe running == false and exit poll/recvmsg before closing fd.
+        // Wait for both ioQueue (poll/recvmsg) and inputQueue (sendEncrypted) to exit before closing fd.
         ioQueue.sync {}
-        if fdToClose >= 0 {
-            Darwin.close(fdToClose)
+        inputQueue.sync {}
+        sendLock.withLock {
+            let fdToClose = lock.withLock { () -> Int32 in
+                let f = sockFD
+                sockFD = -1
+                return f
+            }
+            if fdToClose >= 0 {
+                Darwin.close(fdToClose)
+            }
         }
     }
 
@@ -504,24 +512,26 @@ private final class TVStreamWorker: @unchecked Sendable {
 
     private func sendEncrypted(type: UInt8, flags: UInt16 = 0, payload: Data) {
         guard let key else { return }
-        let (fd, seq) = lock.withLock { () -> (Int32, UInt64) in
-            c2hSeq &+= 1
-            return (sockFD, c2hSeq)
-        }
-        guard fd >= 0,
-              let wire = TVStreamWire.pack(
-                  key: key,
-                  dirSalt: TVStreamConst.dirC2H,
-                  type: type,
-                  flags: flags,
-                  seq: seq,
-                  payload: payload
-              ) else {
-            return
-        }
-        wire.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            _ = Darwin.send(fd, base, raw.count, 0)
+        sendLock.withLock {
+            let (fd, seq) = lock.withLock { () -> (Int32, UInt64) in
+                c2hSeq &+= 1
+                return (sockFD, c2hSeq)
+            }
+            guard fd >= 0,
+                  let wire = TVStreamWire.pack(
+                      key: key,
+                      dirSalt: TVStreamConst.dirC2H,
+                      type: type,
+                      flags: flags,
+                      seq: seq,
+                      payload: payload
+                  ) else {
+                return
+            }
+            wire.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                _ = Darwin.send(fd, base, raw.count, 0)
+            }
         }
     }
 
@@ -1072,22 +1082,26 @@ private final class TVStreamWorker: @unchecked Sendable {
         var comboLatched = false
 
         while isRunning() {
-            let (suppressed, controllers) = lock.withLock { (inputSuppressed, boundControllers) }
+            let (suppressed, active) = lock.withLock { (inputSuppressed, boundControllers) }
             let now = CFAbsoluteTimeGetCurrent()
-            let active = controllers.isEmpty
-                ? Array(GCController.controllers().filter { $0.extendedGamepad != nil }.prefix(4))
-                : controllers
 
-            let comboNow = active.contains { ctrl in
-                guard let gp = ctrl.extendedGamepad else { return false }
-                return (gp.leftThumbstickButton?.isPressed == true && gp.rightThumbstickButton?.isPressed == true)
+            var anyCombo = false
+            var perControllerCombo: [Bool] = []
+            perControllerCombo.reserveCapacity(active.count)
+            for ctrl in active {
+                guard let gp = ctrl.extendedGamepad else {
+                    perControllerCombo.append(false)
+                    continue
+                }
+                let hit = (gp.leftThumbstickButton?.isPressed == true && gp.rightThumbstickButton?.isPressed == true)
                     || (gp.buttonOptions?.isPressed == true && gp.buttonMenu.isPressed)
-                    || (gp.buttonHome?.isPressed == true)
+                if hit { anyCombo = true }
+                perControllerCombo.append(hit)
             }
-            if comboNow && !comboLatched {
+            if anyCombo && !comboLatched {
                 comboLatched = true
                 onShortcutToggleOverlay?()
-            } else if !comboNow {
+            } else if !anyCombo {
                 comboLatched = false
             }
 
@@ -1107,7 +1121,7 @@ private final class TVStreamWorker: @unchecked Sendable {
                         guard let gp = ctrl.extendedGamepad else { continue }
                         let slot = assignedPlayer ?? idx
                         var pkt = Self.sampleGamepad(gp, playerIdx: UInt8(clamping: slot))
-                        if comboNow {
+                        if perControllerCombo[idx] {
                             pkt.buttons &= ~UInt64((1 << 4) | (1 << 5) | (1 << 10) | (1 << 11))
                         }
                         var prev = snapshots[slot] ?? ControllerSnapshot()
@@ -1145,10 +1159,17 @@ private final class TVStreamWorker: @unchecked Sendable {
     private static func sampleGamepad(_ gp: GCExtendedGamepad, playerIdx: UInt8) -> TVStreamInputPacket {
         var pkt = TVStreamInputPacket()
         pkt.playerIdx = playerIdx
-        if gp.buttonA.isPressed { pkt.buttons |= 1 << 0 }
-        if gp.buttonB.isPressed { pkt.buttons |= 1 << 1 }
-        if gp.buttonX.isPressed { pkt.buttons |= 1 << 2 }
-        if gp.buttonY.isPressed { pkt.buttons |= 1 << 3 }
+        // Match dm/host/pad_apple.h: Nintendo pads map by label; all others by physical Switch position.
+        let cat = gp.controller?.productCategory ?? ""
+        let isNintendo = cat == "Switch Pro Controller" || cat.contains("Joy-Con")
+        let pressA = isNintendo ? gp.buttonA.isPressed : gp.buttonB.isPressed
+        let pressB = isNintendo ? gp.buttonB.isPressed : gp.buttonA.isPressed
+        let pressX = isNintendo ? gp.buttonX.isPressed : gp.buttonY.isPressed
+        let pressY = isNintendo ? gp.buttonY.isPressed : gp.buttonX.isPressed
+        if pressA { pkt.buttons |= 1 << 0 }
+        if pressB { pkt.buttons |= 1 << 1 }
+        if pressX { pkt.buttons |= 1 << 2 }
+        if pressY { pkt.buttons |= 1 << 3 }
         if gp.leftThumbstickButton?.isPressed == true { pkt.buttons |= 1 << 4 }
         if gp.rightThumbstickButton?.isPressed == true { pkt.buttons |= 1 << 5 }
         if gp.leftShoulder.isPressed { pkt.buttons |= 1 << 6 }

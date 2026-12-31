@@ -87,7 +87,6 @@ targets:
           - CFBundleURLName: org.nx18.ray.ios
             CFBundleURLSchemes:
               - nx18ray
-              - nx18beam
         CFBundleDocumentTypes:
           - CFBundleTypeName: NX 18 Virtual Cart
             CFBundleTypeRole: Viewer

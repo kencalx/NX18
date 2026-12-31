@@ -149,10 +149,10 @@ async function verifyRequestAuth(
   path: string,
   rawBodyBytes: Uint8Array
 ): Promise<{ ok: true; code: string } | { ok: false; error: string }> {
-  const code = (request.headers.get("X-NX18-Code") || "").toUpperCase();
-  const keyB64 = request.headers.get("X-NX18-Key") || "";
-  const tsStr = request.headers.get("X-NX18-Timestamp") || "";
-  const sigB64 = request.headers.get("X-NX18-Sig") || "";
+  const code = (request.headers.get("X-NX18-Code") || "").trim().toUpperCase();
+  const keyB64 = (request.headers.get("X-NX18-Key") || "").trim();
+  const tsStr = (request.headers.get("X-NX18-Timestamp") || "").trim();
+  const sigB64 = (request.headers.get("X-NX18-Sig") || "").trim();
   if (!FRIEND_CODE_RE.test(code) || !keyB64 || !tsStr || !sigB64) {
     return { ok: false, error: "Missing auth headers" };
   }
@@ -169,7 +169,10 @@ async function verifyRequestAuth(
   } catch {
     return { ok: false, error: "Invalid base64 header" };
   }
-  if (pubBytes.length !== 32 || (await deriveFriendCode(pubBytes)) !== code) {
+  if (pubBytes.length !== 32 || sigBytes.length !== 64) {
+    return { ok: false, error: "Invalid Ed25519 key or signature length" };
+  }
+  if ((await deriveFriendCode(pubBytes)) !== code) {
     return { ok: false, error: "Friend code does not match public key" };
   }
   const bodyHex = bytesToHex(await sha256Bytes(rawBodyBytes));

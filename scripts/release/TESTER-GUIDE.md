@@ -12,7 +12,7 @@ Welcome to the **NX 18 System X3.0 Preview** tester package (`x3-preview`). This
 |---|---|
 | `NX18-Beam-X3.0-preview.dmg` | Signed, notarized **NX 18 Beam** app for Apple Silicon macOS (drag to `/Applications`). |
 | `NX18-Beam-X3.0-preview-iOS-unsigned.ipa` | Universal unsigned **NX 18 Beam** app for iPhone & iPad (includes Home Screen Widgets, Live Activity, offline shader engine, and bundled Manual). |
-| `NX18-Beam-X3.0-preview-tvOS-unsigned.ipa` | Unsigned **NX 18 Beam** app for Apple TV (`tvOS 27.2+`) — wireless living-room dock with 10-bit HDR streaming and up to 4 Bluetooth controllers. |
+| `NX18-Beam-X3.0-preview-tvOS-unsigned.ipa` | Unsigned **NX18 Ray** app for Apple TV (`tvOS 27.2+`) — wireless living-room dock with HW AV1 / 10-bit HEVC HDR10 streaming and up to 4 Bluetooth controllers. |
 | `NX18-Manual.pdf` | 22-page A5 illustrated System X3.0 user manual (also viewable offline inside both Mac and iOS Beam). |
 | `TESTING-PLAN.md` | Structured 9-suite testing checklist and copy-paste Discord bug report template. |
 | `nx18-setup.sh` | Standalone terminal setup script defaulting to the `x3-preview` branch. |

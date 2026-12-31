@@ -108,6 +108,7 @@ struct ActiveStream {
     _video_pipe: Arc<AsyncVideoPipeline>,
     frame_queue: Arc<DecodedFrameQueue>,
     texture: Option<egui::TextureHandle>,
+    last_frame_size: Option<[usize; 2]>,
     stats: StreamStats,
     decode_ms: f32,
     assigned_player: u8,
@@ -679,6 +680,7 @@ impl RayApp {
                     _video_pipe: video_pipe,
                     frame_queue,
                     texture: None,
+                    last_frame_size: None,
                     stats: StreamStats {
                         width: resp.width,
                         height: resp.height,
@@ -805,13 +807,25 @@ impl RayApp {
                     st.frame_queue.update_network_jitter(st.stats.jitter_ms, st.stats.fps);
                     let (maybe_frame, next_delay) =
                         st.frame_queue.pop_for_display(Instant::now(), st.stats.fps);
+                    let pfx_mode = RayPostFxMode::from_id(&self.settings.stream_post_fx);
+                    let pfx_available = pfx_mode != RayPostFxMode::Off
+                        && self.gpu_postfx.lock().map(|g| g.is_available()).unwrap_or(false);
                     if let Some(decoded) = maybe_frame {
                         st.decode_ms = decoded.decode_us as f32 / 1000.0;
-                        st.worker.note_decode_us(decoded.decode_us);
-                        if let Ok(mut pfx) = self.gpu_postfx.lock() {
-                            pfx.stage_color_image(&decoded.image);
-                        }
-                        if let Some(tex) = st.texture.as_mut() {
+                        st.last_frame_size = Some(decoded.image.size);
+                        if pfx_available {
+                            if let Ok(mut pfx) = self.gpu_postfx.lock() {
+                                pfx.stage_color_image(&decoded.image);
+                            }
+                            // Seed st.texture once so toggling post-FX back to Off never flashes "Connecting...".
+                            if st.texture.is_none() {
+                                st.texture = Some(ctx.load_texture(
+                                    "stream_video",
+                                    decoded.image,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                            }
+                        } else if let Some(tex) = st.texture.as_mut() {
                             tex.set(decoded.image, egui::TextureOptions::LINEAR);
                         } else {
                             st.texture = Some(ctx.load_texture(
@@ -823,11 +837,13 @@ impl RayApp {
                     }
 
                     // Aspect-fit video frame (Rust-GPU GL shader when a visual filter is active) or connecting overlay
-                    let pfx_mode = RayPostFxMode::from_id(&self.settings.stream_post_fx);
-                    let use_gpu_pfx = pfx_mode != RayPostFxMode::Off
-                        && self.gpu_postfx.lock().map(|g| g.is_available() && g.has_frame()).unwrap_or(false);
-                    if let Some(tex) = &st.texture {
-                        let ts = tex.size_vec2();
+                    let use_gpu_pfx = pfx_available
+                        && self.gpu_postfx.lock().map(|g| g.has_frame()).unwrap_or(false);
+                    let frame_size_vec = st
+                        .last_frame_size
+                        .map(|[w, h]| Vec2::new(w as f32, h as f32))
+                        .or_else(|| st.texture.as_ref().map(|t| t.size_vec2()));
+                    if let Some(ts) = frame_size_vec {
                         let scale = (rect.width() / ts.x.max(1.0)).min(rect.height() / ts.y.max(1.0));
                         let draw_size = ts * scale;
                         let draw_rect = egui::Rect::from_center_size(rect.center(), draw_size);
@@ -837,7 +853,7 @@ impl RayApp {
                                 draw_rect,
                                 pfx_mode,
                             ));
-                        } else {
+                        } else if let Some(tex) = &st.texture {
                             ui.painter().image(
                                 tex.id(),
                                 draw_rect,
@@ -1088,7 +1104,7 @@ impl RayApp {
                         st.is_fullscreen = !st.is_fullscreen;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(st.is_fullscreen));
                     }
-                    if let Some(err) = st.error.as_deref().or(self.status_error.as_deref()) {
+                    if let Some(err) = st.error.as_deref() {
                         let err_text = err.to_string();
                         egui::Area::new(egui::Id::new("ray_stream_error_banner"))
                             .anchor(egui::Align2::CENTER_TOP, [0.0, 64.0])
@@ -1103,7 +1119,6 @@ impl RayApp {
                                             ui.label(egui::RichText::new(err_text).color(RAY_CORAL).strong());
                                             if ui.small_button("Dismiss").clicked() {
                                                 st.error = None;
-                                                self.status_error = None;
                                             }
                                         });
                                     });

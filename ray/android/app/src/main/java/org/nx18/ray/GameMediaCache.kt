@@ -10,8 +10,17 @@ import androidx.compose.ui.graphics.asImageBitmap
 import java.util.Collections
 
 object GameMediaCache {
-    private val artCache = LruCache<String, ImageBitmap>(48)
-    private val logoCache = LruCache<String, ImageBitmap>(64)
+    private const val MAX_ART_CACHE_BYTES = 24 * 1024 * 1024
+    private const val MAX_LOGO_CACHE_BYTES = 8 * 1024 * 1024
+
+    private val artCache = object : LruCache<String, ImageBitmap>(MAX_ART_CACHE_BYTES) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int =
+            (value.width.toLong() * value.height.toLong() * 4L).coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+    }
+    private val logoCache = object : LruCache<String, ImageBitmap>(MAX_LOGO_CACHE_BYTES) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int =
+            (value.width.toLong() * value.height.toLong() * 4L).coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+    }
     private val missingArt = Collections.synchronizedSet(HashSet<String>())
     private val missingLogo = Collections.synchronizedSet(HashSet<String>())
 
@@ -150,6 +159,9 @@ object GameMediaCache {
 
         val outBmp = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
         outBmp.setPixels(outPixels, 0, cw, 0, 0, cw, ch)
+        if (outBmp !== src) {
+            src.recycle()
+        }
         return outBmp.asImageBitmap()
     }
 }

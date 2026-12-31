@@ -241,7 +241,8 @@ let gameMenuTileOrder = ["DM_OPMODE", "DM_FULLSCREEN", "DM_RUMBLE"]   // the Mac
     let promotedExit = MacExitTarget.of(ProcessInfo.processInfo.environment) == .beam
     #endif
     let more = flat.filter { gameMenuMoreIDs.contains($0.id) && (!promotedExit || $0.id != GameMenuExit.rowID) }
-    home.doors.append(GameMenuItem(id: "door.more", title: "More", subtitle: gameMenuMoreSummary, symbol: "ellipsis.circle", kind: .submenu([GameMenuSection(id: "more.all", inline: false, items: more)])))
+    let moreSummary = promotedExit ? gameMenuMoreSummaryNoExit : gameMenuMoreSummary
+    home.doors.append(GameMenuItem(id: "door.more", title: "More", subtitle: moreSummary, symbol: "ellipsis.circle", kind: .submenu([GameMenuSection(id: "more.all", inline: false, items: more)])))
     if promotedExit {
         #if os(iOS)
         home.doors.append(GameMenuExit.make(title: "Exit to Overview", note: "Return to Beam library", yes: "Exit to Overview") { dm_exit_to_gate() })
@@ -363,9 +364,11 @@ private func amiiboBucketLabel(for name: String) -> String {
 #if os(iOS)
 let gameMenuMoreIDs: Set<String> = ["screenshot", "clip30", "record", GameMenuExit.rowID, "share", "discord.help"]
 let gameMenuMoreSummary = "Screenshot, 30s Clip, Recording, Exit to Gate, Share log, Discord"
+let gameMenuMoreSummaryNoExit = "Screenshot, 30s Clip, Recording, Share log, Discord"
 #else
 let gameMenuMoreIDs: Set<String> = ["screenshot", "clip30", GameMenuExit.rowID, "log", "discord.help", "quit"]
 let gameMenuMoreSummary = "Screenshot, 30s Clip, Exit, Log, Discord, Quit"   // Exit: to the Gate, or to Beam after a start from Beam (macExitRow)
+let gameMenuMoreSummaryNoExit = "Screenshot, 30s Clip, Log, Discord, Quit"
 #endif
 
 // A preset change in game (gate-ui §19.3): the launcher's model moves and saves the values (LauncherModel.inGame); the rows the game takes live go into the environment under

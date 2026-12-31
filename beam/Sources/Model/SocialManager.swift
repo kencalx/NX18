@@ -484,8 +484,8 @@ final class SocialManager {
             let totalSeconds = sessions.reduce(0.0) { $0 + $1.durationSeconds }
             let minutes = max(1, Int((totalSeconds / 60.0).rounded()))
             items.append(SocialPlayActivity(
-                titleID: tid,
-                gameName: newest.gameName,
+                titleID: String(tid.prefix(SocialIdentity.maxTitleIDLength)),
+                gameName: String(newest.gameName.prefix(SocialIdentity.maxGameNameLength)),
                 totalMinutes: minutes,
                 lastPlayed: newest.endedAt.timeIntervalSince1970
             ))
@@ -522,7 +522,7 @@ final class SocialManager {
         let resolved = (name ?? BeamProfile.load(nx18: ProfileSetup.connectedFolder()).name)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if !resolved.isEmpty {
-            identity.displayName = resolved
+            identity.displayName = SocialIdentity.clampDisplayName(resolved)
             if isStarted {
                 p2p.updateAdvertisement(identity: identity, presence: presence, titleID: activeTitleID, gameName: activeGameName)
             }
@@ -531,8 +531,8 @@ final class SocialManager {
 
     func setPresence(_ newPresence: FriendPresence, titleID: String? = nil, gameName: String? = nil) {
         presence = newPresence
-        activeTitleID = titleID
-        activeGameName = gameName
+        activeTitleID = SocialIdentity.clampTitleID(titleID)
+        activeGameName = SocialIdentity.clampGameName(gameName)
         syncBridgeFiles()
         syncFriendsWidgetSnapshot()
         if isStarted {
@@ -662,12 +662,12 @@ final class SocialManager {
 
         let prof = SocialPublicProfile(
             friendCode: identity.friendCode,
-            displayName: identity.displayName,
+            displayName: SocialIdentity.clampDisplayName(identity.displayName),
             signingPublicKeyBase64: identity.signingPublicKeyBase64,
             agreementPublicKeyBase64: identity.agreementPublicKeyBase64,
             presence: presence,
-            currentTitleID: activeTitleID,
-            currentGameName: activeGameName,
+            currentTitleID: SocialIdentity.clampTitleID(activeTitleID),
+            currentGameName: SocialIdentity.clampGameName(activeGameName),
             lastSeen: Date().timeIntervalSince1970,
             playActivity: activity
         )
@@ -932,11 +932,11 @@ final class SocialManager {
             kind: SocialEnvelopeKind.voiceSignal.rawValue,
             messageID: msgID,
             senderCode: identity.friendCode,
-            senderName: identity.displayName,
+            senderName: SocialIdentity.clampDisplayName(identity.displayName),
             senderSigningPubKey: identity.signingPublicKeyBase64,
             senderAgreementPubKey: identity.agreementPublicKeyBase64,
-            titleID: activeTitleID,
-            gameName: activeGameName,
+            titleID: SocialIdentity.clampTitleID(activeTitleID),
+            gameName: SocialIdentity.clampGameName(activeGameName),
             presence: presence,
             hostHint: payload.directHost,
             portHint: payload.udpPort,
@@ -999,14 +999,14 @@ final class SocialManager {
             kind: "message",
             messageID: msgID,
             senderCode: identity.friendCode,
-            senderName: identity.displayName,
+            senderName: SocialIdentity.clampDisplayName(identity.displayName),
             senderSigningPubKey: identity.signingPublicKeyBase64,
             senderAgreementPubKey: identity.agreementPublicKeyBase64,
             messageKind: kind,
             body: body,
             inviteURL: inviteURL,
-            titleID: titleID,
-            gameName: gameName,
+            titleID: SocialIdentity.clampTitleID(titleID),
+            gameName: SocialIdentity.clampGameName(gameName),
             presence: presence,
             timestamp: Date().timeIntervalSince1970
         )
@@ -1060,11 +1060,11 @@ final class SocialManager {
         let wire = SocialWirePayload(
             kind: type,
             senderCode: identity.friendCode,
-            senderName: identity.displayName,
+            senderName: SocialIdentity.clampDisplayName(identity.displayName),
             senderSigningPubKey: identity.signingPublicKeyBase64,
             senderAgreementPubKey: identity.agreementPublicKeyBase64,
-            titleID: activeTitleID,
-            gameName: activeGameName,
+            titleID: SocialIdentity.clampTitleID(activeTitleID),
+            gameName: SocialIdentity.clampGameName(activeGameName),
             presence: presence,
             timestamp: Date().timeIntervalSince1970,
             playActivity: currentPlayActivity()
@@ -1219,15 +1219,6 @@ final class SocialManager {
                     decodedSignal = wire.voiceSignal
                 } else {
                     decodedSignal = try? JSONDecoder().decode(VoicePartySignalPayload.self, from: plain)
-                }
-            } else if envelope.ciphertextBase64 == nil,
-                      let plainB64 = envelope.plainPayloadBase64,
-                      let raw = Data(base64Encoded: plainB64) {
-                if let wire = try? JSONDecoder().decode(SocialWirePayload.self, from: raw) {
-                    decodedWire = wire
-                    decodedSignal = wire.voiceSignal
-                } else {
-                    decodedSignal = try? JSONDecoder().decode(VoicePartySignalPayload.self, from: raw)
                 }
             }
             guard let sig = decodedSignal else { return true }

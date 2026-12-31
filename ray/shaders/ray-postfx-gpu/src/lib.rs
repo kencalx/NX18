@@ -159,7 +159,7 @@ pub fn main_fs(
     let center: Vec4 = tex.sample(uv);
     let orig = center.truncate();
     let mode = params.p0.x;
-    let strength = if params.p0.z > 0.0 { clamp01(params.p0.z) } else { 1.0 };
+    let strength = if params.p0.z >= 0.0 { clamp01(params.p0.z) } else { 1.0 };
     let inv_size = vec2(params.p1.x.max(1.0 / 3840.0), params.p1.y.max(1.0 / 2160.0));
     let out_size = vec2(params.p1.z.max(320.0), params.p1.w.max(240.0));
 

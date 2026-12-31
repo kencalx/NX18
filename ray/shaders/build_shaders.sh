@@ -44,7 +44,8 @@ cp "$SPV" "$GEN/ray_postfx.spv"
 "$SPIRV_CROSS" "$GEN/ray_postfx.spv" --entry main_vs --stage vert --version 300 --es --rename-interface-variable out 0 v_uv --output "$GEN/ray_postfx_gles300.vert"
 "$SPIRV_CROSS" "$GEN/ray_postfx.spv" --entry main_fs --stage frag --version 300 --es --rename-interface-variable in 0 v_uv --output "$GEN/ray_postfx_gles300.frag"
 
-# Metal MSL 3.2 (Apple platforms)
+# Metal MSL 3.2 (Apple platforms): validate main_vs compilation into temp output;
+# only main_fs is emitted to ray_postfx.metal because Apple clients provide their own fullscreen triangle VS.
 "$SPIRV_CROSS" "$GEN/ray_postfx.spv" --entry main_vs --stage vert --msl --msl-version 30200 --output "$TMP/vs.metal"
 "$SPIRV_CROSS" "$GEN/ray_postfx.spv" --entry main_fs --stage frag --msl --msl-version 30200 --output "$GEN/ray_postfx.metal"
 

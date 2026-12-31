@@ -576,7 +576,7 @@ xcodebuild \
   build
 
 # 4. Package unsigned IPA atomically
-APP_PATH="$DERIVED_DATA/Build/Products/Release-appletvos/NX 18 Beam.app"
+APP_PATH="$DERIVED_DATA/Build/Products/Release-appletvos/NX18 Ray.app"
 if [[ ! -d "$APP_PATH" ]]; then
   echo "ERROR: Built app not found at $APP_PATH" >&2
   exit 1
@@ -590,7 +590,7 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$STAGE_DIR/Payload"
-cp -R "$APP_PATH" "$STAGE_DIR/Payload/NX 18 Beam.app"
+cp -R "$APP_PATH" "$STAGE_DIR/Payload/NX18 Ray.app"
 (cd "$STAGE_DIR" && zip -qry "$TMP_IPA" Payload)
 mv -f "$TMP_IPA" "$OUT_IPA"
 

@@ -63,7 +63,7 @@ static UIColor *vit_fill(void) {
 static DmVitalsView *g_view;
 static int g_level, g_menu, g_fg = 1, g_bat_watch, g_expanded;
 static int g_peek_on = 1, g_peek_temp;
-static uint64_t g_peek_gen;
+static uint64_t g_peek_gen, g_place_gen;
 static NSTimer *g_timer, *g_peek_timer;
 static const NSTimeInterval k_vitals_peek_s = 5.0;
 static int vit_eff_level(void) { return g_level > 0 ? g_level : (g_peek_temp ? 1 : 0); }
@@ -245,6 +245,7 @@ static void vit_accessibility(void) {   // one element, read in words on focus; 
 
 static void vit_place(void) {   // main thread: fit both halves into the row, either side of − (≡) + (or expanded across the top when touch controls are hidden)
     if (!g_view || g_view.hidden) return;
+    g_place_gen++;
     CGFloat size = vit_size(), h1 = round(size * 1.7), u = g_u;
     CGFloat y = g_expanded ? floor(CGRectGetMinY(g_row) + 6) : floor(CGRectGetMinY(g_row) + 22 * u - h1 / 2);
     CGFloat lx = g_expanded ? floor(CGRectGetMinX(g_row) + 12) : floor(CGRectGetMinX(g_row) + 130 * u);
@@ -451,7 +452,10 @@ void dm_vitals_set_expanded(int expanded) {
 void dm_vitals_menu_open(int open) {
     open = !!open; if (open == g_menu) return;
     g_menu = open; dm_vitals_menu_set(open);
-    if (!open) {
+    if (open) {
+        g_peek_temp = 0;
+        g_peek_gen++;
+    } else {
         vit_texts_reset();
         if (g_level > 0) { g_peek_on = 1; g_peek_gen++; }
     }
@@ -470,10 +474,13 @@ void dm_vitals_peek(int force_if_off) {
     if (g_level > 0) g_peek_on = 1;
     else if (force_if_off) g_peek_temp = 1;
     vit_texts_reset();
+    uint64_t placeBefore = g_place_gen;
     vit_sync();
     if (vit_eff_level() > 0 && !g_menu) {
+        if (g_place_gen == placeBefore) { vit_device(); vit_read(); }
+        uint64_t beforeLayout = g_place_gen;
         if (g_view.superview) { [g_view.superview setNeedsLayout]; [g_view.superview layoutIfNeeded]; }
-        vit_device(); vit_read(); vit_place();
+        if (g_place_gen == beforeLayout && g_place_gen == placeBefore) vit_place();
     }
 }
 void dm_vitals_hide_peek(void) {

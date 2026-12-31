@@ -59,7 +59,7 @@ class _NuitkaManifestFinder(importlib.abc.MetaPathFinder):
         return importlib.util.spec_from_file_location(fullname, str(so_path), loader=loader)
 
 
-def load_verified_map(mod_dir: Path | None = None, repo: Path = REPO) -> dict[str, Path]:
+def load_verified_entries(mod_dir: Path | None = None, repo: Path = REPO) -> dict[str, tuple[Path, Path]]:
     base = Path(mod_dir) if mod_dir is not None else DEFAULT_MOD_DIR
     manifest_path = base / "manifest.json"
     if not manifest_path.is_file():
@@ -74,7 +74,7 @@ def load_verified_map(mod_dir: Path | None = None, repo: Path = REPO) -> dict[st
     if not isinstance(modules, dict):
         return {}
 
-    verified: dict[str, Path] = {}
+    verified: dict[str, tuple[Path, Path]] = {}
     for mod_name, entry in modules.items():
         if not isinstance(mod_name, str) or not isinstance(entry, dict):
             continue
@@ -89,10 +89,14 @@ def load_verified_map(mod_dir: Path | None = None, repo: Path = REPO) -> dict[st
             continue
         try:
             if file_sha256(src_path) == want_sha:
-                verified[mod_name] = so_path
+                verified[mod_name] = (so_path, src_path.resolve())
         except OSError:
             continue
     return verified
+
+
+def load_verified_map(mod_dir: Path | None = None, repo: Path = REPO) -> dict[str, Path]:
+    return {mod_name: so_path for mod_name, (so_path, _src_path) in load_verified_entries(mod_dir=mod_dir, repo=repo).items()}
 
 
 def activate(mod_dir: Path | None = None, force: bool = False) -> list[str]:
@@ -100,14 +104,19 @@ def activate(mod_dir: Path | None = None, force: bool = False) -> list[str]:
     global _ACTIVE_FINDER
     if not force and is_disabled():
         return []
-    verified = load_verified_map(mod_dir=mod_dir)
-    if not verified:
+    entries = load_verified_entries(mod_dir=mod_dir)
+    if not entries:
         return []
+    os.environ.setdefault("NX18_REPO", str(REPO))
+    for _so_path, src_path in entries.values():
+        src_dir = str(src_path.parent)
+        if src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
     if _ACTIVE_FINDER is not None and _ACTIVE_FINDER in sys.meta_path:
         sys.meta_path.remove(_ACTIVE_FINDER)
-    _ACTIVE_FINDER = _NuitkaManifestFinder(verified)
+    _ACTIVE_FINDER = _NuitkaManifestFinder({name: so_path for name, (so_path, _src_path) in entries.items()})
     sys.meta_path.insert(0, _ACTIVE_FINDER)
-    return sorted(verified)
+    return sorted(entries)
 
 
 def ensure_sitecustomize(mod_dir: Path | None = None) -> Path:
@@ -130,7 +139,9 @@ def ensure_sitecustomize(mod_dir: Path | None = None) -> Path:
     )
     target = site_dir / "sitecustomize.py"
     if not target.is_file() or target.read_text(encoding="utf-8") != body:
-        target.write_text(body, encoding="utf-8")
+        tmp = site_dir / f".sitecustomize.py.tmp.{os.getpid()}"
+        tmp.write_text(body, encoding="utf-8")
+        os.replace(tmp, target)
     return site_dir
 
 
@@ -142,6 +153,7 @@ def export_subprocess_env(env: dict[str, str] | None = None, mod_dir: Path | Non
     base = Path(mod_dir) if mod_dir is not None else DEFAULT_MOD_DIR
     if not (base / "manifest.json").is_file():
         return out
+    out.setdefault("NX18_REPO", str(REPO))
     site_dir = str(ensure_sitecustomize(base))
     cur = out.get("PYTHONPATH", "")
     parts = [p for p in cur.split(os.pathsep) if p]

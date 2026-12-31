@@ -574,12 +574,12 @@ bool dm_touch_in_frame(void) { return g_root.touchDrawn; }   // the present draw
 
 // The in-game menu's picks go into the environment under one lock (dm_setting_env, from GameMenu.swift), and a host thread that reads one of those variables while the game runs
 // copies it under the same lock (front_env_copy, front.h): Darwin's setenv rewrites a value string it allocated in place, or reallocates it, under a pointer getenv handed another
-// thread before. Of the variables the menu sets, only DM_PRESENT_UPSCALE, DM_PRESENT_SHARPEN, DM_POST_AA, DM_LOW_POWER_CAP, DM_FRAMEGEN, DM_PRESET and DM_NVN_LOSSY (a preset's switch: nvn_mtl.m lossy_mode, at most once a second as render targets are made) are read so (nvn_mtl.m fx_mode, sharp_mode and aa_mode, on the
+// thread before. Of the variables the menu sets, only DM_PRESENT_UPSCALE, DM_PRESENT_SHARPEN, DM_POST_AA, DM_POST_FX, DM_LOW_POWER_CAP, DM_FRAMEGEN, DM_PRESET and DM_NVN_LOSSY (a preset's switch: nvn_mtl.m lossy_mode, at most once a second as render targets are made) are read so (nvn_mtl.m fx_mode, sharp_mode, aa_mode and postfx_mode, on the
 // present thread, at its first present; startGame also reads DM_PRESENT_UPSCALE on the main thread, for the drawable; hle_nvn.c thermal_capped, at its first sample; nvn_framegen.inc
 // fg_power_why, once a second on the display link's and the present thread while frame generation is on: the preset, which GameMenu.swift gameMenuPresetEnv sets, not a row, and the Frame generation row). The others are read on the main thread, which picks run on: DM_PICTURE_FIT,
 // DM_SHOW_FPS and DM_RUMBLE in startGame, DM_TOUCH_* in the gamepad's init, both before the menu exists; DM_OPMODE once, by hle_oe.c dm_opmode, which caches it, and the menu's own opening calls it (dm_pad_layout_offered) before a pick can be made. A host thread that comes to read one of them while
 // the game runs takes it through front_env_copy, or is handed the pick by dm_setting_live below, as the present thread is (mtl_present_upscale_set, mtl_present_sharpen_set,
-// mtl_present_aa_set)
+// mtl_present_aa_set, mtl_present_postfx_set)
 static pthread_mutex_t g_env_lock = PTHREAD_MUTEX_INITIALIZER;
 void dm_setting_env(const char *env, const char *value) {
     pthread_mutex_lock(&g_env_lock); setenv(env, value, 1); pthread_mutex_unlock(&g_env_lock);
@@ -678,6 +678,7 @@ const char *dm_setting_why(const char *env) {
     if (front_spatial_audio_env(env)) {
         return front_setting_spatial_why(dm_spatial_audio_why(), UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad ? "iPad" : "phone");
     }
+    if (!strcmp(env, "DM_POST_FX")) return front_setting_postfx_why(env, mtl_present_postfx_why(), 1);   // Visual filter (ReShade FX; front_setting.h, shared with the Mac)
     return front_setting_present_why(env, mtl_present_fx_why(), mtl_present_sharp_why(), mtl_present_aa_why(), 1);   // Upscaling, Sharpening, Anti-aliasing (front_setting.h, shared with the Mac)
 }
 // Whether the running game says a live setting's choice took effect at the last present, which dm_setting_why's NULL does not tell apart from "nothing known yet" (0 before the
@@ -1095,7 +1096,7 @@ void dm_exit_to_gate(void) {
     dm_amiibo_picker_teardown();
     const char *tid = getenv("DM_TITLE_ID");
     BOOL is_beam = (dm_beam_is_console_app && dm_beam_is_console_app() != 0);
-    BOOL inBeam = is_beam || (tid && *tid);
+    BOOL inBeam = is_beam;
     [NSUserDefaults.standardUserDefaults setBool:YES forKey:kGateNext];
     if (inBeam && tid && *tid) {
         [NSUserDefaults.standardUserDefaults setObject:@(tid) forKey:@"nx18.beam.lastSelectedTitleID"];

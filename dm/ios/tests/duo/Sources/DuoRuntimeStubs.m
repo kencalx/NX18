@@ -144,6 +144,8 @@ int duo_harness_present_stretch(void) { return g_present_stretch; }
 void mtl_present_upscale_set(const char *mode) { (void)mode; }   // the in-game menu's Upscaling (nvn_mtl.m): no present in the harness
 void mtl_present_sharpen_set(const char *level) { (void)level; }   // the in-game menu's Sharpening (nvn_mtl.m): no present in the harness
 void mtl_present_aa_set(const char *mode) { (void)mode; }   // the in-game menu's Anti-aliasing (nvn_mtl.m): no present in the harness
+void mtl_present_postfx_set(const char *mode) { (void)mode; }   // the in-game menu's Visual filter (nvn_postfx.inc): no present in the harness
+int mtl_present_postfx_why(void) { return 0; }                  // the in-game menu's Visual filter status (nvn_postfx.inc): no present in the harness
 static int g_present_why[3];   // what the live present last did with Upscaling, Sharpening and Anti-aliasing (nvn_mtl.m, front.h): a test sets it (duo_harness_set_present_why)
 int mtl_present_fx_why(void) { return g_present_why[0]; }
 int mtl_present_sharp_why(void) { return g_present_why[1]; }

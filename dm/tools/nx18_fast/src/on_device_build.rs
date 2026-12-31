@@ -15,6 +15,16 @@ use crate::nx_format::{
     NxVersionSummary, NX_NO,
 };
 use crate::shader_split_rs::split_shaders_from_sources;
+use anyhow::{anyhow, bail, Context, Result};
+use crc32fast::Hasher as Crc32;
+use flate2::read::GzDecoder;
+use flate2::write::DeflateEncoder;
+use flate2::Compression;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
 
 fn count_shader_map_rows(map_path: &Path) -> usize {
     if !map_path.is_file() {
@@ -36,16 +46,6 @@ fn count_shader_map_rows(map_path: &Path) -> usize {
 pub fn current_dmsh_chain() -> &'static str {
     env!("NX18_DMSH_CHAIN")
 }
-use anyhow::{anyhow, bail, Context, Result};
-use crc32fast::Hasher as Crc32;
-use flate2::read::GzDecoder;
-use flate2::write::DeflateEncoder;
-use flate2::Compression;
-use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Component, Path, PathBuf};
 
 fn default_storage_mode() -> String {
     "romfs_img".to_string()

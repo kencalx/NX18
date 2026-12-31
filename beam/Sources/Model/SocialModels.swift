@@ -238,6 +238,25 @@ struct SocialIdentity: Codable, Sendable, Equatable {
     var agreementPublicKeyBase64: String
     var createdAt: Date
 
+    static let maxDisplayNameLength = 64
+    static let maxGameNameLength = 160
+    static let maxTitleIDLength = 64
+
+    static func clampDisplayName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Player" : String(trimmed.prefix(maxDisplayNameLength))
+    }
+
+    static func clampGameName(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        return String(raw.prefix(maxGameNameLength))
+    }
+
+    static func clampTitleID(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        return String(raw.prefix(maxTitleIDLength))
+    }
+
     static func make(from bundle: SocialCrypto.KeyBundle, displayName: String) -> SocialIdentity {
         let sKey = bundle.signingPrivateKey ?? Curve25519.Signing.PrivateKey()
         let aKey = bundle.agreementPrivateKey ?? Curve25519.KeyAgreement.PrivateKey()
@@ -245,7 +264,7 @@ struct SocialIdentity: Codable, Sendable, Equatable {
         let aPub = aKey.publicKey.rawRepresentation
         return SocialIdentity(
             friendCode: SocialCrypto.deriveFriendCode(signingPublicKey: sPub),
-            displayName: displayName.isEmpty ? "Player" : displayName,
+            displayName: clampDisplayName(displayName),
             signingPublicKeyBase64: sPub.base64EncodedString(),
             agreementPublicKeyBase64: aPub.base64EncodedString(),
             createdAt: bundle.createdAt
@@ -580,7 +599,7 @@ struct SocialSignedEnvelope: Codable, Identifiable, Sendable, Equatable {
             recipientCode: recipientCode,
             senderSigningPubKey: identity.signingPublicKeyBase64,
             senderAgreementPubKey: identity.agreementPublicKeyBase64,
-            senderName: identity.displayName,
+            senderName: SocialIdentity.clampDisplayName(identity.displayName),
             timestamp: timestamp,
             ciphertextBase64: ciphertextBase64,
             plainPayloadBase64: plainPayloadBase64,

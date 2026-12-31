@@ -37,7 +37,8 @@ DEFAULT_TARGETS: tuple[tuple[str, str], ...] = (
 
 def _nuitka_env() -> dict[str, str]:
     env = os.environ.copy()
-    env.setdefault("NUITKA_CACHE_DIR", "/Volumes/LaCie/tools/nuitka-cache")
+    if Path("/Volumes/LaCie/tools").is_dir():
+        env.setdefault("NUITKA_CACHE_DIR", "/Volumes/LaCie/tools/nuitka-cache")
     if "DEVELOPER_DIR" not in env and Path("/Applications/Xcode.app/Contents/Developer").is_dir():
         env["DEVELOPER_DIR"] = "/Applications/Xcode.app/Contents/Developer"
     return env
@@ -58,7 +59,7 @@ def _probe_nuitka_python(preferred: str | None = None) -> str:
     for cand in candidates:
         if not cand or not Path(cand).is_file():
             continue
-        r = subprocess.run([cand, "-m", "nuitka", "--version"], capture_output=True, text=True)
+        r = subprocess.run([cand, "-m", "nuitka", "--version"], env=_nuitka_env(), capture_output=True, text=True)
         if r.returncode == 0:
             return cand
     raise SystemExit("nuitka_build.py: Nuitka is not installed in any detected Python; run `python3 -m pip install nuitka`.")
@@ -129,10 +130,12 @@ def build_modules(
                     f"nuitka_build: warning: skipping {name} ({rel}); upstream Nuitka exited {r.returncode} (will run from .py source)",
                     file=sys.stderr,
                 )
+                updated.pop(name, None)
                 continue
             built = sorted(Path(td).glob(f"{name}*.so"))
             if not built:
                 print(f"nuitka_build: warning: Nuitka produced no .so for {name}; skipping", file=sys.stderr)
+                updated.pop(name, None)
                 continue
             dst = out_dir / built[0].name
             shutil.copy2(built[0], dst)
@@ -198,22 +201,33 @@ def verify_modules(out_dir: Path) -> int:
         print("nuitka_build: manifest has 0 compiled modules", file=sys.stderr)
         return 1
 
-    # Run verification in a clean child process of the manifest's Python so PYTEST_CURRENT_TEST / cache_tag match.
+    # Run verification in a clean child process of the manifest's Python without dm/gfx/tools pre-seeded.
     probe = (
-        "import importlib, json, sys\n"
+        "import importlib, json, os, sys\n"
+        "from pathlib import Path\n"
         f"sys.path.insert(0, {str(HERE)!r})\n"
-        f"sys.path.insert(0, {str(REPO / 'dm/gfx/tools')!r})\n"
         "import nuitka_loader\n"
         f"loaded = nuitka_loader.activate({str(out_dir)!r}, force=True)\n"
         "res = {}\n"
+        f"want_dm = str((Path({str(REPO)!r}) / 'dm').resolve())\n"
+        f"want_ios = str((Path({str(REPO)!r}) / 'dm' / 'ios' / 'project.yml').resolve())\n"
         "for name in loaded:\n"
         "    m = importlib.import_module(name)\n"
         "    spec = getattr(m, '__spec__', None)\n"
         "    origin = (getattr(spec, 'origin', '') if spec else '') or getattr(m, '__file__', '')\n"
-        "    res[name] = {'origin': origin, 'compiled': '__compiled__' in m.__dict__}\n"
+        "    entry = {'origin': origin, 'compiled': '__compiled__' in m.__dict__}\n"
+        "    if name == 'pso_offline':\n"
+        "        entry['dm_ok'] = str(Path(m.DM).resolve()) == want_dm\n"
+        "        entry['ios_ok'] = str(Path(m.IOS_PROJECT).resolve()) == want_ios\n"
+        "    elif name == 'nso_match':\n"
+        "        m.registered_cuts('0' * 32)\n"
+        "        entry['cuts_ok'] = True\n"
+        "    elif name == 'cb_extent':\n"
+        "        entry['standalone_ok'] = True\n"
+        "    res[name] = entry\n"
         "print(json.dumps(res))\n"
     )
-    clean_env = {k: v for k, v in os.environ.items() if k not in ("PYTEST_CURRENT_TEST", "COVERAGE_PROCESS_START", "COVERAGE_RUN", "NX18_USE_NUITKA")}
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("PYTEST_CURRENT_TEST", "COVERAGE_PROCESS_START", "COVERAGE_RUN", "NX18_USE_NUITKA", "NX18_REPO")}
     r = subprocess.run([py, "-c", probe], env=clean_env, capture_output=True, text=True)
     if r.returncode != 0:
         print(r.stderr or r.stdout, file=sys.stderr)
@@ -226,6 +240,15 @@ def verify_modules(out_dir: Path) -> int:
         in_out_dir = bool(path) and Path(path).resolve().parent == out_dir.resolve()
         if not (compiled and (path.endswith(".so") or in_out_dir)):
             print(f"nuitka_build: [RED] {name} did not load from compiled .so (got {info!r})", file=sys.stderr)
+            return 1
+        if name == "pso_offline" and not (info.get("dm_ok") and info.get("ios_ok")):
+            print(f"nuitka_build: [RED] pso_offline repo anchor mismatch (got {info!r})", file=sys.stderr)
+            return 1
+        if name == "nso_match" and not info.get("cuts_ok"):
+            print(f"nuitka_build: [RED] nso_match.registered_cuts failed (got {info!r})", file=sys.stderr)
+            return 1
+        if name == "cb_extent" and not info.get("standalone_ok"):
+            print(f"nuitka_build: [RED] cb_extent standalone import failed (got {info!r})", file=sys.stderr)
             return 1
         artifact = out_dir / modules[name]["artifact"]
         print(f"nuitka_build: verified {name} -> {artifact}")

@@ -849,7 +849,9 @@ HLE_FORCE_BIG("inflateCopy", "shadow-mapped native host libz inflateCopy on big 
             dm_zlib_shadow_release(src);
             return rc;
         }
+        int src_produced = src->ever_produced;
         dm_zlib_shadow_release(src);
+        if (src_produced) return Z_MEM_ERROR;
         return orig ? orig(dest, source) : Z_MEM_ERROR;
     }
     if (src) dm_zlib_shadow_release(src);

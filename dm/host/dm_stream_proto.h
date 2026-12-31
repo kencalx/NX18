@@ -289,7 +289,7 @@ static inline void dm_stream_derive_slot_key(const uint8_t master_key[32],
     uint8_t blk[64];
     dm_chacha20_block(master_key, 0x47534830u + (uint32_t)slot, nonce, blk);
     memcpy(out_key, blk, 32);
-    memset(blk, 0, sizeof blk);
+    dm_stream_memzero(blk, sizeof blk);
 }
 
 // Poly1305 (RFC 8439 §2.5, radix 2^26 portable 32/64-bit arithmetic)
@@ -955,6 +955,7 @@ static inline size_t dm_stream_encode_video_fec_rs(const dm_stream_video_fec_rs 
     if (!f || f->group_count < 2 || f->group_count > DM_STREAM_RS_MAX_DATA) return 0;
     if (f->parity_count < 1 || f->parity_count > DM_STREAM_RS_MAX_PARITY || f->parity_idx >= f->parity_count) return 0;
     if (12 + (size_t)f->shard_len > cap) return 0;
+    if (f->shard_len && !f->parity) return 0;
     dm_swr_u32(out + 0, f->frame_id);
     dm_swr_u16(out + 4, f->group_start);
     out[6] = f->group_count;

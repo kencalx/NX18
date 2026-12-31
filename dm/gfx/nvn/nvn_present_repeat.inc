@@ -40,7 +40,13 @@ static int g_rep_busy;   // under g_pq_mu: a repeat is being encoded from a snap
 static pq_item g_rep_it; static uint64_t g_rep_ticket;   // the last real frame the display link showed with a snapshot (link thread only; 0: none)
 static id<MTL4CommandAllocator> g_rep_alloc[3]; static id<MTL4CommandBuffer> g_rep_cb[3]; static id<MTLBuffer> g_rep_uv[3];
 static uint64_t g_rep_fence[3], g_rep_done[3], g_rep_n;   // g_rep_done: under g_pq_mu (the commit feedback)
-static int g_rep_aa_ai, g_rep_fx_ai; static uint64_t g_rep_aa_seq, g_rep_fx_seq;   // under g_pq_mu: the last repeat whose present pass ran edge smoothing / MetalFX
+static int g_rep_aa_ai, g_rep_fx_ai, g_rep_pfx_ai; static uint64_t g_rep_aa_seq, g_rep_fx_seq, g_rep_pfx_seq;   // under g_pq_mu: the last repeat whose present pass ran edge smoothing / MetalFX / postfx
+static int rep_pfx_busy(void) {
+    pthread_mutex_lock(&g_pq_mu);
+    int b = g_rep_pfx_seq && g_rep_done[g_rep_pfx_ai] < g_rep_pfx_seq;
+    pthread_mutex_unlock(&g_pq_mu);
+    return b;
+}
 static uint64_t g_rep_shown, g_rep_ring, g_rep_alloc_busy, g_rep_other;   // link thread: repeats committed; ticks passed over by the ring rule, a busy allocator, anything else
 // The display link, after a real frame's present (it: the frame, ticket: its ticket, shown: present_now submitted it): the frame a later tick shows again
 static void rep_note(const pq_item *it, uint64_t ticket, int shown) {
@@ -92,7 +98,8 @@ static int rep_tick_locked(id<CAMetalDrawable> dr, double target_ts) {
             uint64_t ah_seq = 0;
             g_present_reuse_gain = 1;
             g_present_cur_ticket = tk;
-            int kind = present_encode_m4_ex(cb, src, dr.texture, it.crop, g_rep_uv[ai], &g_fx_present, &g_aa_present, &ah_gain, &ah_seq, nil, nil);
+            int kind = present_encode_m4_ex(cb, src, dr.texture, it.crop, g_rep_uv[ai], &g_fx_present, &g_aa_present, &ah_gain, &ah_seq, nil, nil, NULL);
+            int rep_pfx_ran = t_postfx_ran_last;
             g_present_cur_ticket = 0;
             g_present_reuse_gain = 0;
             [cb endCommandBuffer];
@@ -109,6 +116,7 @@ static int rep_tick_locked(id<CAMetalDrawable> dr, double target_ts) {
                 g_pq_inflight++;
                 if (kind & PRESENT_AA) { g_rep_aa_ai = ai; g_rep_aa_seq = seq; }   // present_fx_idle keeps them until this command buffer has completed (rep_effect_busy)
                 if ((kind & ~PRESENT_AA) == PRESENT_METALFX) { g_rep_fx_ai = ai; g_rep_fx_seq = seq; }
+                if (rep_pfx_ran) { g_rep_pfx_ai = ai; g_rep_pfx_seq = seq; }
             }
             pthread_mutex_unlock(&g_pq_mu);
             if (!go) {

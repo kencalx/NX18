@@ -201,13 +201,12 @@ enum BeamIOSInstaller {
     /// 1. `NX18_TOOLS_DIR` environment variable if set and non-empty.
     /// 2. Walk ancestor directories of `checkoutFolder` (closest first), returning the first `<ancestor>/tools`
     ///    that contains NX 18 toolchain markers (`isNX18ToolsDirectory`).
-    /// 3. `/Volumes/LaCie/tools` when it contains NX 18 toolchain markers (or `/Volumes/LaCie` exists).
+    /// 3. `/Volumes/LaCie/tools` when it contains NX 18 toolchain markers (`isNX18ToolsDirectory`).
     /// 4. Fallback: `<checkoutParent>/tools`.
     nonisolated static func toolsRoot(
         checkoutFolder: URL,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> URL {
-        let fm = FileManager.default
         if let env = environment["NX18_TOOLS_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
             return URL(fileURLWithPath: env, isDirectory: true)
         }
@@ -223,10 +222,29 @@ enum BeamIOSInstaller {
             cursor = parent
         }
         let lacieTools = URL(fileURLWithPath: "/Volumes/LaCie/tools", isDirectory: true)
-        if isNX18ToolsDirectory(lacieTools) || fm.fileExists(atPath: "/Volumes/LaCie") {
+        if isNX18ToolsDirectory(lacieTools) {
             return lacieTools
         }
         return checkoutFolder.standardizedFileURL.deletingLastPathComponent().appending(path: "tools", directoryHint: .isDirectory)
+    }
+
+    nonisolated static func resolvePython(
+        checkoutFolder: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        let fm = FileManager.default
+        var candidates: [String] = []
+        if let envPy = environment["NX18_PYTHON"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envPy.isEmpty {
+            candidates.append(envPy)
+        }
+        candidates += [
+            checkoutFolder.appending(path: ".venv/bin/python3").path,
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/Volumes/LaCie/venv/bin/python3",
+            "/usr/bin/python3",
+        ]
+        return candidates.first { fm.isExecutableFile(atPath: $0) } ?? "/usr/bin/python3"
     }
 
     private nonisolated static func quoteLDPath(_ path: String) -> String {
@@ -275,9 +293,7 @@ enum BeamIOSInstaller {
         }
         let script = checkoutFolder.appending(path: "dm/tools/build_ios_host.py")
         guard fm.fileExists(atPath: script.path) else { return nil }
-        let python = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].first {
-            fm.isExecutableFile(atPath: $0)
-        } ?? "/usr/bin/python3"
+        let python = resolvePython(checkoutFolder: checkoutFolder, environment: env)
         let r = try await Tool.run(python, [script.path, "--print-lib"], environment: childEnv)
         guard r.code == 0 else {
             throw DeviceError.failed("Building universal NX 18 iOS host failed: \(r.err.trimmingCharacters(in: .whitespacesAndNewlines))")
@@ -1532,18 +1548,7 @@ enum IOSWidgetInstaller {
             if fm.fileExists(atPath: bundler.path) {
                 let bundledOut = seedDir.appending(path: "bundled_profiles.json")
                 let profilesZipOut = offlineResDir.appending(path: "profiles.zip")
-                var pyCandidates: [String] = []
-                if let envPy = ProcessInfo.processInfo.environment["NX18_PYTHON"], !envPy.isEmpty {
-                    pyCandidates.append(envPy)
-                }
-                pyCandidates += [
-                    checkoutFolder.appending(path: ".venv/bin/python3").path,
-                    "/opt/homebrew/bin/python3",
-                    "/usr/local/bin/python3",
-                    "/usr/bin/python3",
-                    "/Volumes/LaCie/venv/bin/python3",
-                ]
-                let pyBin = pyCandidates.first { fm.isExecutableFile(atPath: $0) } ?? "/usr/bin/python3"
+                let pyBin = BeamIOSInstaller.resolvePython(checkoutFolder: checkoutFolder)
                 let runRes = try await Tool.run(pyBin, [
                     bundler.path,
                     "--out", bundledOut.path,
@@ -1808,14 +1813,13 @@ enum IOSWidgetInstaller {
                 // Only step down optional entitlements when build output actually indicates a signing,
                 // provisioning, capability, or entitlement failure — never on unrelated compile/link/device errors.
                 let isSigningOrEntitlementError =
-                    haystack.contains("provisioning")
+                    haystack.contains("provisioning profile")
+                    || haystack.contains("no profiles for")
+                    || haystack.contains("doesn't include the")
                     || haystack.contains("entitlement")
                     || haystack.contains("capability")
-                    || haystack.contains("signing")
-                    || haystack.contains("code sign")
+                    || haystack.contains("code signing")
                     || haystack.contains("codesign")
-                    || haystack.contains("profile")
-                    || haystack.contains("app id")
                     || haystack.contains("developer account")
                 guard isSigningOrEntitlementError else { return nil }
                 if keepMulticast {
@@ -2252,7 +2256,17 @@ enum IOSWidgetInstaller {
                     keepNFC: keepMemory
                 )
                 var res = Tool.Result(code: 1, out: "", err: "")
-                var xcodeproj: URL?
+                var extraUnified: [String] = []
+                if spec.isUnifiedBeam {
+                    extraUnified.append(BeamIOSInstaller.unifiedHeaderSearchPathsArg(checkoutFolder: checkoutFolder))
+                    if let coreFlags = BeamIOSInstaller.iosCoreLDFlags(checkoutFolder: checkoutFolder) {
+                        extraUnified.append("NX18_IOS_CORE_LDFLAGS=\(coreFlags)")
+                    }
+                    if let hostFlags = try await BeamIOSInstaller.ensureIOSHostLDFlags(checkoutFolder: checkoutFolder) {
+                        extraUnified.append("NX18_IOS_HOST_LDFLAGS=\(hostFlags)")
+                    }
+                    extraUnified.append(contentsOf: BeamIOSInstaller.offlineShaderBuildArgs(checkoutFolder: checkoutFolder))
+                }
                 for iteration in 0..<5 {
                     if iteration == 0 {
                         statusText = "Building & signing NX 18 Beam for \(device.name)…"
@@ -2271,20 +2285,8 @@ enum IOSWidgetInstaller {
                     guard let proj = BeamIOSInstaller.findXcodeProject(in: root, preferredName: spec.projectName) else {
                         throw DeviceError.failed("Generated Xcode project not found in \(root.path).")
                     }
-                    xcodeproj = proj
                     let scheme = try await XcodeSigning.scheme(project: proj, titleID: spec.projectName)
                     BeamIOSInstaller.cleanStaleAppProducts(in: dd)
-                    var extraUnified: [String] = []
-                    if spec.isUnifiedBeam {
-                        extraUnified.append(BeamIOSInstaller.unifiedHeaderSearchPathsArg(checkoutFolder: checkoutFolder))
-                        if let coreFlags = BeamIOSInstaller.iosCoreLDFlags(checkoutFolder: checkoutFolder) {
-                            extraUnified.append("NX18_IOS_CORE_LDFLAGS=\(coreFlags)")
-                        }
-                        if let hostFlags = try await BeamIOSInstaller.ensureIOSHostLDFlags(checkoutFolder: checkoutFolder) {
-                            extraUnified.append("NX18_IOS_HOST_LDFLAGS=\(hostFlags)")
-                        }
-                        extraUnified.append(contentsOf: BeamIOSInstaller.offlineShaderBuildArgs(checkoutFolder: checkoutFolder))
-                    }
                     res = try await Tool.run("/usr/bin/xcrun", [
                         "xcodebuild", "-project", proj.path,
                         "-scheme", scheme, "-configuration", "Release",
@@ -2305,7 +2307,6 @@ enum IOSWidgetInstaller {
                     statusText = fallback.status
                     attempt = fallback.next
                 }
-                _ = xcodeproj
                 guard res.code == 0 else {
                     throw DeviceError.signing(XcodeSigning.signingMessage(res.out + res.err, teamID: team.id, teamName: team.name))
                 }

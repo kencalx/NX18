@@ -15,6 +15,7 @@ import Foundation
 import GameController
 import Metal
 import Observation
+import os
 import QuartzCore
 import UIKit
 import VideoToolbox
@@ -81,12 +82,14 @@ final class BeamStreamClient {
     @ObservationIgnored private var hapticEngine: CHHapticEngine?
     @ObservationIgnored private var virtualInput = BeamStreamInputPacket()
     @ObservationIgnored private var controllerObserverTokens: [NSObjectProtocol] = []
+    @ObservationIgnored private var isHDR10: Bool = false
 
     func start(host: String, session: RemoteStreamStartResponse) {
         stop()
         phase = .connecting
         resolutionText = "\(session.width)×\(session.height)"
         codecLabel = session.codec.uppercased()
+        isHDR10 = session.hdr
         targetFPS = max(30, min(120, session.fps))
         let player = max(0, min(3, session.assigned_player ?? 0))
         assignedPlayer = player
@@ -154,6 +157,7 @@ final class BeamStreamClient {
                     self.targetFPS = s.streamFPS
                 }
                 self.codecLabel = s.codecName
+                self.isHDR10 = s.isHDR10
                 if s.framesDecoded > 0, case .connecting = self.phase {
                     self.phase = .streaming
                 }
@@ -164,7 +168,7 @@ final class BeamStreamClient {
     func presentTick(targetTimestamp: CFTimeInterval) {
         guard let (fid, pb) = worker?.consumeNextFrame(targetTimestamp: targetTimestamp) else { return }
         if let renderer = metalRenderer {
-            renderer.render(pixelBuffer: pb, to: metalLayer)
+            renderer.render(pixelBuffer: pb, to: metalLayer, isHDR10: isHDR10)
         }
         worker?.noteFramePresented(frameID: fid)
     }
@@ -180,6 +184,9 @@ final class BeamStreamClient {
         controllerObserverTokens.removeAll()
         hapticEngine?.stop()
         hapticEngine = nil
+        isHDR10 = false
+        metalLayer.wantsExtendedDynamicRangeContent = false
+        metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         phase = .stopped
     }
 
@@ -270,6 +277,7 @@ private struct BeamStreamColorParams {
     var scale: SIMD2<Float>
     var matrixMode: Int32
     var fullRange: Int32
+    var isHDR: Int32
 }
 
 @MainActor
@@ -282,6 +290,7 @@ private final class BeamStreamMetalRenderer {
         float2 scale;
         int matrixMode;
         int fullRange;
+        int isHDR;
     };
 
     struct VSOut {
@@ -346,6 +355,9 @@ private final class BeamStreamMetalRenderer {
             g = y - 0.187324 * cb - 0.468124 * cr;
             b = y + 1.8556 * cb;
         }
+        if (params.isHDR != 0) {
+            return float4(max(float3(r, g, b), float3(0.0)), 1.0);
+        }
         return float4(saturate(float3(r, g, b)), 1.0);
     }
 
@@ -363,6 +375,7 @@ private final class BeamStreamMetalRenderer {
     private var nv12Pipeline: MTLRenderPipelineState?
     private var bgraPipeline: MTLRenderPipelineState?
     private var renderCount: UInt64 = 0
+    private var configuredHDR: Bool?
 
     init(device: MTLDevice) {
         self.commandQueue = device.makeCommandQueue()
@@ -390,8 +403,20 @@ private final class BeamStreamMetalRenderer {
         bgraPipeline = try? device.makeRenderPipelineState(descriptor: bgraDesc)
     }
 
-    func render(pixelBuffer spb: SendablePixelBuffer, to layer: CAMetalLayer) {
+    func render(pixelBuffer spb: SendablePixelBuffer, to layer: CAMetalLayer, isHDR10: Bool) {
         let pb = spb.buffer
+        var useHDR = isHDR10
+        if !useHDR, let tf = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nil) {
+            let s = tf as? String ?? ""
+            if s == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String) {
+                useHDR = true
+            }
+        }
+        if configuredHDR != useHDR {
+            configuredHDR = useHDR
+            layer.wantsExtendedDynamicRangeContent = useHDR
+            layer.colorspace = CGColorSpace(name: useHDR ? CGColorSpace.itur_2100_PQ : CGColorSpace.sRGB)
+        }
         let dSize = layer.drawableSize
         guard dSize.width >= 2, dSize.height >= 2,
               let queue = commandQueue,
@@ -428,7 +453,7 @@ private final class BeamStreamMetalRenderer {
                 matrixMode = 2
             }
         }
-        var params = BeamStreamColorParams(scale: scale, matrixMode: matrixMode, fullRange: isFullRange ? 1 : 0)
+        var params = BeamStreamColorParams(scale: scale, matrixMode: matrixMode, fullRange: isFullRange ? 1 : 0, isHDR: useHDR ? 1 : 0)
 
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = drawable.texture
@@ -507,6 +532,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
         var height: Int = 0
         var streamFPS: Int = 60
         var codecName: String = "HEVC"
+        var isHDR10: Bool = false
     }
 
     private struct DecodedFrame {
@@ -647,13 +673,17 @@ private final class BeamStreamWorker: @unchecked Sendable {
         if shouldSendBye {
             sendEncrypted(type: BeamStreamConst.pktBye, payload: Data())
         }
-        // Wake any blocked poll/send/recv without closing yet; close happens under tcpSendLock -> lock below.
-        lock.withLock {
-            if sockFD >= 0 {
-                _ = Darwin.shutdown(sockFD, SHUT_RDWR)
+        // Wake any blocked poll/send/recv and wait for ioQueue + inputQueue to exit before closing fd.
+        tcpSendLock.withLock {
+            lock.withLock {
+                if sockFD >= 0 {
+                    _ = Darwin.shutdown(sockFD, SHUT_RDWR)
+                }
             }
         }
         inputWakeSema.signal()
+        ioQueue.sync {}
+        inputQueue.sync {}
         motion.stopDeviceMotionUpdates()
         for obs in audioObservers {
             NotificationCenter.default.removeObserver(obs)
@@ -674,6 +704,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
                 opusDecoder = nil
             }
         }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         lock.withLock {
             compressedQueue.removeAll()
             videoDrainScheduled = false
@@ -1551,9 +1582,12 @@ private final class BeamStreamWorker: @unchecked Sendable {
         case BeamStreamConst.pktVideoConfig:
             if let cfg = BeamStreamWire.decodeVideoConfig(payload) {
                 hasVideoConfig = true
+                let isHDR = (cfg.flags & UInt8(BeamStreamConst.flagHDR10)) != 0
                 let label: String = switch cfg.codec {
-                case BeamStreamConst.codecAV1: "AV1"
-                case BeamStreamConst.codecHEVC: (cfg.flags & UInt8(BeamStreamConst.flag10Bit)) != 0 ? "HEVC 10-bit" : "HEVC"
+                case BeamStreamConst.codecAV1:
+                    isHDR ? "AV1 10-bit HDR" : ((cfg.flags & UInt8(BeamStreamConst.flag10Bit)) != 0 ? "AV1 10-bit" : "AV1")
+                case BeamStreamConst.codecHEVC:
+                    isHDR ? "HEVC 10-bit HDR" : ((cfg.flags & UInt8(BeamStreamConst.flag10Bit)) != 0 ? "HEVC 10-bit" : "HEVC")
                 default: "H.264"
                 }
                 lock.withLock {
@@ -1563,6 +1597,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
                         stats.streamFPS = Int(cfg.fps)
                     }
                     stats.codecName = label
+                    stats.isHDR10 = isHDR
                 }
                 videoQueue.async { [weak self] in
                     self?.sbBuilder.updateConfig(cfg)
@@ -2019,13 +2054,18 @@ private final class BeamStreamWorker: @unchecked Sendable {
                 }
                 lastHudLeft = dl; lastHudRight = dr; lastHudA = ba; lastHudB = bb
 
-                // Switch HID button bit positions matching DmGamepad.m / hle_hid.c.
-                // Suppress all game buttons & analog sticks while HUD navigation or HUD shortcut chords are active.
+                // Match dm/host/pad_apple.h: Nintendo pads map by label; all others by physical Switch position.
                 if !interceptHUD && !infoChord && !homeNow {
-                    if gp.buttonA.isPressed { pkt.buttons |= 1 << 0 }       // A
-                    if gp.buttonB.isPressed { pkt.buttons |= 1 << 1 }       // B
-                    if gp.buttonX.isPressed { pkt.buttons |= 1 << 2 }       // X
-                    if gp.buttonY.isPressed { pkt.buttons |= 1 << 3 }       // Y
+                    let cat = gp.controller?.productCategory ?? ""
+                    let isNintendo = cat == "Switch Pro Controller" || cat.contains("Joy-Con")
+                    let pressA = isNintendo ? gp.buttonA.isPressed : gp.buttonB.isPressed
+                    let pressB = isNintendo ? gp.buttonB.isPressed : gp.buttonA.isPressed
+                    let pressX = isNintendo ? gp.buttonX.isPressed : gp.buttonY.isPressed
+                    let pressY = isNintendo ? gp.buttonY.isPressed : gp.buttonX.isPressed
+                    if pressA { pkt.buttons |= 1 << 0 }       // A
+                    if pressB { pkt.buttons |= 1 << 1 }       // B
+                    if pressX { pkt.buttons |= 1 << 2 }       // X
+                    if pressY { pkt.buttons |= 1 << 3 }       // Y
                     if gp.leftThumbstickButton?.isPressed == true { pkt.buttons |= 1 << 4 }
                     if gp.rightThumbstickButton?.isPressed == true { pkt.buttons |= 1 << 5 }
                     if gp.leftShoulder.isPressed { pkt.buttons |= 1 << 6 }  // L
@@ -2112,18 +2152,25 @@ private final class BeamPCM16Ring: @unchecked Sendable {
     private var primed: Bool = false
     private var minQueuedInWindow: Int = Int.max
     private var poppedInWindow: Int = 0
-    private let lock = NSLock()
+    private let lock: UnsafeMutablePointer<os_unfair_lock>
 
     init(capacityFrames: Int) {
         cap = capacityFrames
         buf = [Int16](repeating: 0, count: capacityFrames * 2)
+        lock = .allocate(capacity: 1)
+        lock.initialize(to: os_unfair_lock())
+    }
+
+    deinit {
+        lock.deinitialize(count: 1)
+        lock.deallocate()
     }
 
     func pushInterleavedPCM16(_ data: Data) {
         let frames = data.count / 4
         guard frames > 0 else { return }
-        lock.lock()
-        defer { lock.unlock() }
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
         data.withUnsafeBytes { raw in
             guard let src = raw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
             for i in 0..<frames {
@@ -2146,8 +2193,15 @@ private final class BeamPCM16Ring: @unchecked Sendable {
     }
 
     func popFloatPlanar(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, count: Int) {
-        lock.lock()
-        defer { lock.unlock() }
+        // Real-time audio thread: never block on contention; emit silence instead of priority-inverting.
+        guard os_unfair_lock_trylock(lock) else {
+            for i in 0..<count {
+                left[i] = 0
+                right[i] = 0
+            }
+            return
+        }
+        defer { os_unfair_lock_unlock(lock) }
         if !primed {
             for i in 0..<count {
                 left[i] = 0

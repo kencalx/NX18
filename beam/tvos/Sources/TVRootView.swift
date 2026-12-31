@@ -361,7 +361,7 @@ struct TVRootView: View {
                 Text("Wireless Living-Room Dock")
                     .font(.system(size: 56, weight: .heavy, design: .rounded))
                     .foregroundStyle(.white)
-                Text("Stream your NX 18 Beam Mac library in 1080p or 4K HDR10 with up to 4 Bluetooth controllers, or join a friend's GameShare party with a join code.")
+                Text("Stream games from NX 18 Beam on your Mac in 1080p or 4K HDR10 with up to 4 Bluetooth controllers, or join a friend's GameShare party with a join code.")
                     .font(.system(size: 26, weight: .regular, design: .rounded))
                     .foregroundStyle(TVTheme.textSecondary)
                     .frame(maxWidth: 780, alignment: .leading)
@@ -631,10 +631,10 @@ private struct TVPairMacSheet: View {
             VStack(alignment: .leading, spacing: 28) {
                 HStack {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Pair with NX 18 Beam Mac")
+                        Text("Pair with Your Mac")
                             .font(.system(size: 42, weight: .heavy, design: .rounded))
                             .foregroundStyle(.white)
-                        Text("Open NX 18 Beam on your Mac and enter the 6-digit Beam Link pairing code.")
+                        Text("Open NX 18 Beam on your Mac and enter the 6-digit pairing code.")
                             .font(.system(size: 23, weight: .medium, design: .rounded))
                             .foregroundStyle(TVTheme.textSecondary)
                     }

@@ -70,21 +70,60 @@ def compile_fx_to_spv(
 ) -> dict[str, object]:
     if not RESHADEFX_BIN.is_file():
         raise SystemExit(f"reshade_fx.py: missing reshadefx binary at {RESHADEFX_BIN}; run build.sh")
-    json_out = spv_out.with_suffix(".reflect.json")
-    cmd = [str(RESHADEFX_BIN), str(fx_path), "-o", str(spv_out), "--json", str(json_out)]
-    if entry:
-        cmd += ["--entry", entry]
-    if FX_DIR.is_dir():
-        cmd += ["-I", str(FX_DIR)]
-    for inc in includes or []:
-        cmd += ["-I", str(inc)]
-    for df in defines or []:
-        cmd += ["-D", df]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        msg = (res.stderr or res.stdout).strip()
-        raise RuntimeError(f"reshadefx failed on {fx_path}:\n{msg}")
-    return json.loads(json_out.read_text(encoding="utf-8"))
+    spv_out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="nx18_reshade_refl_") as rtd:
+        json_out = Path(rtd) / "effect.reflect.json"
+        cmd = [str(RESHADEFX_BIN), str(fx_path), "-o", str(spv_out), "--json", str(json_out)]
+        if entry:
+            cmd += ["--entry", entry]
+        if FX_DIR.is_dir():
+            cmd += ["-I", str(FX_DIR)]
+        for inc in includes or []:
+            cmd += ["-I", str(inc)]
+        for df in defines or []:
+            cmd += ["-D", df]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            msg = (res.stderr or res.stdout).strip()
+            raise RuntimeError(f"reshadefx failed on {fx_path}:\n{msg}")
+        return json.loads(json_out.read_text(encoding="utf-8"))
+
+
+def _validate_reflection(refl: dict[str, object], fx_path: Path, check_custom_abi: bool) -> str:
+    spv_entry = str(refl.get("selected_entry_point") or "")
+    eps = refl.get("entry_points")
+    if isinstance(eps, list):
+        stage_map = {str(ep.get("name")): str(ep.get("stage")) for ep in eps if isinstance(ep, dict)}
+        stage = stage_map.get(spv_entry)
+        if stage is not None and stage != "pixel":
+            raise RuntimeError(f"reshade_fx.py: {fx_path.name}: selected entry point {spv_entry!r} is a {stage} shader; only pixel shaders are supported")
+    if check_custom_abi:
+        techs = refl.get("techniques")
+        if isinstance(techs, list):
+            for t in techs:
+                if isinstance(t, dict) and isinstance(t.get("passes"), list) and len(t["passes"]) > 1:
+                    print(
+                        f"reshade_fx.py: warning: {fx_path.name}: technique {t.get('name')!r} has {len(t['passes'])} passes; "
+                        f"only single-pass entry point {spv_entry!r} will be compiled",
+                        file=sys.stderr,
+                    )
+        raw_uni_sz = refl.get("total_uniform_size")
+        uni_sz = raw_uni_sz if isinstance(raw_uni_sz, int) else 0
+        if uni_sz > 64:
+            raise RuntimeError(
+                f"reshade_fx.py: {fx_path.name}: uniform buffer size {uni_sz} B exceeds NX 18 postfx ABI limit (64 B)"
+            )
+        texs = refl.get("textures")
+        if isinstance(texs, list) and len(texs) > 1:
+            raise RuntimeError(
+                f"reshade_fx.py: {fx_path.name}: declares {len(texs)} textures; NX 18 postfx ABI supports at most 1 (BackBufferTex)"
+            )
+        samps = refl.get("samplers")
+        if isinstance(samps, list) and len(samps) > 1:
+            raise RuntimeError(
+                f"reshade_fx.py: {fx_path.name}: declares {len(samps)} samplers; NX 18 postfx ABI supports at most 1 (BackBuffer)"
+            )
+    return spv_entry
 
 
 def spv_to_msl(spv_path: Path, spv_entry: str, msl_entry: str) -> str:
@@ -218,8 +257,8 @@ def compile_single(args: argparse.Namespace) -> None:
             includes=[Path(p) for p in args.include],
             defines=args.define,
         )
-        spv_entry = str(refl["selected_entry_point"])
         msl_entry = args.msl_entry or "fs_postfx_custom"
+        spv_entry = _validate_reflection(refl, fx_path, check_custom_abi=bool(args.metallib or msl_entry == "fs_postfx_custom"))
         msl_frag = spv_to_msl(spv_path, spv_entry, msl_entry)
         full_msl = (
             "#pragma clang diagnostic ignored \"-Wmissing-prototypes\"\n"

@@ -11,8 +11,9 @@
 
 System X3.0 has landed across Mac, iOS, iPadOS, tvOS, Windows, Linux, and Android:
 
-- **NX 18 Beam Unified Console (Mac + iOS/iPadOS + tvOS):** single-slot multi-cartridge iOS console (`DM_GAME_DYNAMIC`, `libnx18_ios_host.a`, `libnx18_ios_core.a`), tvOS living-room dock (`beam/tvos/`), Console Deck, All-Games Grid, Quick Hub, unified 4-category Settings, Widgets & App Shortcuts, responsive iPad layout, dynamic connection indicator, home type-to-search, clean cart removal, and Switch 2 Edition program picker.
-- **NX18 Ray Companion (`ray/`):** cross-platform Rust desktop (`nx18-ray` on Windows/Linux/macOS) and Android (`nx18-ray-jni` + Compose UI) companion sharing `nx18-ray-core` (sealed `N18C` Virtual Cart builder/inspector, Beam Link client & local LAN server, dual UDP/WAN-tunnel Beam Stream player with FFmpeg/OpenH264 + `cpal`/AAudio SPSC PCM ring, GameShare P1–P4 join, E2EE Social/Friends, and sanitized Discord tester reports).
+- **NX 18 Beam Unified Console (Mac + iOS/iPadOS + tvOS):** single-slot multi-cartridge iOS console (`DM_GAME_DYNAMIC`, `libnx18_ios_host.a`, `libnx18_ios_core.a`), tvOS living-room dock (`beam/tvos/`, rebranded to **NX18 Ray** in `9aa46f1ad`), Console Deck, All-Games Grid, Quick Hub, unified 4-category Settings, Widgets & App Shortcuts, responsive iPad layout, dynamic connection indicator, home type-to-search, clean cart removal, and Switch 2 Edition program picker.
+- **NX18 Ray Companion (`ray/`):** cross-platform Rust desktop (`nx18-ray` on Windows/Linux/macOS), standalone iOS (`ray/ios/`), and Android (`nx18-ray-jni` + Compose UI) companion sharing `nx18-ray-core` (sealed `N18C` Virtual Cart builder/inspector, Beam Link client & local LAN server, dual UDP/WAN-tunnel Beam Stream player with FFmpeg/OpenH264 + `cpal`/AAudio SPSC PCM ring, HW AV1 + 10-bit HEVC auto negotiation, HDR10 toggle, Android jitter pacer, focus-veil fix, always-hidden HUD across clients (`d02303908`), GameShare P1–P4 join, E2EE Social/Friends, and sanitized Discord tester reports).
+- **ReShadeFX, Rust-GPU, Blaze & Nuitka (`506b11458`):** offline ReShade FX Metal 4 post-FX (`DM_POST_FX` / `DM_POST_FX_LIB`, `postfx.metal`), Rust-GPU Ray post-FX shaders (`ray/shaders/gen/`), Blaze Rust check helper (`dm/tools/rust_blaze.sh`), SHA-256-verified Nuitka Python extension loader (`dm/tools/nuitka_loader.py` / `nuitka_build.py`), and TypeScript + ArkType (`jitless`) social relay (`tools/nx18-social-relay/src/`).
 - **Sealed `.nx` Virtual Carts (`N18C`):** exclusive encrypted format via `nx18-fast` (`NX18_MAGIC = "N18C"`, `NX18_SEAL_TAG = "NX18S001"`), on-device iOS builder + Live Activity, offline PSO seed staging/sync, multi-version `nx18/manifest.json` preservation, and SideStore 1-slot self-refresh.
 - **Beam Link, Beam Sync & Beam Stream v1:** QR pairing over Wi-Fi / cellular / Tailscale / Cloudflare Durable Object bridge (`tools/nx18-social-relay/`), wireless `.nx` + save + Mii sync, VideoToolbox H.264/HEVC/AV1 remote gameplay streaming (`dm_stream.m`) with GameShare P1–P4, Cauchy RS-FEC, L4S/ECN congestion feedback, and STUN P2P UDP hole-punching.
 - **Social, Friends, GameChat & Multiplayer:** CloudKit (`iCloud.org.nx18.beam`), AWDL/Bonjour P2P with Ed25519 key verification & pinning, deletion tombstones (`deletedFriends` / `deletedMessages`), optional Cloudflare Worker relay, embedded ZeroTier (`libzt`), E2EE chat, invites, voice parties, and `hle_friends.c` bridge.
@@ -30,8 +31,8 @@ cargo test --manifest-path dm/tools/nx18_fast/Cargo.toml
 cargo check --manifest-path ray/Cargo.toml --workspace
 cargo test --manifest-path ray/Cargo.toml --workspace --exclude nx18-ray-jni
 
-# Cloudflare Worker relay syntax check
-node --check tools/nx18-social-relay/worker.js
+# Cloudflare Worker relay typecheck & schema tests
+npm --prefix tools/nx18-social-relay run typecheck && npm --prefix tools/nx18-social-relay test
 
 # Python docs, toolchain & contracts
 python3 dm/tools/docs_symptoms.py --check

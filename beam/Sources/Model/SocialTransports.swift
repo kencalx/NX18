@@ -764,7 +764,7 @@ final class RelaySocialTransport: Sendable {
     func ack(ids: [UUID], baseURL: URL, identity: SocialIdentity, signingKey: Curve25519.Signing.PrivateKey) async {
         guard !ids.isEmpty else { return }
         struct AckBody: Encodable { let code: String; let ids: [String] }
-        let chunkSize = 20 // Match worker.js MAX_ACK_BATCH = 20
+        let chunkSize = 20 // Match tools/nx18-social-relay/src/worker.ts MAX_ACK_BATCH = 20
         var start = 0
         while start < ids.count {
             let end = min(start + chunkSize, ids.count)

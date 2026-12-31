@@ -146,25 +146,36 @@ int main(int argc, char *argv[]) {
             std::cout << "reshadefx " << RESHADEFX_VERSION_STR << " (" << RESHADEFX_COMMIT_STR << ")\n";
             return 0;
         }
-        if ((std::strcmp(arg, "-o") == 0 || std::strcmp(arg, "-Fo") == 0) && i + 1 < argc) {
-            output_file = argv[++i];
-        } else if ((std::strcmp(arg, "--entry") == 0 || std::strcmp(arg, "-E") == 0) && i + 1 < argc) {
-            entry_point = argv[++i];
-        } else if (std::strcmp(arg, "--json") == 0 && i + 1 < argc) {
-            json_file = argv[++i];
-        } else if (std::strcmp(arg, "--width") == 0 && i + 1 < argc) {
-            width = argv[++i];
-        } else if (std::strcmp(arg, "--height") == 0 && i + 1 < argc) {
-            height = argv[++i];
-        } else if (std::strcmp(arg, "-I") == 0 && i + 1 < argc) {
-            include_dirs.emplace_back(argv[++i]);
-        } else if (std::strcmp(arg, "-D") == 0 && i + 1 < argc) {
-            std::string kv = argv[++i];
-            size_t eq = kv.find('=');
-            if (eq == std::string::npos) {
-                defines.emplace_back(kv, "1");
+        if (std::strcmp(arg, "-o") == 0 || std::strcmp(arg, "-Fo") == 0 ||
+            std::strcmp(arg, "--entry") == 0 || std::strcmp(arg, "-E") == 0 ||
+            std::strcmp(arg, "--json") == 0 || std::strcmp(arg, "--width") == 0 ||
+            std::strcmp(arg, "--height") == 0 || std::strcmp(arg, "-I") == 0 ||
+            std::strcmp(arg, "-D") == 0) {
+            if (i + 1 >= argc) {
+                std::cerr << "error: missing value for " << arg << "\n";
+                return 1;
+            }
+            const char *val = argv[++i];
+            if (std::strcmp(arg, "-o") == 0 || std::strcmp(arg, "-Fo") == 0) {
+                output_file = val;
+            } else if (std::strcmp(arg, "--entry") == 0 || std::strcmp(arg, "-E") == 0) {
+                entry_point = val;
+            } else if (std::strcmp(arg, "--json") == 0) {
+                json_file = val;
+            } else if (std::strcmp(arg, "--width") == 0) {
+                width = val;
+            } else if (std::strcmp(arg, "--height") == 0) {
+                height = val;
+            } else if (std::strcmp(arg, "-I") == 0) {
+                include_dirs.emplace_back(val);
             } else {
-                defines.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+                std::string kv = val;
+                size_t eq = kv.find('=');
+                if (eq == std::string::npos) {
+                    defines.emplace_back(kv, "1");
+                } else {
+                    defines.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+                }
             }
         } else if (arg[0] == '-') {
             std::cerr << "error: unknown option: " << arg << "\n";

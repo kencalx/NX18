@@ -1,8 +1,8 @@
 //! NX18 Social identity, Friend Codes (`NX-XXXX-XXXX-XXXX`), Ed25519 signing,
 //! X25519 + HKDF-SHA256 + ChaCha20-Poly1305 E2EE chat, `nx18beam://friend` links,
 //! Cloudflare Worker Relay client, and LAN TCP P2P transport.
-//! Matches `beam/ios/Sources/Console/ConsoleSocialModels.swift` and
-//! `tools/nx18-social-relay/worker.js` byte-for-byte.
+//! Matches `beam/Sources/Model/SocialModels.swift` and
+//! `tools/nx18-social-relay/src/worker.ts` byte-for-byte.
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as B64;
@@ -466,9 +466,9 @@ impl SocialStateSnapshot {
                 } else {
                     ex.clone()
                 };
-                if ex.state == FriendState::Blocked && r.state != FriendState::Blocked && ex.updated_at >= r.updated_at {
-                    winner.state = FriendState::Blocked;
-                } else if r.state == FriendState::Blocked && ex.state != FriendState::Blocked && r.updated_at >= ex.updated_at {
+                if (ex.state == FriendState::Blocked && r.state != FriendState::Blocked && ex.updated_at >= r.updated_at)
+                    || (r.state == FriendState::Blocked && ex.state != FriendState::Blocked && r.updated_at >= ex.updated_at)
+                {
                     winner.state = FriendState::Blocked;
                 }
                 if winner.display_name.is_empty() {
@@ -788,10 +788,26 @@ pub fn normalize_relay_url(raw: &str) -> Option<String> {
     }
 }
 
-fn signed_relay_request(
+const MAX_ACK_BATCH: usize = 20;
+const MAX_INBOX_PAGES: usize = 16;
+
+fn percent_encode_query_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn signed_relay_request_with_query(
     method: &str,
     base_url: &str,
-    path: &str,
+    sign_path: &str,
+    query: Option<&str>,
     body: &[u8],
     identity: &SocialIdentity,
     signing_key: &SigningKey,
@@ -800,12 +816,15 @@ fn signed_relay_request(
     let canonical = format!(
         "{}\n{}\n{}\n{}",
         method.to_ascii_uppercase(),
-        path,
+        sign_path,
         ts,
         sha256_hex(body)
     );
     let sig = signing_key.sign(canonical.as_bytes());
-    let url = format!("{}{}", base_url.trim_end_matches('/'), path);
+    let url = match query {
+        Some(q) if !q.is_empty() => format!("{}{}?{q}", base_url.trim_end_matches('/'), sign_path),
+        _ => format!("{}{}", base_url.trim_end_matches('/'), sign_path),
+    };
     let req = match method {
         "POST" => ureq::post(&url).set("Content-Type", "application/json"),
         _ => ureq::get(&url),
@@ -815,6 +834,17 @@ fn signed_relay_request(
         .set("X-NX18-Key", &identity.signing_public_key_base64)
         .set("X-NX18-Timestamp", &ts.to_string())
         .set("X-NX18-Sig", &B64.encode(sig.to_bytes()))
+}
+
+fn signed_relay_request(
+    method: &str,
+    base_url: &str,
+    path: &str,
+    body: &[u8],
+    identity: &SocialIdentity,
+    signing_key: &SigningKey,
+) -> ureq::Request {
+    signed_relay_request_with_query(method, base_url, path, None, body, identity, signing_key)
 }
 
 pub fn relay_publish_profile(
@@ -858,16 +888,56 @@ pub fn relay_poll_inbox(
     identity: &SocialIdentity,
     signing_key: &SigningKey,
 ) -> Result<Vec<SocialSignedEnvelope>> {
-    let path = format!("/v1/inbox/{}", identity.friend_code.to_ascii_uppercase());
-    let resp = signed_relay_request("GET", base_url, &path, &[], identity, signing_key)
-        .call()
-        .context("relay poll inbox")?;
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct InboxResp {
         envelopes: Vec<SocialSignedEnvelope>,
+        #[serde(default)]
+        has_more: bool,
+        #[serde(default)]
+        next_cursor: Option<String>,
     }
-    let parsed: InboxResp = resp.into_json()?;
-    Ok(parsed.envelopes)
+
+    let path = format!("/v1/inbox/{}", identity.friend_code.to_ascii_uppercase());
+    let mut all_envelopes = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_cursors = std::collections::HashSet::new();
+    let mut cursor: Option<String> = None;
+
+    for _ in 0..MAX_INBOX_PAGES {
+        let query = cursor
+            .as_deref()
+            .map(|c| format!("cursor={}", percent_encode_query_value(c)));
+        let resp = signed_relay_request_with_query(
+            "GET",
+            base_url,
+            &path,
+            query.as_deref(),
+            &[],
+            identity,
+            signing_key,
+        )
+        .call()
+        .context("relay poll inbox")?;
+        let parsed: InboxResp = resp.into_json()?;
+        for env in parsed.envelopes {
+            if seen_ids.insert(env.id.clone()) {
+                all_envelopes.push(env);
+            }
+        }
+        if !parsed.has_more {
+            break;
+        }
+        let Some(next) = parsed.next_cursor.filter(|c| !c.trim().is_empty()) else {
+            break;
+        };
+        if !seen_cursors.insert(next.clone()) {
+            break;
+        }
+        cursor = Some(next);
+    }
+
+    Ok(all_envelopes)
 }
 
 pub fn relay_ack(
@@ -884,13 +954,15 @@ pub fn relay_ack(
         code: &'a str,
         ids: &'a [String],
     }
-    let body = serde_json::to_vec(&AckBody {
-        code: &identity.friend_code,
-        ids,
-    })?;
-    let _ = signed_relay_request("POST", base_url, "/v1/ack", &body, identity, signing_key)
-        .send_bytes(&body)
-        .context("relay ack")?;
+    for chunk in ids.chunks(MAX_ACK_BATCH) {
+        let body = serde_json::to_vec(&AckBody {
+            code: &identity.friend_code,
+            ids: chunk,
+        })?;
+        let _ = signed_relay_request("POST", base_url, "/v1/ack", &body, identity, signing_key)
+            .send_bytes(&body)
+            .context("relay ack")?;
+    }
     Ok(())
 }
 

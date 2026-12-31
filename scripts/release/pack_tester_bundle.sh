@@ -70,27 +70,9 @@ if [ "$UNSIGNED_MAC" -eq 0 ]; then
     [ -f "$REPO_ROOT/beam/Config/Local.xcconfig" ] || die "missing beam/Config/Local.xcconfig"
 fi
 
-# 2. Build Mac Beam DMG inside a clean detached git worktree at HEAD
+# 2. Build Mac, iOS, and tvOS artifacts from a clean detached git worktree at HEAD
 say "Creating clean temporary worktree at HEAD ($SOURCE_COMMIT)..."
 git -C "$REPO_ROOT" worktree add --detach "$WT" HEAD >/dev/null
-
-# Overlay clean X3 tester release scripts if updated locally
-for rel in \
-    scripts/release/nx18-setup.sh \
-    scripts/release/nx18-build.sh \
-    beam/Sources/Model/Setup.swift \
-    beam/Sources/Views/WhatsNew.swift; do
-    cp "$REPO_ROOT/$rel" "$WT/$rel"
-done
-
-if [ -n "$(git -C "$WT" status --porcelain)" ]; then
-    git -C "$WT" add -- \
-        scripts/release/nx18-setup.sh \
-        scripts/release/nx18-build.sh \
-        beam/Sources/Model/Setup.swift \
-        beam/Sources/Views/WhatsNew.swift
-    git -C "$WT" commit -m "ephemeral tester package build" --quiet
-fi
 
 if [ "$UNSIGNED_MAC" -eq 1 ]; then
     say "Building ad-hoc unsigned Mac Beam DMG (dry run)..."
@@ -125,7 +107,7 @@ IOS_IPA="$IOS_DD/NX18BeamIOS-unsigned.ipa"
 
 if [ "$SKIP_IOS" -eq 0 ]; then
     say "Building universal iOS/iPadOS Beam IPA with DM_UI_FONT=0..."
-    DM_UI_FONT=0 bash "$REPO_ROOT/beam/ios/build_beam_ios.sh"
+    DERIVED_DATA="$IOS_DD" DM_UI_FONT=0 bash "$WT/beam/ios/build_beam_ios.sh"
 fi
 
 [ -f "$IOS_IPA" ] || die "expected iOS IPA missing: $IOS_IPA"
@@ -142,7 +124,7 @@ TVOS_IPA="$TVOS_DD/NX18BeamTV-unsigned.ipa"
 
 if [ "$SKIP_TVOS" -eq 0 ]; then
     say "Building Apple TV (tvOS) Beam IPA..."
-    bash "$REPO_ROOT/beam/tvos/build_beam_tvos.sh"
+    DERIVED_DATA="$TVOS_DD" bash "$WT/beam/tvos/build_beam_tvos.sh"
 fi
 
 [ -f "$TVOS_IPA" ] || die "expected tvOS IPA missing: $TVOS_IPA"

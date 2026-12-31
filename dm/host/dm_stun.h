@@ -152,25 +152,32 @@ static inline int dm_stun_parse_binding_resp(const uint8_t *buf, size_t len,
     return 0;
 }
 
-static inline int dm_stun_send_request_on_socket(int sock_fd, int is_v6,
-                                                 const char *host, const char *port_str,
-                                                 const uint8_t txid[12]) {
-    if (sock_fd < 0 || !host || !port_str || !txid) return 0;
+static inline int dm_stun_resolve_addrs(int is_v6, const char *host, const char *port_str,
+                                        struct addrinfo **out_res) {
+    if (!host || !port_str || !out_res) return 0;
+    *out_res = NULL;
     struct addrinfo hints;
     memset(&hints, 0, sizeof hints);
     hints.ai_socktype = SOCK_DGRAM;
     hints.ai_family = is_v6 ? AF_UNSPEC : AF_INET;
     struct addrinfo *res = NULL;
     if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) return 0;
+    *out_res = res;
+    return 1;
+}
 
+static inline int dm_stun_send_resolved_on_socket(int sock_fd, int is_v6,
+                                                  const struct addrinfo *res,
+                                                  const uint8_t txid[12]) {
+    if (sock_fd < 0 || !res || !txid) return 0;
     uint8_t req[DM_STUN_HDR_LEN];
     dm_stun_build_binding_req(txid, req);
 
     int sent_ok = 0;
-    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+    for (const struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
         if (ai->ai_family == AF_INET && is_v6) {
             // Convert IPv4 target to IPv4-mapped IPv6 for dual-stack sockets.
-            struct sockaddr_in *s4 = (struct sockaddr_in *)ai->ai_addr;
+            const struct sockaddr_in *s4 = (const struct sockaddr_in *)ai->ai_addr;
             struct sockaddr_in6 s6;
             memset(&s6, 0, sizeof s6);
             s6.sin6_family = AF_INET6;
@@ -189,6 +196,16 @@ static inline int dm_stun_send_request_on_socket(int sock_fd, int is_v6,
             }
         }
     }
+    return sent_ok;
+}
+
+static inline int dm_stun_send_request_on_socket(int sock_fd, int is_v6,
+                                                 const char *host, const char *port_str,
+                                                 const uint8_t txid[12]) {
+    if (sock_fd < 0 || !host || !port_str || !txid) return 0;
+    struct addrinfo *res = NULL;
+    if (!dm_stun_resolve_addrs(is_v6, host, port_str, &res)) return 0;
+    int sent_ok = dm_stun_send_resolved_on_socket(sock_fd, is_v6, res, txid);
     freeaddrinfo(res);
     return sent_ok;
 }

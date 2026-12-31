@@ -907,6 +907,7 @@ final class BeamLinkRelayHostAgent: @unchecked Sendable {
         let writeQueue: DispatchQueue
         private let closeLock = NSLock()
         private var closed = false
+        private var fdClosed = false
         private var readSource: DispatchSourceRead?
         private var readSuspended = false
 
@@ -941,10 +942,42 @@ final class BeamLinkRelayHostAgent: @unchecked Sendable {
             }
         }
 
+        func shutdownFD() {
+            closeLock.withLock {
+                guard !fdClosed else { return }
+                _ = Darwin.shutdown(fd, SHUT_RDWR)
+            }
+        }
+
+        func sendData(_ payload: Data) {
+            writeQueue.async { [self] in
+                let isClosed = closeLock.withLock { closed || fdClosed }
+                guard !isClosed else { return }
+                if !BeamLinkSecureTunnel.sendAll(fd: fd, data: payload) {
+                    shutdownFD()
+                }
+            }
+        }
+
+        /// Closes `fd` strictly on `writeQueue` (under `closeLock`) so `Darwin.close(fd)` can
+        /// never race with an in-flight `sendAll` on `writeQueue` or `shutdownFD()` on another thread.
+        func closeFDAsync() {
+            writeQueue.async { [self] in
+                closeLock.withLock {
+                    guard !fdClosed else { return }
+                    fdClosed = true
+                    Darwin.close(fd)
+                }
+            }
+        }
+
         func closeIfNeeded() {
             let (shouldClose, srcToCancel, needsResume) = closeLock.withLock { () -> (Bool, DispatchSourceRead?, Bool) in
                 guard !closed else { return (false, nil, false) }
                 closed = true
+                if !fdClosed {
+                    _ = Darwin.shutdown(fd, SHUT_RDWR)
+                }
                 let src = readSource
                 readSource = nil
                 let wasSuspended = readSuspended
@@ -952,12 +985,11 @@ final class BeamLinkRelayHostAgent: @unchecked Sendable {
                 return (true, src, wasSuspended)
             }
             if shouldClose {
-                _ = Darwin.shutdown(fd, SHUT_RDWR)
                 if let src = srcToCancel {
                     if needsResume { src.resume() }
                     src.cancel()
                 } else {
-                    Darwin.close(fd)
+                    closeFDAsync()
                 }
             }
         }
@@ -1171,25 +1203,18 @@ final class BeamLinkRelayHostAgent: @unchecked Sendable {
         case BeamLinkRelayMux.opData:
             let stream = lock.withLock { streams[decoded.connID] }
             guard let stream, !decoded.payload.isEmpty else { return }
-            let payload = decoded.payload
-            stream.writeQueue.async {
-                if !BeamLinkSecureTunnel.sendAll(fd: stream.fd, data: payload) {
-                    _ = Darwin.shutdown(stream.fd, SHUT_RDWR)
-                }
-            }
+            stream.sendData(decoded.payload)
         case BeamLinkRelayMux.opClose:
             let stream = lock.withLock { streams[decoded.connID] }
             guard let stream else { return }
-            _ = Darwin.shutdown(stream.fd, SHUT_RDWR)
+            stream.shutdownFD()
             _ = lock.withLock { () -> MuxStream? in
                 if streams[decoded.connID] === stream {
                     return streams.removeValue(forKey: decoded.connID)
                 }
                 return nil
             }
-            stream.writeQueue.async {
-                stream.closeIfNeeded()
-            }
+            stream.closeIfNeeded()
         default:
             break
         }
@@ -1232,7 +1257,7 @@ final class BeamLinkRelayHostAgent: @unchecked Sendable {
         // DispatchSourceRead so ioQueue threads are never tied up in DispatchSemaphore.wait().
         let src = DispatchSource.makeReadSource(fileDescriptor: stream.fd, queue: ioQueue)
         src.setCancelHandler {
-            Darwin.close(stream.fd)
+            stream.closeFDAsync()
         }
         let finishStream: @Sendable () -> Void = { [weak self, weak wsTask] in
             if let self {

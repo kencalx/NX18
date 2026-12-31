@@ -44401,9 +44401,11 @@ static void present_heat_dim_draw(id<MTL4RenderCommandEncoder> en, id<MTLBuffer>
 // its state, nil = none), then through MetalFX where fx_encode takes it (fx: the scaler state to use, nil = bilinear), with Sharpening where present_sharpen gives it. uvb: the
 // pass's constants (one buffer per present allocator, written by the CPU)
 static int present_encode_m4_ex(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4], id<MTLBuffer> uvb, fx_state *fx, aa_state *aa,
-                                id<MTLTexture> __strong *out_gain, uint64_t *out_ah_seq, MTL4RenderPassDescriptor *pool_rp, id<MTL4ArgumentTable> pool_pat) {
+                                id<MTLTexture> __strong *out_gain, uint64_t *out_ah_seq, MTL4RenderPassDescriptor *pool_rp, id<MTL4ArgumentTable> pool_pat, postfx_off_t *out_pfx) {
     if (out_gain) *out_gain = nil;
     if (out_ah_seq) *out_ah_seq = 0;
+    if (out_pfx) { out_pfx->tex = nil; out_pfx->ub = nil; }
+    t_postfx_ran_last = 0;
     NSUInteger r[4]; if (!present_crop_rect(src, crop, r)) return 0;
     MTLPixelFormat dst_pf = dst.pixelFormat;
     int src_hdr = present_src_hdr_kind(src.pixelFormat);
@@ -44427,12 +44429,15 @@ static int present_encode_m4_ex(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id
     int direct_live = 0;
     int heat_fx_off = live && dm_heat_fx_off && dm_heat_fx_off();
     int pfxm = postfx_mode(live);
-    int want_pfx = !heat_fx_off && !is_hdr_src && pfxm != POSTFX_OFF && !dm_movie_playing();
+    int movie_now = dm_movie_playing();
+    int want_pfx = !heat_fx_off && !is_hdr_src && pfxm != POSTFX_OFF && !movie_now;
     if (live) {
+        if (pfxm == POSTFX_OFF || movie_now || heat_fx_off) postfx_why_set(1, PFX_WHY_OK);
+        else if (is_hdr_src) postfx_why_set(1, PFX_WHY_FORMAT);
         // Always consume pending live menu picks even when HDR source or thermal heat_fx_off overrides execution.
         int aam = aa ? aa_mode(live) : AA_OFF;
         int fxm = fx ? fx_mode(live) : UP_OFF;
-        int movie = dm_movie_playing();
+        int movie = movie_now;
         int want_aa = !heat_fx_off && !is_hdr_src && aa && aam != AA_OFF && !movie;
         int fxw = !fx ? DM_FX_OFF : fxm != UP_METALFX ? DM_FX_OFF : (is_hdr_src || heat_fx_off) ? DM_FX_REFUSED : fx_why(vp, r[2], r[3]);
         int want_fx = !heat_fx_off && !is_hdr_src && fx && fxw == DM_FX_UPSCALED;
@@ -44461,8 +44466,13 @@ static int present_encode_m4_ex(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id
         up = (!is_hdr_src && fx) ? fx_encode(fx, cb, tex, r, vp, fx_pf, live, smooth != nil) : nil;
         if (up) { tex = up; r[0] = r[1] = 0; r[2] = up.width; r[3] = up.height; }   // the scaled picture, the viewport's size: drawn 1:1
         if (want_pfx) {
-            id<MTLTexture> pfx_out = postfx_encode(cb, tex, r, fx_pf, pfxm, live);
-            if (pfx_out) { tex = pfx_out; r[0] = r[1] = 0; r[2] = pfx_out.width; r[3] = pfx_out.height; }
+            id<MTLTexture> pfx_out = postfx_encode(cb, tex, r, fx_pf, pfxm, live, out_pfx);
+            if (pfx_out) {
+                tex = pfx_out; r[0] = r[1] = 0; r[2] = pfx_out.width; r[3] = pfx_out.height;
+                postfx_why_set(live, PFX_WHY_OK);
+            } else {
+                postfx_why_set(live, PFX_WHY_FAILED);
+            }
         }
         tw = tex.width; th = tex.height; tex_pf = tex.pixelFormat; trid = tex.gpuResourceID;
     }
@@ -44563,7 +44573,7 @@ static int present_encode_m4_ex(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id
     return (up ? PRESENT_METALFX : sharp > 0 ? PRESENT_SHARPENED : PRESENT_STANDARD) | (smooth ? PRESENT_AA : 0);
 }
 static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4], id<MTLBuffer> uvb, fx_state *fx, aa_state *aa) {
-    return present_encode_m4_ex(cb, src, dst, crop, uvb, fx, aa, NULL, NULL, nil, nil);
+    return present_encode_m4_ex(cb, src, dst, crop, uvb, fx, aa, NULL, NULL, nil, nil, NULL);
 }
 // 1-slot reusable offscreen present bundle (allocator, cb, uvb, rp, pat), guarded by atomic claim; falls back to transient allocation on concurrent callers.
 typedef struct {
@@ -44615,7 +44625,8 @@ static int present_offscreen_m4(id<MTLTexture> src, const int crop[4], id<MTLTex
     [cb beginCommandBufferWithAllocator:al];
     id<MTLTexture> ah_gain = nil;
     uint64_t ah_seq = 0;
-    int kind = present_encode_m4_ex(cb, raw, out, crop, uvb, &fx, &aa, &ah_gain, &ah_seq, off_rp, off_pat);
+    postfx_off_t pfx_off = {0};
+    int kind = present_encode_m4_ex(cb, raw, out, crop, uvb, &fx, &aa, &ah_gain, &ah_seq, off_rp, off_pat, &pfx_off);
     [cb endCommandBuffer];
 #ifdef NX_AUTOHDR_OFFSCREEN_GUARD
     int ah_off_tracked = (ah_gain != nil && !ah_seq);
@@ -44626,20 +44637,21 @@ static int present_offscreen_m4(id<MTLTexture> src, const int crop[4], id<MTLTex
 #ifdef NX_AUTOHDR_OFFSCREEN_GUARD
         if (ah_off_tracked) autohdr_neural_offscreen_end();
 #endif
-        res_remove(out); if (!pooled) res_remove(uvb); res_remove(fx.in); res_remove(fx.out); aa_free(&aa); res_commit();
+        res_remove(out); if (!pooled) res_remove(uvb); res_remove(fx.in); res_remove(fx.out); aa_free(&aa); postfx_off_free(&pfx_off); res_commit();
         if (pooled) atomic_store_explicit(&g_present_off_busy, 0, memory_order_release);
         return 0;
     }
     MTL4CommitOptions *options = [MTL4CommitOptions new];
     id<MTLTexture> aa_tex = aa.tex, aa_raw = aa.raw; id<MTLBuffer> aa_work = aa.work, aa_ctl = aa.is_mpp ? nil : aa.ctl; id<MTL4ArgumentTable> aa_at = aa.at;
+    id<MTLTexture> pfx_tex = pfx_off.tex; id<MTLBuffer> pfx_ub = pfx_off.ub;
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
         fb_in("offscreen present");
-        (void)al; (void)cb; (void)raw; (void)fx.sc; (void)aa_raw; (void)aa_at; (void)ah_gain; (void)off_rp; (void)off_pat;   // keep Metal 4 commands, views, gain, and state alive until completion
+        (void)al; (void)cb; (void)raw; (void)fx.sc; (void)aa_raw; (void)aa_at; (void)ah_gain; (void)off_rp; (void)off_pat; (void)pfx_tex; (void)pfx_ub;   // keep Metal 4 commands, views, gain, postfx, and state alive until completion
         if (ah_seq) autohdr_neural_note_done(ah_seq);
 #ifdef NX_AUTOHDR_OFFSCREEN_GUARD
         if (ah_off_tracked) autohdr_neural_offscreen_end();
 #endif
-        res_remove(out); if (!pooled) res_remove(uvb); res_remove(fx.in); res_remove(fx.out); res_remove(aa_tex); res_remove(aa_work); res_remove(aa_ctl); res_commit_async(nil);
+        res_remove(out); if (!pooled) res_remove(uvb); res_remove(fx.in); res_remove(fx.out); res_remove(aa_tex); res_remove(aa_work); res_remove(aa_ctl); res_remove(pfx_tex); res_remove(pfx_ub); res_commit_async(nil);
         if (aa_ctl && !f.error) aa_note(aa_ctl);
         gpu_busy_note(f.GPUStartTime, f.GPUEndTime);
         if (f.error) { MLOG("[RED] offscreen present: %s", f.error.description.UTF8String); victim_note(f.error, "offscreen present", 0); gpu_lost_check(f.error, "offscreen present"); }
@@ -44652,7 +44664,7 @@ static int present_offscreen_m4(id<MTLTexture> src, const int crop[4], id<MTLTex
 #ifdef NX_AUTOHDR_OFFSCREEN_GUARD
         if (ah_off_tracked) autohdr_neural_offscreen_end();
 #endif
-        res_remove(out); if (!pooled) res_remove(uvb); res_remove(fx.in); res_remove(fx.out); aa_free(&aa); res_commit();
+        res_remove(out); if (!pooled) res_remove(uvb); res_remove(fx.in); res_remove(fx.out); aa_free(&aa); postfx_off_free(&pfx_off); res_commit();
         if (pooled) atomic_store_explicit(&g_present_off_busy, 0, memory_order_release);
         gpu_gone_skip();
         return 0;
@@ -44760,7 +44772,8 @@ static int stream_encode_m4(id<MTLTexture> src, const int crop[4], id<MTLTexture
     [st->cb beginCommandBufferWithAllocator:st->al];
     id<MTLTexture> ah_gain = nil;
     uint64_t ah_seq = 0;
-    int kind = present_encode_m4_ex(st->cb, raw, out, crop, st->uvb, NULL, NULL, &ah_gain, &ah_seq, st->rp, st->pat);
+    postfx_off_t pfx_off = {0};
+    int kind = present_encode_m4_ex(st->cb, raw, out, crop, st->uvb, NULL, NULL, &ah_gain, &ah_seq, st->rp, st->pat, &pfx_off);
     [st->cb endCommandBuffer];
 #ifdef NX_AUTOHDR_OFFSCREEN_GUARD
     int ah_off_tracked = (ah_gain != nil && !ah_seq);
@@ -44771,7 +44784,7 @@ static int stream_encode_m4(id<MTLTexture> src, const int crop[4], id<MTLTexture
 #ifdef NX_AUTOHDR_OFFSCREEN_GUARD
         if (ah_off_tracked) autohdr_neural_offscreen_end();
 #endif
-        res_remove(out); res_commit();
+        res_remove(out); postfx_off_free(&pfx_off); res_commit();
         if (gpu_gone()) gpu_gone_skip();
         return 0;
     }
@@ -44780,15 +44793,16 @@ static int stream_encode_m4(id<MTLTexture> src, const int crop[4], id<MTLTexture
     id<MTL4CommandBuffer> cb = st->cb;
     MTL4RenderPassDescriptor *off_rp = st->rp;
     id<MTL4ArgumentTable> off_pat = st->pat;
+    id<MTLTexture> pfx_tex = pfx_off.tex; id<MTLBuffer> pfx_ub = pfx_off.ub;
     MTL4CommitOptions *options = [MTL4CommitOptions new];
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
         fb_in("stream present");
-        (void)al; (void)cb; (void)raw; (void)ah_gain; (void)off_rp; (void)off_pat;
+        (void)al; (void)cb; (void)raw; (void)ah_gain; (void)off_rp; (void)off_pat; (void)pfx_tex; (void)pfx_ub;
         if (ah_seq) autohdr_neural_note_done(ah_seq);
 #ifdef NX_AUTOHDR_OFFSCREEN_GUARD
         if (ah_off_tracked) autohdr_neural_offscreen_end();
 #endif
-        res_remove(out); res_commit_async(nil);
+        res_remove(out); res_remove(pfx_tex); res_remove(pfx_ub); res_commit_async(nil);
         gpu_busy_note(f.GPUStartTime, f.GPUEndTime);
         if (f.error) { MLOG("[RED] stream present: %s", f.error.description.UTF8String); victim_note(f.error, "stream present", 0); gpu_lost_check(f.error, "stream present"); }
         pthread_mutex_lock(&g_stream_off_mu);
@@ -44957,7 +44971,7 @@ static void present_fx_idle(int kind, uint64_t ticket, int alloc_i) {
         if (!autohdr_neural_trim_pending())
             g_present_bvalid &= ~8u;
     }
-    postfx_idle_step(ticket, alloc_i, wait, req);
+    if (postfx_idle_step(ticket, alloc_i, wait, req)) atomic_store(&g_fx_trim_req, 1);
 }
 // ---- Memory pressure and the trim ----
 // Nothing listened for memory warnings: a jetsam could not be traced to memory, and nothing gave back what sits idle. The front ends (front_ios.m, front_mac.m) watch the system's
@@ -45550,7 +45564,7 @@ static int present_now(id<MTLTexture> src, const tex_t *t, double period, uint64
     id<MTLTexture> ah_gain = nil;
     uint64_t ah_seq = 0;
     g_present_cur_ticket = ticket;
-    int kind = present_encode_m4_ex(cb, src, dr.texture, crop, g_present_uv[alloc_i], &g_fx_present, &g_aa_present, &ah_gain, &ah_seq, nil, nil);
+    int kind = present_encode_m4_ex(cb, src, dr.texture, crop, g_present_uv[alloc_i], &g_fx_present, &g_aa_present, &ah_gain, &ah_seq, nil, nil, NULL);
     g_present_cur_ticket = 0;
 #ifdef NX_AUTOHDR_OFFSCREEN_GUARD
     int ah_reuse_tracked = (ah_gain != nil && !ah_seq);

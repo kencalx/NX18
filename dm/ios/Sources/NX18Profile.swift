@@ -321,9 +321,12 @@ enum NX18MiiEnv {
         let p = miisRoot().appendingPathComponent("charinfo.db").path
         return FileManager.default.fileExists(atPath: p) ? p : nil
     }
+    private nonisolated static let modelFiles = ["NXTextureLowLinear.dat", "NXTextureLowSRGB.dat", "NXTextureMidLinear.dat", "NXTextureMidSRGB.dat", "ShapeMid.dat", "ShapeHigh.dat"]
+    private nonisolated static let modelPullInFlight = OSAllocatedUnfairLock(initialState: false)
     nonisolated static func localModelDirPath() -> String? {
         let dir = modelRoot()
         let fm = FileManager.default
+        guard modelFiles.allSatisfy({ fm.fileExists(atPath: dir.appendingPathComponent($0).path) }) else { return nil }
         let shape = dir.appendingPathComponent("ShapeHigh.dat")
         guard let attrs = try? fm.attributesOfItem(atPath: shape.path),
               let sz = (attrs[.size] as? NSNumber)?.intValue,
@@ -337,6 +340,8 @@ enum NX18MiiEnv {
         let localDB = localDir.appendingPathComponent("charinfo.db")
         let localJSON = localDir.appendingPathComponent("database.json")
         if !fm.fileExists(atPath: localJSON.path) {
+            let scopedDB = folder.startAccessingSecurityScopedResource()
+            defer { if scopedDB { folder.stopAccessingSecurityScopedResource() } }
             let coord = NSFileCoordinator()
             var err: NSError?
             coord.coordinate(readingItemAt: remoteDB, options: [], error: &err) { src in
@@ -345,25 +350,67 @@ enum NX18MiiEnv {
                 let dstDate = (try? localDB.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
                 if srcDate > dstDate {
                     try? fm.createDirectory(at: localDir, withIntermediateDirectories: true)
-                    try? fm.removeItem(at: localDB)
-                    try? fm.copyItem(at: src, to: localDB)
+                    let tmp = localDir.appendingPathComponent(".charinfo.db.tmp.\(ProcessInfo.processInfo.processIdentifier)")
+                    try? fm.removeItem(at: tmp)
+                    do {
+                        try fm.copyItem(at: src, to: tmp)
+                        if fm.fileExists(atPath: localDB.path) {
+                            _ = try fm.replaceItemAt(localDB, withItemAt: tmp)
+                        } else {
+                            try fm.moveItem(at: tmp, to: localDB)
+                        }
+                    } catch {
+                        try? fm.removeItem(at: tmp)
+                    }
                 }
             }
         }
         if localModelDirPath() == nil {
+            guard modelPullInFlight.withLock({ busy in if busy { return false }; busy = true; return true }) else { return }
+            let scoped = folder.startAccessingSecurityScopedResource()
             let remoteModel = folder.appendingPathComponent("SystemData/0100000000000802", isDirectory: true)
             let dstModel = modelRoot()
+            let files = modelFiles
             DispatchQueue.global(qos: .utility).async {
-                let files = ["NXTextureLowLinear.dat", "NXTextureLowSRGB.dat", "NXTextureMidLinear.dat", "NXTextureMidSRGB.dat", "ShapeMid.dat", "ShapeHigh.dat"]
+                defer {
+                    if scoped { folder.stopAccessingSecurityScopedResource() }
+                    modelPullInFlight.withLock { $0 = false }
+                }
                 let coord = NSFileCoordinator()
                 var err: NSError?
                 coord.coordinate(readingItemAt: remoteModel, options: [], error: &err) { srcDir in
                     let localFM = FileManager.default
                     guard files.allSatisfy({ localFM.fileExists(atPath: srcDir.appendingPathComponent($0).path) }) else { return }
-                    try? localFM.createDirectory(at: dstModel, withIntermediateDirectories: true)
+                    guard (try? localFM.createDirectory(at: dstModel, withIntermediateDirectories: true)) != nil else { return }
+                    let staging = dstModel.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
+                    guard (try? localFM.createDirectory(at: staging, withIntermediateDirectories: true)) != nil else { return }
+                    defer { try? localFM.removeItem(at: staging) }
                     for name in files {
-                        let s = srcDir.appendingPathComponent(name), d = dstModel.appendingPathComponent(name)
-                        try? localFM.removeItem(at: d); try? localFM.copyItem(at: s, to: d)
+                        let s = srcDir.appendingPathComponent(name)
+                        let staged = staging.appendingPathComponent(name)
+                        do {
+                            try localFM.copyItem(at: s, to: staged)
+                        } catch {
+                            return
+                        }
+                    }
+                    // Verify staged ShapeHigh.dat before moving any file into place; move ShapeHigh.dat last.
+                    let stagedShape = staging.appendingPathComponent("ShapeHigh.dat")
+                    guard let shapeAttrs = try? localFM.attributesOfItem(atPath: stagedShape.path),
+                          let shapeSz = (shapeAttrs[.size] as? NSNumber)?.intValue,
+                          shapeSz > 0x14E0B else { return }
+                    for name in files {
+                        let staged = staging.appendingPathComponent(name)
+                        let d = dstModel.appendingPathComponent(name)
+                        do {
+                            if localFM.fileExists(atPath: d.path) {
+                                _ = try localFM.replaceItemAt(d, withItemAt: staged)
+                            } else {
+                                try localFM.moveItem(at: staged, to: d)
+                            }
+                        } catch {
+                            return
+                        }
                     }
                 }
             }

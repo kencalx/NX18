@@ -22,6 +22,7 @@ import android.os.Process
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Log
 import android.view.Choreographer
 import android.view.Display
 import android.view.Surface
@@ -111,6 +112,13 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         val codecGen: Int,
         val index: Int,
         val ptsUs: Long
+    )
+
+    private class DecoderAttempt(
+        val label: String,
+        val useHdr: Boolean,
+        val lowLatency: Boolean,
+        val codecName: String? = null
     )
 
     private val running = AtomicBoolean(false)
@@ -212,6 +220,8 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         }
     }
     @Volatile var latestStatsJson: String = "{}"
+    @Volatile var codecError: String? = null
+    @Volatile var onHdrStateChanged: ((Boolean) -> Unit)? = null
     @Volatile var latestDecodeMs: Float = 0f
     @Volatile var decodedFps: Int = 0
     @Volatile var queueDepth: Int = 0
@@ -253,6 +263,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         currentStreamHdr = initialStreamHdr
 
         latestDecodeMs = 0f
+        codecError = null
         decodedFps = 0
         queueDepth = 0
         targetQueueDepth = MIN_TARGET_DEPTH
@@ -383,20 +394,93 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
             } catch (_: Exception) {}
             videoCodec = null
             if (!running.get()) return
-            try {
-                val fmt = MediaFormat.createVideoFormat(mime, width.coerceAtLeast(16), height.coerceAtLeast(16))
-                if (Build.VERSION.SDK_INT >= 30) {
-                    fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            val callback = object : MediaCodec.Callback() {
+                override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
+                    if (!running.get()) return
+                    val isCurrent = synchronized(pacerLock) {
+                        if (newGen != activeCodecGen) return@synchronized false
+                        availableInputs.addLast(index)
+                        true
+                    }
+                    if (isCurrent) {
+                        drainCodecInputs()
+                    }
                 }
-                fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
-                fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
-                // Vendor 0-frame-delay low-latency decode hints (ignored harmlessly if unsupported by SoC)
-                fmt.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
-                fmt.setInteger("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1)
-                fmt.setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
-                fmt.setInteger("vendor.mtk.ext.video.decoder.lowlatency", 1)
 
-                if (streamIsHdr) {
+                override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                    if (!running.get()) {
+                        try { codec.releaseOutputBuffer(index, false) } catch (_: Exception) {}
+                        return
+                    }
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                        try { codec.releaseOutputBuffer(index, false) } catch (_: Exception) {}
+                        return
+                    }
+                    val nowNs = System.nanoTime()
+                    var decodeUs = 2_000L
+                    synchronized(pacerLock) {
+                        if (newGen != activeCodecGen) {
+                            try { codec.releaseOutputBuffer(index, false) } catch (_: Exception) {}
+                            return
+                        }
+                        if (inFlightDecodes > 0) inFlightDecodes--
+                        val targetPts = info.presentationTimeUs
+                        for (i in 0 until 64) {
+                            if (ptsRing[i] == targetPts) {
+                                decodeUs = ((nowNs - submitNsRing[i]) / 1000L).coerceIn(100L, 200_000L)
+                                ptsRing[i] = Long.MIN_VALUE
+                                break
+                            }
+                        }
+                        val decMs = decodeUs / 1000f
+                        latestDecodeMs = if (latestDecodeMs <= 0.01f) decMs else latestDecodeMs * 0.8f + decMs * 0.2f
+                        if (decodedRing.isEmpty() && !isPrimed && firstArrivalNs == 0L) {
+                            firstArrivalNs = nowNs
+                        }
+                        decodedRing.addLast(DecodedSlot(newGen, index, targetPts))
+                        while (decodedRing.size > 6) {
+                            val drop = decodedRing.removeFirst()
+                            try { codec.releaseOutputBuffer(drop.index, false) } catch (_: Exception) {}
+                        }
+                        queueDepth = decodedRing.size + compressedQueue.size
+                    }
+                    RayBridge.noteFrameDecoded(decodeUs)
+                }
+
+                override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
+                    Log.e(TAG, "MediaCodec error for $mime: ${e.diagnosticInfo}", e)
+                    if (!running.get()) return
+                    val shouldRecover = synchronized(pacerLock) { newGen == activeCodecGen }
+                    if (shouldRecover) {
+                        val surf = activeSurface ?: return
+                        configureVideoDecoderOnCodecThread(
+                            mimeForCodecId(currentCodecId),
+                            streamWidth,
+                            streamHeight,
+                            surf,
+                            currentStreamHdr
+                        )
+                    }
+                }
+
+                override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {}
+            }
+
+            fun buildFormat(useHdr: Boolean, useLowLatencyHints: Boolean): MediaFormat {
+                val fmt = MediaFormat.createVideoFormat(mime, width.coerceAtLeast(16), height.coerceAtLeast(16))
+                if (useLowLatencyHints) {
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                    }
+                    fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                    // Vendor 0-frame-delay low-latency decode hints (ignored harmlessly if unsupported by SoC)
+                    fmt.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                    fmt.setInteger("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1)
+                    fmt.setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
+                    fmt.setInteger("vendor.mtk.ext.video.decoder.lowlatency", 1)
+                }
+                if (useHdr) {
                     fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
                     fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
                     fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
@@ -408,83 +492,69 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                     fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
                     fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
                 }
+                return fmt
+            }
 
-                val mc = MediaCodec.createDecoderByType(mime)
-                mc.setCallback(object : MediaCodec.Callback() {
-                    override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
-                        if (!running.get()) return
-                        val isCurrent = synchronized(pacerLock) {
-                            if (newGen != activeCodecGen) return@synchronized false
-                            availableInputs.addLast(index)
-                            true
-                        }
-                        if (isCurrent) {
-                            drainCodecInputs()
-                        }
+            fun findSoftwareDecoderName(): String? {
+                val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+                return list.codecInfos.firstOrNull { info ->
+                    if (info.isEncoder) return@firstOrNull false
+                    if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) return@firstOrNull false
+                    if (Build.VERSION.SDK_INT >= 29) info.isSoftwareOnly
+                    else info.name.contains("sw", ignoreCase = true) || info.name.contains("google", ignoreCase = true)
+                }?.name
+            }
+
+            val attempts = mutableListOf<DecoderAttempt>()
+            if (streamIsHdr) {
+                attempts.add(DecoderAttempt("hdr+ll", true, true))
+                attempts.add(DecoderAttempt("hdr", true, false))
+            }
+            attempts.add(DecoderAttempt("sdr+ll", false, true))
+            attempts.add(DecoderAttempt("sdr", false, false))
+            findSoftwareDecoderName()?.let { swName ->
+                attempts.add(DecoderAttempt("sw:$swName", false, false, swName))
+            }
+
+            var lastErr: Exception? = null
+            var started = false
+            for (attempt in attempts) {
+                var mc: MediaCodec? = null
+                try {
+                    mc = if (attempt.codecName != null) {
+                        MediaCodec.createByCodecName(attempt.codecName)
+                    } else {
+                        MediaCodec.createDecoderByType(mime)
                     }
-
-                    override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-                        if (!running.get()) {
-                            try { codec.releaseOutputBuffer(index, false) } catch (_: Exception) {}
-                            return
-                        }
-                        if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                            try { codec.releaseOutputBuffer(index, false) } catch (_: Exception) {}
-                            return
-                        }
-                        val nowNs = System.nanoTime()
-                        var decodeUs = 2_000L
-                        synchronized(pacerLock) {
-                            if (newGen != activeCodecGen) {
-                                try { codec.releaseOutputBuffer(index, false) } catch (_: Exception) {}
-                                return
-                            }
-                            if (inFlightDecodes > 0) inFlightDecodes--
-                            val targetPts = info.presentationTimeUs
-                            for (i in 0 until 64) {
-                                if (ptsRing[i] == targetPts) {
-                                    decodeUs = ((nowNs - submitNsRing[i]) / 1000L).coerceIn(100L, 200_000L)
-                                    ptsRing[i] = Long.MIN_VALUE
-                                    break
-                                }
-                            }
-                            val decMs = decodeUs / 1000f
-                            latestDecodeMs = if (latestDecodeMs <= 0.01f) decMs else latestDecodeMs * 0.8f + decMs * 0.2f
-                            if (decodedRing.isEmpty() && !isPrimed && firstArrivalNs == 0L) {
-                                firstArrivalNs = nowNs
-                            }
-                            decodedRing.addLast(DecodedSlot(newGen, index, targetPts))
-                            while (decodedRing.size > 6) {
-                                val drop = decodedRing.removeFirst()
-                                try { codec.releaseOutputBuffer(drop.index, false) } catch (_: Exception) {}
-                            }
-                            queueDepth = decodedRing.size + compressedQueue.size
-                        }
-                        RayBridge.noteFrameDecoded(decodeUs)
+                    mc.setCallback(callback, ch)
+                    mc.configure(buildFormat(attempt.useHdr, attempt.lowLatency), surface, null, 0)
+                    mc.start()
+                    videoCodec = mc
+                    val hdrChanged = currentStreamHdr != attempt.useHdr
+                    currentStreamHdr = attempt.useHdr
+                    codecError = null
+                    started = true
+                    if (hdrChanged) {
+                        onHdrStateChanged?.invoke(attempt.useHdr)
                     }
-
-                    override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
-                        if (!running.get()) return
-                        val shouldRecover = synchronized(pacerLock) { newGen == activeCodecGen }
-                        if (shouldRecover) {
-                            val surf = activeSurface ?: return
-                            configureVideoDecoderOnCodecThread(
-                                mimeForCodecId(currentCodecId),
-                                streamWidth,
-                                streamHeight,
-                                surf,
-                                currentStreamHdr
-                            )
-                        }
+                    if (attempt.label != attempts.first().label) {
+                        Log.w(TAG, "Video decoder $mime (${width}x${height}) fell back to ${attempt.label}")
                     }
+                    break
+                } catch (e: Exception) {
+                    lastErr = e
+                    Log.w(TAG, "Decoder $mime (${width}x${height}) attempt '${attempt.label}' failed: ${e.message}")
+                    try { mc?.release() } catch (_: Exception) {}
+                }
+            }
 
-                    override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {}
-                }, ch)
-
-                mc.configure(fmt, surface, null, 0)
-                mc.start()
-                videoCodec = mc
-            } catch (_: Exception) {}
+            if (!started) {
+                val detail = lastErr?.message?.takeIf { it.isNotBlank() } ?: (lastErr?.javaClass?.simpleName ?: "unknown error")
+                val msg = "Video decoder failed for $mime (${width}x${height}): $detail"
+                Log.e(TAG, msg, lastErr)
+                codecError = msg
+                return
+            }
         }
         try {
             RayBridge.requestStreamIdr()
@@ -968,7 +1038,20 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
             }
             if (++tick % 62 == 0) {
                 val statsJson = RayBridge.getStreamStatsJson()
-                latestStatsJson = statsJson
+                val decErr = codecError
+                latestStatsJson = if (decErr != null) {
+                    try {
+                        val obj = JSONObject(statsJson)
+                        if (obj.isNull("error") || obj.optString("error").isBlank()) {
+                            obj.put("error", decErr)
+                        }
+                        obj.toString()
+                    } catch (_: Exception) {
+                        JSONObject().put("error", decErr).toString()
+                    }
+                } else {
+                    statsJson
+                }
                 try {
                     val jit = JSONObject(statsJson).optDouble("jitter_ms", 0.0).toFloat()
                     updateNetworkJitter(jit)
@@ -1095,6 +1178,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     }
 
     private companion object {
+        const val TAG = "NX18Ray"
         const val MIN_TARGET_DEPTH = 2
         const val MAX_TARGET_DEPTH = 8
     }

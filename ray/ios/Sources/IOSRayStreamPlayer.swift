@@ -157,6 +157,9 @@ final class IOSRayStreamPlayer {
     var decodeMs: Double = 0
     var isTunnel: Bool = false
     var errorMessage: String?
+    var inputSuppressed: Bool = false {
+        didSet { worker?.setInputSuppressed(inputSuppressed) }
+    }
 
     @ObservationIgnored var onToggleHUD: (@MainActor () -> Void)?
     @ObservationIgnored private var worker: IOSRayStreamWorker?
@@ -207,6 +210,8 @@ final class IOSRayStreamPlayer {
         statsTimer = nil
         worker?.stop()
         worker = nil
+        displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: true)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         hapticEngine?.stop(completionHandler: nil)
         hapticEngine = nil
     }
@@ -277,6 +282,7 @@ final class IOSRayStreamPlayer {
 private final class IOSRayStreamWorker: @unchecked Sendable {
     private let lock = NSLock()
     private var running = false
+    private var inputSuppressed = false
     private weak var displayLayer: AVSampleBufferDisplayLayer?
     private let onHaptic: @Sendable (Float, Float) -> Void
     private let onToggleHUD: @Sendable () -> Void
@@ -290,6 +296,7 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
     private var videoThread: Thread?
     private var audioThread: Thread?
     private var inputThread: Thread?
+    private let workerGroup = DispatchGroup()
 
     private var audioEngine: AVAudioEngine?
     private var audioPlayer: AVAudioPlayerNode?
@@ -305,8 +312,10 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
     private var virtualRY: Int32 = 0
     private var touchFloats: [Float] = []
 
-    var measuredFPS: Int = 0
-    var smoothedDecodeMs: Double = 0
+    private var _measuredFPS: Int = 0
+    private var _smoothedDecodeMs: Double = 0
+    var measuredFPS: Int { lock.withLock { _measuredFPS } }
+    var smoothedDecodeMs: Double { lock.withLock { _smoothedDecodeMs } }
 
     init(
         displayLayer: AVSampleBufferDisplayLayer?,
@@ -320,6 +329,20 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
 
     func setDisplayLayer(_ layer: AVSampleBufferDisplayLayer) {
         lock.withLock { displayLayer = layer }
+    }
+
+    func setInputSuppressed(_ suppressed: Bool) {
+        lock.withLock {
+            inputSuppressed = suppressed
+            if suppressed {
+                virtualButtons = 0
+                virtualLX = 0
+                virtualLY = 0
+                virtualRX = 0
+                virtualRY = 0
+                touchFloats = []
+            }
+        }
     }
 
     func setVirtualButton(_ bit: UInt64, pressed: Bool) {
@@ -347,23 +370,40 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
     }
 
     func start() {
-        lock.withLock { running = true }
+        let alreadyRunning = lock.withLock { () -> Bool in
+            if running { return true }
+            running = true
+            return false
+        }
+        guard !alreadyRunning else { return }
         setupAudio()
         startMotion()
 
-        let vt = Thread { [weak self] in self?.runVideoLoop() }
+        workerGroup.enter()
+        let vt = Thread { [weak self] in
+            defer { self?.workerGroup.leave() }
+            self?.runVideoLoop()
+        }
         vt.name = "nx18-ray-ios-vid"
         vt.qualityOfService = .userInteractive
         vt.start()
         videoThread = vt
 
-        let at = Thread { [weak self] in self?.runAudioLoop() }
+        workerGroup.enter()
+        let at = Thread { [weak self] in
+            defer { self?.workerGroup.leave() }
+            self?.runAudioLoop()
+        }
         at.name = "nx18-ray-ios-aud"
         at.qualityOfService = .userInteractive
         at.start()
         audioThread = at
 
-        let it = Thread { [weak self] in self?.runInputLoop() }
+        workerGroup.enter()
+        let it = Thread { [weak self] in
+            defer { self?.workerGroup.leave() }
+            self?.runInputLoop()
+        }
         it.name = "nx18-ray-ios-inp"
         it.qualityOfService = .userInteractive
         it.start()
@@ -371,12 +411,26 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
     }
 
     func stop() {
-        lock.withLock { running = false }
+        let wasRunning = lock.withLock { () -> Bool in
+            let was = running
+            running = false
+            return was
+        }
         motionManager.stopDeviceMotionUpdates()
+        // Wait for video, audio, and input loops to exit before tearing down Audio/VideoToolbox resources.
+        if wasRunning {
+            workerGroup.wait()
+        }
+        videoThread = nil
+        audioThread = nil
+        inputThread = nil
         audioPlayer?.stop()
         audioEngine?.stop()
         audioPlayer = nil
         audioEngine = nil
+        audioFormat = nil
+        pendingAudio = 0
+        audioStarted = false
         if let s = decompSession {
             VTDecompressionSessionInvalidate(s)
             decompSession = nil
@@ -390,19 +444,30 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
 
     private func setupAudio() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default, options: [])
-        try? session.setPreferredSampleRate(48_000)
-        try? session.setPreferredIOBufferDuration(0.005)
-        try? session.setActive(true)
+        do {
+            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setPreferredSampleRate(48_000)
+            try session.setPreferredIOBufferDuration(0.005)
+            try session.setActive(true)
+        } catch {
+            NSLog("NX18RayIOS: AVAudioSession setup failed: %@", error.localizedDescription)
+        }
 
         let eng = AVAudioEngine()
         let node = AVAudioPlayerNode()
-        guard let fmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 2, interleaved: true) else {
+        // Use standard non-interleaved Float32 matching AVAudioEngine.mainMixerNode.
+        guard let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false) else {
             return
         }
         eng.attach(node)
         eng.connect(node, to: eng.mainMixerNode, format: fmt)
-        try? eng.start()
+        eng.mainMixerNode.outputVolume = 1.0
+        eng.prepare()
+        do {
+            try eng.start()
+        } catch {
+            NSLog("NX18RayIOS: AVAudioEngine start failed: %@", error.localizedDescription)
+        }
         audioEngine = eng
         audioPlayer = node
         audioFormat = fmt
@@ -443,7 +508,8 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
                 let now = DispatchTime.now().uptimeNanoseconds
                 let elapsed = now &- fpsStart
                 if elapsed >= 500_000_000 {
-                    measuredFPS = Int((Double(fpsCount) * 1_000_000_000.0 / Double(elapsed)).rounded())
+                    let fps = Int((Double(fpsCount) * 1_000_000_000.0 / Double(elapsed)).rounded())
+                    lock.withLock { _measuredFPS = fps }
                     fpsCount = 0
                     fpsStart = now
                 }
@@ -489,11 +555,11 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
                     if first[first.startIndex] == 0x81 && first.count >= 4 {
                         return first
                     }
-                    var box = Data([0x81, tenBit ? 0x0C : 0x08, 0x0C, 0x00])
+                    var box = Data([0x81, tenBit ? 0x0C : 0x08, tenBit ? 0x4C : 0x0C, 0x00])
                     box.append(first)
                     return box
                 }
-                return Data([0x81, tenBit ? 0x0C : 0x08, 0x0C, 0x00])
+                return Data([0x81, tenBit ? 0x0C : 0x08, tenBit ? 0x4C : 0x0C, 0x00])
             }()
             extDict[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] = ["av1C": av1c] as CFDictionary
             _ = CMVideoFormatDescriptionCreate(
@@ -676,10 +742,11 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
             )
         }
 
-        if let layer = lock.withLock({ displayLayer }) {
+        if isRunning(), let layer = lock.withLock({ displayLayer }) {
             let sbBox = RaySendableSampleBuffer(displaySB)
             let layerBox = RaySendableDisplayLayer(layer)
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard self?.isRunning() == true else { return }
                 let renderer = layerBox.layer.sampleBufferRenderer
                 if renderer.status == .failed {
                     renderer.flush()
@@ -689,7 +756,9 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
         }
 
         let decMs = Double(decodeUs) / 1000.0
-        smoothedDecodeMs = smoothedDecodeMs < 0.01 ? decMs : (smoothedDecodeMs * 0.8 + decMs * 0.2)
+        lock.withLock {
+            _smoothedDecodeMs = _smoothedDecodeMs < 0.01 ? decMs : (_smoothedDecodeMs * 0.8 + decMs * 0.2)
+        }
         RayCoreBridge.noteFrameDecoded(decodeUs)
         return true
     }
@@ -702,14 +771,33 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
                 continue
             }
             guard let node = audioPlayer, let fmt = audioFormat else { continue }
+            if let eng = audioEngine, !eng.isRunning {
+                try? AVAudioSession.sharedInstance().setActive(true)
+                eng.prepare()
+                do {
+                    try eng.start()
+                } catch {
+                    NSLog("NX18RayIOS: AVAudioEngine restart failed: %@", error.localizedDescription)
+                    Thread.sleep(forTimeInterval: 0.01)
+                    continue
+                }
+            }
             let frames = AVAudioFrameCount(pcm.count / 4)
-            guard frames > 0, let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frames) else { continue }
+            let byteCount = min(pcm.count, Int(frames) * 4)
+            guard frames > 0, byteCount >= 4,
+                  let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frames),
+                  let ch0 = buf.floatChannelData?[0],
+                  let ch1 = buf.floatChannelData?[1] else {
+                continue
+            }
             buf.frameLength = frames
-            if let dst = buf.int16ChannelData?[0] {
-                pcm.withUnsafeBytes { raw in
-                    if let src = raw.baseAddress {
-                        memcpy(dst, src, pcm.count)
-                    }
+            let scale: Float = 1.0 / 32768.0
+            let sampleFrames = byteCount / 4
+            pcm.withUnsafeBytes { raw in
+                guard let src = raw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
+                for i in 0..<sampleFrames {
+                    ch0[i] = Float(src[i * 2]) * scale
+                    ch1[i] = Float(src[i * 2 + 1]) * scale
                 }
             }
             let backlog = lock.withLock { pendingAudio }
@@ -741,11 +829,17 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
             var ry: Int32 = 0
 
             if let pad = GCController.controllers().first(where: { $0.extendedGamepad != nil })?.extendedGamepad {
-                // Switch face layout matches Beam Stream bitmask (A=0, B=1, X=2, Y=3)
-                if pad.buttonB.isPressed { buttons |= (1 << 0) }
-                if pad.buttonA.isPressed { buttons |= (1 << 1) }
-                if pad.buttonY.isPressed { buttons |= (1 << 2) }
-                if pad.buttonX.isPressed { buttons |= (1 << 3) }
+                // Match dm/host/pad_apple.h: Nintendo pads map by label; all others by physical Switch position.
+                let cat = pad.controller?.productCategory ?? ""
+                let isNintendo = cat == "Switch Pro Controller" || cat.contains("Joy-Con")
+                let pressA = isNintendo ? pad.buttonA.isPressed : pad.buttonB.isPressed
+                let pressB = isNintendo ? pad.buttonB.isPressed : pad.buttonA.isPressed
+                let pressX = isNintendo ? pad.buttonX.isPressed : pad.buttonY.isPressed
+                let pressY = isNintendo ? pad.buttonY.isPressed : pad.buttonX.isPressed
+                if pressA { buttons |= (1 << 0) }
+                if pressB { buttons |= (1 << 1) }
+                if pressX { buttons |= (1 << 2) }
+                if pressY { buttons |= (1 << 3) }
                 if pad.leftThumbstickButton?.isPressed == true { buttons |= (1 << 4) }
                 if pad.rightThumbstickButton?.isPressed == true { buttons |= (1 << 5) }
                 if pad.leftShoulder.isPressed { buttons |= (1 << 6) }
@@ -782,8 +876,18 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
                 hudComboLatched = false
             }
 
-            let (vBtns, vLX, vLY, vRX, vRY, touches) = lock.withLock {
-                (virtualButtons, virtualLX, virtualLY, virtualRX, virtualRY, touchFloats)
+            let (suppressed, vBtns, vLX, vLY, vRX, vRY, touches) = lock.withLock {
+                (inputSuppressed, virtualButtons, virtualLX, virtualLY, virtualRX, virtualRY, touchFloats)
+            }
+            if suppressed {
+                buttons = 0
+                lx = 0; ly = 0; rx = 0; ry = 0
+                RayCoreBridge.sendInputState(
+                    buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0,
+                    hasMotion: false, acc: (0, 0, 0), gyro: (0, 0, 0), touches: []
+                )
+                Thread.sleep(forTimeInterval: 0.016)
+                continue
             }
             buttons |= vBtns
             if lx == 0 { lx = vLX }

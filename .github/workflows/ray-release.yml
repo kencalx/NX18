@@ -82,8 +82,28 @@ jobs:
         with:
           persist-credentials: false
       - name: Build Android JNI library and APK
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          KS_PATH=""
+          cleanup_ks() {
+            if [ -n "$KS_PATH" ] && [ -f "$KS_PATH" ]; then
+              rm -f "$KS_PATH"
+            fi
+          }
+          trap cleanup_ks EXIT
+          if [ -n "${ANDROID_KEYSTORE_B64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
+            KS_PATH="${RUNNER_TEMP:-/tmp}/nx18-ray-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$KS_PATH"
+            export ANDROID_KEYSTORE_PATH="$KS_PATH"
+            echo "Android signing: using persistent release keystore from CI secrets"
+          else
+            echo "Android signing: CI keystore secrets unset; falling back to ephemeral debug keystore"
+          fi
           export JAVA_HOME="${JAVA_HOME_17_X64:-$(dirname "$(dirname "$(readlink -f "$(which javac)")")")}"
           export PATH="$JAVA_HOME/bin:$PATH"
           export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"

@@ -50,9 +50,11 @@ void front_picture_size(int w, int h);
 enum { DM_FX_OFF, DM_FX_UPSCALED, DM_FX_NOT_LARGER, DM_FX_STRETCHED, DM_FX_REFUSED };
 enum { DM_SHARP_METALFX = 1, DM_SHARP_GAME_UPSCALER = 2, DM_SHARP_FORMAT = 4, DM_SHARP_PIPELINE = 8 };
 enum { DM_AA_OFF, DM_AA_RAN, DM_AA_FORMAT, DM_AA_FAILED };
+enum { DM_POSTFX_OK = 0, DM_POSTFX_FORMAT, DM_POSTFX_FAILED };
 int mtl_present_fx_why(void);
 int mtl_present_sharp_why(void);
 int mtl_present_aa_why(void);
+int mtl_present_postfx_why(void);
 void mtl_present_postfx_set(const char *mode);
 // Frame generation's status for the in-game menu's Frame generation row (nvn_framegen.inc mtl_framegen_why, any thread; front_setting.h front_setting_framegen_why has the words):
 // DM_FG_NONE while it did not start this run; DM_FG_REPEAT off with DM_PRESENT_REPEAT=1 from an env file (a profile's present repeat runs with it); DM_FG_WORKING when it generated for most frames of the last

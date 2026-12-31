@@ -6,15 +6,17 @@
 # The host (nvn_mtl.m cb_ext) reads only that much of a binding when it has to copy one: a uniform block the game updates in part inside a render pass (ubp_get). Breath of the Wild binds
 # a 64 KiB block to the vertex stage and updates its first 64 bytes 221 times a frame, while its vertex shaders read at most 544 bytes of it.
 # The host loads the table only when its header names its library's chain version and inputs stamp (like c1_full.tsv); dmsh_build.py makes it after each full build
+from pathlib import Path
 import json
 import os
 import re
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_DM_ROOT = Path(os.environ['NX18_REPO']) / 'dm' if os.environ.get('NX18_REPO') else Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(_DM_ROOT / 'gfx' / 'tools'))
 from c1_guard import Definitions, Interval, memo_answer, memo_map, outputs, read_bytes, text_of, write_table   # noqa: E402  (memo_map: DMSH_TABLE_MEMO, see c1_guard.py)
 import dmsh_abi as abi   # noqa: E402
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
+sys.path.insert(0, str(_DM_ROOT / 'tools'))
 import shader_lib   # noqa: E402
 
 MAX = 65536

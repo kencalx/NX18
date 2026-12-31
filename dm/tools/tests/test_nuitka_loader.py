@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "dm/tools"))
@@ -16,9 +17,14 @@ import nuitka_loader  # noqa: E402
 
 class NuitkaLoaderTests(unittest.TestCase):
     def test_disabled_under_pytest_and_explicit_env(self) -> None:
-        # Inside pytest, PYTEST_CURRENT_TEST is set, so activate() must be a no-op unless forced.
-        self.assertTrue(nuitka_loader.is_disabled())
-        self.assertEqual(nuitka_loader.activate(), [])
+        # When PYTEST_CURRENT_TEST or NX18_USE_NUITKA=0 is set, activate() must be a no-op unless forced.
+        with mock.patch.dict(os.environ, {"PYTEST_CURRENT_TEST": "test_nuitka_loader.py::test"}, clear=False):
+            self.assertTrue(nuitka_loader.is_disabled())
+            self.assertEqual(nuitka_loader.activate(), [])
+        with mock.patch.dict(os.environ, {"NX18_USE_NUITKA": "0"}, clear=False):
+            os.environ.pop("PYTEST_CURRENT_TEST", None)
+            self.assertTrue(nuitka_loader.is_disabled())
+            self.assertEqual(nuitka_loader.activate(), [])
 
     def test_manifest_validation_and_stale_sha_rejection(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nx18_nuitka_loader_") as td:

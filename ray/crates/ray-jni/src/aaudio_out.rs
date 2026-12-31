@@ -18,10 +18,12 @@ mod imp {
     const AAUDIO_CALLBACK_RESULT_CONTINUE: i32 = 0;
 
     type DataCb = extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32) -> i32;
+    type ErrorCb = extern "C" fn(*mut c_void, *mut c_void, i32);
     type CreateBuilderFn = unsafe extern "C" fn(*mut *mut c_void) -> i32;
     type DeleteBuilderFn = unsafe extern "C" fn(*mut c_void) -> i32;
     type SetI32Fn = unsafe extern "C" fn(*mut c_void, i32);
     type SetDataCbFn = unsafe extern "C" fn(*mut c_void, DataCb, *mut c_void);
+    type SetErrorCbFn = unsafe extern "C" fn(*mut c_void, ErrorCb, *mut c_void);
     type OpenStreamFn = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32;
     type StreamOpFn = unsafe extern "C" fn(*mut c_void) -> i32;
 
@@ -42,14 +44,28 @@ mod imp {
         AAUDIO_CALLBACK_RESULT_CONTINUE
     }
 
+    extern "C" fn aaudio_error_cb(
+        _stream: *mut c_void,
+        user_data: *mut c_void,
+        _error: i32,
+    ) {
+        if !user_data.is_null() {
+            unsafe {
+                let active = &*(user_data as *const AtomicBool);
+                active.store(false, Ordering::Release);
+            }
+        }
+    }
+
     pub struct NativeAAudio {
         stream: *mut c_void,
-        ring: Arc<SpscPcmRing>,
+        _ring: Arc<SpscPcmRing>,
+        ring_ref: Arc<SpscPcmRing>,
         opus: Mutex<OpusDecoder>,
         request_stop: StreamOpFn,
         close_stream: StreamOpFn,
         dl: *mut c_void,
-        active: AtomicBool,
+        active: Arc<AtomicBool>,
     }
 
     unsafe impl Send for NativeAAudio {}
@@ -83,6 +99,7 @@ mod imp {
                 let set_perf = sym!(c"AAudioStreamBuilder_setPerformanceMode", SetI32Fn);
                 let set_usage = sym!(c"AAudioStreamBuilder_setUsage", SetI32Fn);
                 let set_cb = sym!(c"AAudioStreamBuilder_setDataCallback", SetDataCbFn);
+                let set_err_cb = sym!(c"AAudioStreamBuilder_setErrorCallback", SetErrorCbFn);
                 let open_stream = sym!(c"AAudioStreamBuilder_openStream", OpenStreamFn);
                 let request_start = sym!(c"AAudioStream_requestStart", StreamOpFn);
                 let request_stop = sym!(c"AAudioStream_requestStop", StreamOpFn);
@@ -94,12 +111,14 @@ mod imp {
                     return None;
                 }
                 let ring = Arc::new(SpscPcmRing::new());
+                let active = Arc::new(AtomicBool::new(true));
                 set_format(builder, AAUDIO_FORMAT_PCM_I16);
                 set_ch(builder, CHANNELS);
                 set_rate(builder, SAMPLE_RATE);
                 set_perf(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
                 set_usage(builder, AAUDIO_USAGE_GAME);
                 set_cb(builder, aaudio_data_cb, Arc::as_ptr(&ring) as *mut c_void);
+                set_err_cb(builder, aaudio_error_cb, Arc::as_ptr(&active) as *mut c_void);
 
                 let mut stream: *mut c_void = std::ptr::null_mut();
                 let rc = open_stream(builder, &mut stream);
@@ -115,18 +134,19 @@ mod imp {
                 }
                 Some(Self {
                     stream,
-                    ring,
+                    ring_ref: Arc::clone(&ring),
+                    _ring: ring,
                     opus: Mutex::new(opus),
                     request_stop,
                     close_stream,
                     dl,
-                    active: AtomicBool::new(true),
+                    active,
                 })
             }
         }
 
         pub fn is_active(&self) -> bool {
-            self.active.load(Ordering::Relaxed)
+            self.active.load(Ordering::Acquire)
         }
 
         pub fn push_opus_or_pcm(&self, is_pcm: bool, data: &[u8]) {
@@ -135,14 +155,14 @@ mod imp {
                 for ch in data.chunks_exact(2) {
                     pcm.push(i16::from_le_bytes([ch[0], ch[1]]));
                 }
-                self.ring.push_interleaved(&pcm);
+                self.ring_ref.push_interleaved(&pcm);
                 return;
             }
             if let Ok(mut dec) = self.opus.lock() {
                 let mut pcm = [0i16; 5760 * 2];
                 if let Ok(frames) = dec.decode(data, &mut pcm, false) {
                     let total = (frames * 2).min(pcm.len());
-                    self.ring.push_interleaved(&pcm[..total]);
+                    self.ring_ref.push_interleaved(&pcm[..total]);
                 }
             }
         }

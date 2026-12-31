@@ -179,6 +179,22 @@ struct BeamStreamView: View {
 
                     Spacer()
                 }
+            } else if showStats {
+                VStack {
+                    HStack {
+                        Text("\(client.resolutionText) · \(client.codecLabel) · \(client.fpsText) · RTT \(client.rttText) · Jit \(client.jitterText) · Q \(client.queueText) · Stall \(client.stallCount) · Dec \(client.decodeText) · Loss \(client.lossText)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.cyan)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(.ultraThinMaterial, in: Capsule())
+                        Spacer()
+                    }
+                    .padding(.top, 10)
+                    .padding(.horizontal, 14)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
             }
 
             if !client.hasPhysicalController && !client.touchModeEnabled {
@@ -509,6 +525,7 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
         }
 
         override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+            lastTopTapNs = 0
             for t in touches { suppressedTouches.remove(ObjectIdentifier(t)) }
             if touchEnabled { onTouches?([]) }
         }

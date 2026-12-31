@@ -14,9 +14,9 @@ set -eu
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=${WORK:-$(mktemp -d -t native_tools)}
 mkdir -p "$WORK"
-command -v dotnet > /dev/null || { echo '[RED] building the native tools needs the .NET SDK 10 (brew install --cask dotnet-sdk); running them does not' >&2; exit 1; }
 
 build() {   # <name> <csproj> <output executable> [more dotnet publish arguments]
+    command -v dotnet > /dev/null || { echo '[RED] building the native tools needs the .NET SDK 10 (brew install --cask dotnet-sdk); running them does not' >&2; exit 1; }
     name=$1; csproj=$2; out=$3; shift 3
     for rid in osx-arm64 osx-x64; do   # NativeAOT compiles one architecture per publish; the SDK cross-compiles the other
         dotnet publish "$csproj" -c Release -r "$rid" -nologo -v quiet --artifacts-path "$WORK/$name-artifacts" -o "$WORK/$name-$rid" "$@" > "$WORK/$name-$rid.log" 2>&1 \

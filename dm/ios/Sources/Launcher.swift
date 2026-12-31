@@ -856,6 +856,15 @@ struct LauncherView: View {
                     focusedItemID: topFocus,
                     collapsedFocused: topFocus == "tools.collapsed"
                 )
+                .onChange(of: toolsChipExpanded) { _, expanded in
+                    if expanded {
+                        if case .topBar("tools.collapsed") = deckFocusZone, let firstTool = topBarToolItems.first {
+                            deckFocusZone = .topBar(firstTool.id)
+                        }
+                    } else if case .topBar(let id) = deckFocusZone, id.hasPrefix("tool.") {
+                        deckFocusZone = .topBar("tools.collapsed")
+                    }
+                }
             }
         }
 

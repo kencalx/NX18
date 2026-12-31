@@ -933,11 +933,11 @@ final class TVStreamSampleBufferBuilder: @unchecked Sendable {
                             if first[first.startIndex] == 0x81 && first.count >= 4 {
                                 return first
                             }
-                            var box = Data([0x81, tenBit ? 0x0C : 0x08, 0x0C, 0x00])
+                            var box = Data([0x81, tenBit ? 0x0C : 0x08, tenBit ? 0x4C : 0x0C, 0x00])
                             box.append(first)
                             return box
                         }
-                        return Data([0x81, tenBit ? 0x0C : 0x08, 0x0C, 0x00])
+                        return Data([0x81, tenBit ? 0x0C : 0x08, tenBit ? 0x4C : 0x0C, 0x00])
                     }()
                     extDict[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] = ["av1C": av1C] as CFDictionary
                     st = CMVideoFormatDescriptionCreate(

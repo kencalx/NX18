@@ -22,7 +22,6 @@ typedef CFDictionaryRef (*ior_copy_group_fn)(CFStringRef, CFStringRef, uint64_t,
 typedef void *(*ior_create_sub_fn)(void *, CFMutableDictionaryRef, CFMutableDictionaryRef *, uint64_t, CFTypeRef);
 typedef CFDictionaryRef (*ior_create_samples_fn)(void *, CFMutableDictionaryRef, CFTypeRef);
 typedef CFDictionaryRef (*ior_create_delta_fn)(CFDictionaryRef, CFDictionaryRef, CFTypeRef);
-typedef int (*ior_iterate_block_t)(CFDictionaryRef);
 typedef void (*ior_iterate_fn)(CFDictionaryRef, int (^)(CFDictionaryRef));
 typedef CFStringRef (*ior_str_fn)(CFDictionaryRef);
 typedef int64_t (*ior_simple_fn)(CFDictionaryRef, int);
@@ -44,6 +43,7 @@ typedef struct {
     dispatch_queue_t      queue;
     dispatch_source_t     timer;
     int                   active;
+    int                   stopping;
 } dm_ior_ctx_t;
 
 static dm_ior_ctx_t g_ior;
@@ -141,7 +141,7 @@ void dm_ioreport_start(void) {
     if (env && strcmp(env, "0") == 0) return;
 
     pthread_mutex_lock(&g_ior_mu);
-    if (g_ior.active) {
+    if (g_ior.active || g_ior.stopping) {
         pthread_mutex_unlock(&g_ior_mu);
         return;
     }
@@ -222,11 +222,12 @@ void dm_ioreport_start(void) {
 
 void dm_ioreport_stop(void) {
     pthread_mutex_lock(&g_ior_mu);
-    if (!g_ior.active) {
+    if (!g_ior.active || g_ior.stopping) {
         pthread_mutex_unlock(&g_ior_mu);
         return;
     }
     g_ior.active = 0;
+    g_ior.stopping = 1;
     dispatch_source_t tm = g_ior.timer;
     dispatch_queue_t q = g_ior.queue;
     g_ior.timer = NULL;

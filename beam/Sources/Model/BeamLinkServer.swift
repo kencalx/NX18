@@ -3166,12 +3166,19 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         makeProc.environment = makeEnv
         makeProc.standardInput = FileHandle.nullDevice
         makeProc.standardOutput = FileHandle.nullDevice
-        makeProc.standardError = FileHandle.nullDevice
+        let errPipe = Pipe()
+        makeProc.standardError = errPipe
         try makeProc.run()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         makeProc.waitUntilExit()
         guard makeProc.terminationStatus == 0 else {
+            let tail = String(decoding: errData, as: UTF8.self)
+                .split(whereSeparator: \.isNewline)
+                .last
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+            let suffix = tail.isEmpty ? "" : ": \(tail)"
             throw NSError(domain: "BeamStream", code: Int(makeProc.terminationStatus), userInfo: [
-                NSLocalizedDescriptionKey: "Failed to build updated dmhost for \(rawTID) (exit \(makeProc.terminationStatus))"
+                NSLocalizedDescriptionKey: "Failed to build updated dmhost for \(rawTID) (exit \(makeProc.terminationStatus))\(suffix)"
             ])
         }
 
@@ -3299,28 +3306,40 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         ))
     }
 
+    private func isGameShareRateLimited(peerKey: String, now: Date) -> Bool {
+        let bucket = (failedJoinAttempts[peerKey] ?? []).filter { now.timeIntervalSince($0) < 60 }
+        if bucket.count >= Self.maxFailedJoinAttemptsPerMinute {
+            failedJoinAttempts[peerKey] = bucket
+            return true
+        }
+        return false
+    }
+
+    private func recordGameShareFailure(peerKey: String, now: Date) {
+        var bucket = (failedJoinAttempts[peerKey] ?? []).filter { now.timeIntervalSince($0) < 60 }
+        bucket.append(now)
+        if failedJoinAttempts.count >= 64 && failedJoinAttempts[peerKey] == nil {
+            // Prune expired buckets first; if still at cap, evict the oldest-last-attempt (LRU) bucket.
+            for (k, times) in failedJoinAttempts where times.allSatisfy({ now.timeIntervalSince($0) >= 60 }) {
+                failedJoinAttempts.removeValue(forKey: k)
+            }
+            if failedJoinAttempts.count >= 64,
+               let lruKey = failedJoinAttempts.min(by: { ($0.value.last ?? .distantPast) < ($1.value.last ?? .distantPast) })?.key {
+                failedJoinAttempts.removeValue(forKey: lruKey)
+            }
+        }
+        failedJoinAttempts[peerKey] = bucket
+    }
+
     private func handleStreamJoin(_ request: BeamLinkHTTP.Request) -> Data {
         let now = Date()
         // Key rate limiting strictly on the socket peer IP (never spoofable client headers).
         let peerKey = request.peerAddress ?? "local"
-        var bucket = (failedJoinAttempts[peerKey] ?? []).filter { now.timeIntervalSince($0) < 60 }
-        if bucket.count >= Self.maxFailedJoinAttemptsPerMinute {
-            failedJoinAttempts[peerKey] = bucket
+        if isGameShareRateLimited(peerKey: peerKey, now: now) {
             return BeamLinkHTTP.errorResponse(status: 429, message: "Too many failed GameShare join attempts")
         }
         func recordFailure() {
-            bucket.append(now)
-            if failedJoinAttempts.count >= 64 && failedJoinAttempts[peerKey] == nil {
-                // Prune expired buckets first; if still at cap, evict the oldest-last-attempt (LRU) bucket.
-                for (k, times) in failedJoinAttempts where times.allSatisfy({ now.timeIntervalSince($0) >= 60 }) {
-                    failedJoinAttempts.removeValue(forKey: k)
-                }
-                if failedJoinAttempts.count >= 64,
-                   let lruKey = failedJoinAttempts.min(by: { ($0.value.last ?? .distantPast) < ($1.value.last ?? .distantPast) })?.key {
-                    failedJoinAttempts.removeValue(forKey: lruKey)
-                }
-            }
-            failedJoinAttempts[peerKey] = bucket
+            recordGameShareFailure(peerKey: peerKey, now: now)
         }
         guard let req = try? JSONDecoder().decode(StreamJoinRequestPayload.self, from: request.body) else {
             recordFailure()
@@ -3392,19 +3411,23 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
     }
 
     private func handleStreamLeave(_ request: BeamLinkHTTP.Request) -> Data {
+        let now = Date()
+        let peerKey = request.peerAddress ?? "local"
+        if isGameShareRateLimited(peerKey: peerKey, now: now) {
+            return BeamLinkHTTP.errorResponse(status: 429, message: "Too many failed GameShare attempts")
+        }
         guard let req = try? JSONDecoder().decode(StreamLeaveRequestPayload.self, from: request.body) else {
+            recordGameShareFailure(peerKey: peerKey, now: now)
             return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid leave request")
         }
         let code = req.join_code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard var session = activeStream, Self.constantTimeEqual(session.joinCode, code) else {
-            return BeamLinkHTTP.errorResponse(status: 404, message: "No matching active GameShare session")
-        }
-        guard (1...3).contains(req.assigned_player) else {
-            return BeamLinkHTTP.errorResponse(status: 400, message: "Invalid assigned_player slot")
-        }
-        let slot = UInt8(req.assigned_player)
-        guard let token = session.activeGuestSlots.removeValue(forKey: slot) else {
-            return BeamLinkHTTP.errorResponse(status: 404, message: "Guest slot is not active")
+        guard code.count == 6,
+              var session = activeStream,
+              Self.constantTimeEqual(session.joinCode, code),
+              (1...3).contains(req.assigned_player),
+              let token = session.activeGuestSlots.removeValue(forKey: UInt8(req.assigned_player)) else {
+            recordGameShareFailure(peerKey: peerKey, now: now)
+            return BeamLinkHTTP.errorResponse(status: 403, message: "Invalid GameShare join code or slot")
         }
         Self.streamTunnelRegistry.revokeGuestToken(token, sessionID: session.sessionID)
         activeStream = session
@@ -3635,7 +3658,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         let width = max(640, min(3840, req?.width ?? 1920))
         let height = max(360, min(2160, req?.height ?? 1080))
         let fps = max(30, min(120, req?.fps ?? 60))
-        let bitrateKbps = max(2000, min(60000, req?.bitrate_kbps ?? 9000))
+        let bitrateKbps = max(5000, min(60000, req?.bitrate_kbps ?? 9000)) // Matches dm_stream.m DS_MIN_BITRATE (5 Mbps)
         let requestedCodec = (req?.codec ?? "auto").lowercased()
         let allowedCodecs: Set<String> = ["auto", "hevc10", "hevc", "h264", "av1"]
         let codec = allowedCodecs.contains(requestedCodec) ? requestedCodec : "auto"
@@ -3676,6 +3699,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         ]
         if hostPlaysP1 {
             env["DM_STREAM_HOST_P1"] = "1"
+            // Preserve the Mac host display's saved DM_AUTO_HDR preference while P1 plays locally on the Mac window.
         } else {
             env["DM_AUTO_HDR"] = hdr ? "1" : "0"
         }

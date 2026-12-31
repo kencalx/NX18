@@ -72,6 +72,7 @@ struct BeamStreamHubSheet: View {
     @AppStorage("nx18.stream.res720") private var use720p: Bool = false
     @AppStorage("nx18.stream.fps120") private var use120FPS: Bool = false
     @AppStorage("nx18.stream.bitrateKbps") private var bitrateKbps: Int = 9000
+    @AppStorage("nx18.stream.codec") private var preferredCodec: String = "auto"
     @AppStorage("nx18.stream.hdr") private var hdrEnabled: Bool = false
     @AppStorage("nx18.stream.muteMacAudio") private var muteMacAudio: Bool = true
     @AppStorage("nx18.stream.hostPlaysP1") private var hostPlaysP1: Bool = true
@@ -484,6 +485,31 @@ struct BeamStreamHubSheet: View {
                 }
             }
 
+            HStack(spacing: 8) {
+                Text("Codec")
+                    .nxFont(.caption, weight: .semibold)
+                    .foregroundStyle(StreamHubPalette.textMuted)
+                Spacer()
+                ForEach([
+                    ("auto", "Auto (\(BeamStreamCodecProbe.preferredLabel))"),
+                    ("av1", "AV1"),
+                    ("hevc10", "HEVC"),
+                    ("h264", "H.264"),
+                ], id: \.0) { val, title in
+                    let active = preferredCodec == val
+                    Button(title) {
+                        preferredCodec = val
+                    }
+                    .nxFont(.caption2, weight: .bold)
+                    .foregroundStyle(active ? Color(red: 0.024, green: 0.063, blue: 0.106) : StreamHubPalette.textPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(active ? StreamHubPalette.cyan : StreamHubPalette.glassInput))
+                    .overlay(Capsule().strokeBorder(active ? Color.clear : Color.white.opacity(0.14), lineWidth: 1))
+                    .buttonStyle(.plain)
+                }
+            }
+
             Divider().overlay(Color.white.opacity(0.12))
 
             HStack(spacing: 16) {
@@ -729,6 +755,7 @@ struct BeamStreamHubSheet: View {
         let height = use720p ? 720 : 1080
         let fps = use120FPS ? 120 : 60
         let kbps = effectiveBitrateKbps
+        let cod = preferredCodec
         let hdr = hdrEnabled
         let mute = muteMacAudio
         let playsP1 = hostPlaysP1
@@ -742,6 +769,7 @@ struct BeamStreamHubSheet: View {
                     height: height,
                     fps: fps,
                     bitrateKbps: kbps,
+                    codec: cod,
                     hdr: hdr,
                     muteMacAudio: mute,
                     hostPlaysP1: playsP1

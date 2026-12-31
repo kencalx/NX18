@@ -45,18 +45,29 @@ fn main() {
 
     let dmsh_hdr_path = manifest.join("../../gfx/nvn/dmsh_chain.h");
     println!("cargo:rerun-if-changed={}", dmsh_hdr_path.display());
-    let dmsh_chain = fs::read_to_string(&dmsh_hdr_path)
-        .ok()
-        .and_then(|hdr| {
-            hdr.lines().find_map(|line| {
+    let dmsh_chain = if dmsh_hdr_path.is_file() {
+        let hdr = fs::read_to_string(&dmsh_hdr_path).unwrap_or_else(|e| {
+            panic!("failed to read {}: {e}", dmsh_hdr_path.display());
+        });
+        hdr.lines()
+            .find_map(|line| {
                 let rest = line.trim().strip_prefix("#define DMSH_CHAIN")?;
                 let start = rest.find('"')?;
                 let after = &rest[start + 1..];
                 let end = after.find('"')?;
                 Some(after[..end].to_string())
             })
-        })
-        .unwrap_or_default();
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                panic!("failed to parse non-empty DMSH_CHAIN from {}", dmsh_hdr_path.display());
+            })
+    } else {
+        println!(
+            "cargo:warning=missing {}; building with empty NX18_DMSH_CHAIN",
+            dmsh_hdr_path.display()
+        );
+        String::new()
+    };
     println!("cargo:rustc-env=NX18_DMSH_CHAIN={dmsh_chain}");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();

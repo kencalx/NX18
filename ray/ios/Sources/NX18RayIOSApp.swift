@@ -19,7 +19,7 @@ struct NX18RayIOSApp: App {
             )
             .preferredColorScheme(.dark)
             .onOpenURL { url in
-                if url.scheme?.lowercased() == "nx18beam" && url.host?.lowercased() == "friend" {
+                if url.scheme?.lowercased() == "nx18ray" && url.host?.lowercased() == "friend" {
                     incomingFriendLink = url.absoluteString
                 }
             }

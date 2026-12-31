@@ -92,7 +92,9 @@ struct GlResources {
 pub struct GlowPostFxRenderer {
     gl_res: Option<GlResources>,
     init_failed: bool,
-    pending_rgba: Option<(usize, usize, Vec<u8>)>,
+    staging_rgba: Vec<u8>,
+    staging_size: (usize, usize),
+    has_pending: bool,
     last_size: (usize, usize),
     frame_seq: u32,
 }
@@ -108,7 +110,9 @@ impl GlowPostFxRenderer {
         Self {
             gl_res: None,
             init_failed: false,
-            pending_rgba: None,
+            staging_rgba: Vec::new(),
+            staging_size: (0, 0),
+            has_pending: false,
             last_size: (0, 0),
             frame_seq: 0,
         }
@@ -123,24 +127,32 @@ impl GlowPostFxRenderer {
     }
 
     pub fn reset_stream(&mut self) {
-        self.pending_rgba = None;
+        self.staging_rgba.clear();
+        self.staging_size = (0, 0);
+        self.has_pending = false;
         self.last_size = (0, 0);
         self.frame_seq = 0;
     }
 
-    /// Stage decoded RGBA8 pixels from `egui::ColorImage` for upload on the next GL draw callback.
+    /// Stage decoded RGBA8 pixels from `egui::ColorImage` for upload on the next GL draw callback,
+    /// reusing a persistent staging buffer to avoid per-frame allocations.
     pub fn stage_color_image(&mut self, image: &egui::ColorImage) {
         let w = image.size[0];
         let h = image.size[1];
         if w == 0 || h == 0 {
             return;
         }
-        let mut rgba = Vec::with_capacity(image.pixels.len() * 4);
-        for c in &image.pixels {
-            rgba.extend_from_slice(&c.to_array());
+        let needed = image.pixels.len() * 4;
+        self.staging_rgba.clear();
+        if self.staging_rgba.capacity() < needed {
+            self.staging_rgba.reserve(needed - self.staging_rgba.len());
         }
+        for c in &image.pixels {
+            self.staging_rgba.extend_from_slice(&c.to_array());
+        }
+        self.staging_size = (w, h);
         self.last_size = (w, h);
-        self.pending_rgba = Some((w, h, rgba));
+        self.has_pending = true;
     }
 
     unsafe fn compile_program(
@@ -258,7 +270,9 @@ impl GlowPostFxRenderer {
         if !self.ensure_gl(gl) {
             return;
         }
-        let pending = self.pending_rgba.take();
+        let upload = self.has_pending;
+        self.has_pending = false;
+        let (uw, uh) = self.staging_size;
         let frame_idx = self.frame_seq;
         self.frame_seq = self.frame_seq.wrapping_add(1);
 
@@ -267,37 +281,42 @@ impl GlowPostFxRenderer {
         };
 
         unsafe {
+            let prev_unpack_align = gl.get_parameter_i32(glow::UNPACK_ALIGNMENT);
+            let prev_ubo_id = gl.get_parameter_indexed_i32(glow::UNIFORM_BUFFER_BINDING, 0);
+            let prev_blend = gl.is_enabled(glow::BLEND);
+
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(res.texture));
-            if let Some((w, h, bytes)) = pending {
+            if upload && uw > 0 && uh > 0 && self.staging_rgba.len() == uw * uh * 4 {
                 gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-                if res.tex_w != w || res.tex_h != h {
+                if res.tex_w != uw || res.tex_h != uh {
                     gl.tex_image_2d(
                         glow::TEXTURE_2D,
                         0,
                         glow::RGBA8 as i32,
-                        w as i32,
-                        h as i32,
+                        uw as i32,
+                        uh as i32,
                         0,
                         glow::RGBA,
                         glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(Some(&bytes)),
+                        glow::PixelUnpackData::Slice(Some(&self.staging_rgba)),
                     );
-                    res.tex_w = w;
-                    res.tex_h = h;
+                    res.tex_w = uw;
+                    res.tex_h = uh;
                 } else {
                     gl.tex_sub_image_2d(
                         glow::TEXTURE_2D,
                         0,
                         0,
                         0,
-                        w as i32,
-                        h as i32,
+                        uw as i32,
+                        uh as i32,
                         glow::RGBA,
                         glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(Some(&bytes)),
+                        glow::PixelUnpackData::Slice(Some(&self.staging_rgba)),
                     );
                 }
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, prev_unpack_align);
             }
             if res.tex_w == 0 || res.tex_h == 0 {
                 gl.bind_texture(glow::TEXTURE_2D, None);
@@ -328,9 +347,16 @@ impl GlowPostFxRenderer {
             gl.bind_vertex_array(Some(res.vao));
             gl.disable(glow::BLEND);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
-            gl.enable(glow::BLEND);
+            if prev_blend {
+                gl.enable(glow::BLEND);
+            }
             gl.bind_vertex_array(None);
             gl.use_program(None);
+            let prev_ubo = (prev_ubo_id > 0)
+                .then(|| std::num::NonZeroU32::new(prev_ubo_id as u32))
+                .flatten()
+                .map(glow::NativeBuffer);
+            gl.bind_buffer_base(glow::UNIFORM_BUFFER, 0, prev_ubo);
             gl.bind_buffer(glow::UNIFORM_BUFFER, None);
             gl.bind_texture(glow::TEXTURE_2D, None);
         }

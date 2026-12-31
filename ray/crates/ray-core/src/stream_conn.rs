@@ -930,7 +930,6 @@ fn run_tunnel_rx_loop(
     let mut acc = initial_remainder;
     let mut read_off = 0usize;
     let mut scratch = [0u8; 65_536];
-    let mut reconnects = 0u32;
 
     while !stop.load(Ordering::Relaxed) {
         let mut disconnected = false;
@@ -967,33 +966,36 @@ fn run_tunnel_rx_loop(
         }
 
         if disconnected && !stop.load(Ordering::Relaxed) {
-            reconnects += 1;
-            if reconnects > 2 {
-                on_event(StreamEvent::Failed("Remote stream tunnel disconnected.".to_string()));
-                return;
-            }
-            thread::sleep(Duration::from_millis(250));
-            if let Ok((new_stream, rem)) = open_stream_tunnel(&t_host, t_port, &t_path, &t_tok) {
-                if let Ok(cloned) = new_stream.try_clone() {
-                    if let Ok(mut w) = tcp_writer.lock() {
-                        *w = cloned;
-                    }
+            let mut reconnected = false;
+            for attempt in 1..=2u32 {
+                if stop.load(Ordering::Relaxed) {
+                    return;
                 }
-                stream = new_stream;
-                acc = rem;
-                read_off = 0;
-                proc.assembler.mark_need_keyframe();
-                shared.need_idr.store(true, Ordering::Relaxed);
-                send_fn(
-                stream_proto::PKT_HELLO,
-                &[stream_proto::HELLO_CAP_RS_FEC | stream_proto::HELLO_CAP_ECN],
-            );
-                reconnects = 0;
-                continue;
-            } else {
-                on_event(StreamEvent::Failed("Remote stream tunnel reconnect failed.".to_string()));
-                return;
+                thread::sleep(Duration::from_millis(250 * attempt as u64));
+                if let Ok((new_stream, rem)) = open_stream_tunnel(&t_host, t_port, &t_path, &t_tok) {
+                    if let Ok(cloned) = new_stream.try_clone() {
+                        if let Ok(mut w) = tcp_writer.lock() {
+                            *w = cloned;
+                        }
+                    }
+                    stream = new_stream;
+                    acc = rem;
+                    read_off = 0;
+                    proc.assembler.mark_need_keyframe();
+                    shared.need_idr.store(true, Ordering::Relaxed);
+                    send_fn(
+                        stream_proto::PKT_HELLO,
+                        &[stream_proto::HELLO_CAP_RS_FEC | stream_proto::HELLO_CAP_ECN],
+                    );
+                    reconnected = true;
+                    break;
+                }
             }
+            if reconnected {
+                continue;
+            }
+            on_event(StreamEvent::Failed("Remote stream tunnel reconnect failed.".to_string()));
+            return;
         }
 
         proc.tick_timers(t0, &shared, &*send_fn, Duration::from_millis(50));

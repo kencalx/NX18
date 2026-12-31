@@ -1111,6 +1111,7 @@ const char *dm_setting_why(const char *env) {
     if (env && !strcmp(env, "DM_FRAMEGEN")) { char v[4]; int want = front_env_copy("DM_FRAMEGEN", v, sizeof v) && !strcmp(v, "1"); return front_setting_framegen_why(mtl_framegen_why(), want, "Mac"); }   // the row's status (front_setting.h)
     if (env && !strcmp(env, "DM_MOTION")) return front_setting_motion_why(env, dm_pad_map_motion_started_off(), !(dm_pad_map().flags & PAD_MAP_MOTION_OFF));
     if (front_spatial_audio_env(env)) return front_setting_spatial_why(dm_spatial_audio_why(), "Mac");
+    if (env && !strcmp(env, "DM_POST_FX")) return front_setting_postfx_why(env, mtl_present_postfx_why(), 0);
     return front_setting_present_why(env, mtl_present_fx_why(), mtl_present_sharp_why(), mtl_present_aa_why(), 0);
 }
 // MetalFX upscaled at the last present: the menu leaves out the launcher's hint for the row
@@ -2272,7 +2273,10 @@ void front_run(void (*guest)(void)) {
         if (stream_headless) {
             static guest_arg ga; ga.fn = guest;
             pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64u << 20);
-            pthread_t th; if (pthread_create(&th, &a, guest_tramp, &ga)) die("pthread_create guest");
+            pthread_t th;
+            int rc = pthread_create(&th, &a, guest_tramp, &ga);
+            pthread_attr_destroy(&a);
+            if (rc) die("pthread_create guest");
             CFRunLoopRun();
             return;
         }
@@ -2473,7 +2477,10 @@ void front_run(void (*guest)(void)) {
         // Guest thread: 64 MiB stack (the Switch main thread stack is specified by npdm; the host gives plenty)
         static guest_arg ga; ga.fn = guest;
         pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64u << 20);
-        pthread_t th; if (pthread_create(&th, &a, guest_tramp, &ga)) die("pthread_create guest");
+        pthread_t th;
+        int rc = pthread_create(&th, &a, guest_tramp, &ga);
+        pthread_attr_destroy(&a);
+        if (rc) die("pthread_create guest");
         [NSApp run];
     }
 }
