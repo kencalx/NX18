@@ -137,7 +137,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     private val opusCodecLock = Any()
     private val pacerLock = Any()
     private val padLock = Any()
-    private val padMasks = LongArray(3) // 0 = physical keys, 1 = physical axes/hat/triggers, 2 = virtual overlay
+    private val padMasks = LongArray(4) // 0 = physical keys, 1 = physical axes/hat/triggers, 2 = virtual overlay, 3 = companion deck / turbo / shake
 
     private var videoCodec: MediaCodec? = null
     private var opusCodec: MediaCodec? = null
@@ -186,11 +186,15 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     @Volatile var rx: Int = 0
     @Volatile var ry: Int = 0
     @Volatile var touchFloats: FloatArray? = null
+    @Volatile var motionEnabled: Boolean = true
+
+    private fun recomputeButtonsLocked(): Long =
+        padMasks[0] or padMasks[1] or padMasks[2] or padMasks[3]
 
     fun updatePhysicalKey(bit: Long, down: Boolean): Long {
         synchronized(padLock) {
             padMasks[0] = if (down) padMasks[0] or bit else padMasks[0] and bit.inv()
-            buttonsMask = padMasks[0] or padMasks[1] or padMasks[2]
+            buttonsMask = recomputeButtonsLocked()
             return padMasks[0]
         }
     }
@@ -198,7 +202,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     fun clearPhysicalKeyBits(bits: Long) {
         synchronized(padLock) {
             padMasks[0] = padMasks[0] and bits.inv()
-            buttonsMask = padMasks[0] or padMasks[1] or padMasks[2]
+            buttonsMask = recomputeButtonsLocked()
         }
     }
 
@@ -209,14 +213,40 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         ry = newRy
         synchronized(padLock) {
             padMasks[1] = motionMask
-            buttonsMask = padMasks[0] or padMasks[1] or padMasks[2]
+            buttonsMask = recomputeButtonsLocked()
         }
     }
 
     fun updateOverlayButton(bit: Long, down: Boolean) {
         synchronized(padLock) {
             padMasks[2] = if (down) padMasks[2] or bit else padMasks[2] and bit.inv()
-            buttonsMask = padMasks[0] or padMasks[1] or padMasks[2]
+            buttonsMask = recomputeButtonsLocked()
+        }
+    }
+
+    fun updateCompanionButton(bit: Long, down: Boolean) {
+        synchronized(padLock) {
+            padMasks[3] = if (down) padMasks[3] or bit else padMasks[3] and bit.inv()
+            buttonsMask = recomputeButtonsLocked()
+        }
+    }
+
+    fun clearCompanionButtons() {
+        synchronized(padLock) {
+            padMasks[3] = 0L
+            buttonsMask = recomputeButtonsLocked()
+        }
+    }
+
+    fun requestKeyframe() {
+        try {
+            RayBridge.requestStreamIdr()
+        } catch (_: Throwable) {}
+    }
+
+    fun stopIfSurface(surface: Surface) {
+        if (activeSurface === surface) {
+            stop()
         }
     }
     @Volatile var latestStatsJson: String = "{}"
@@ -1019,7 +1049,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         while (running.get()) {
             val acc = accelSnapshot
             val gyr = gyroSnapshot
-            val motion: FloatArray? = if (acc != null || gyr != null) {
+            val motion: FloatArray? = if (motionEnabled && (acc != null || gyr != null)) {
                 motionBuf[0] = acc?.get(0) ?: 0f
                 motionBuf[1] = acc?.get(1) ?: 0f
                 motionBuf[2] = acc?.get(2) ?: 0f

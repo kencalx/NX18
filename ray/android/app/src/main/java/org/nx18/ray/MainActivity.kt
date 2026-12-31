@@ -142,7 +142,7 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
-private fun copyToClipboard(context: Context, label: String, text: String) {
+internal fun copyToClipboard(context: Context, label: String, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     cm.setPrimaryClip(ClipData.newPlainText(label, text))
 }
@@ -183,7 +183,7 @@ private fun stageUriToCache(context: Context, uri: Uri, subdir: String, fallback
 }
 
 @Composable
-private fun rayTextFieldColors() = OutlinedTextFieldDefaults.colors(
+internal fun rayTextFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedTextColor = TextPrimary,
     unfocusedTextColor = TextPrimary,
     focusedContainerColor = GlassInput,
@@ -200,7 +200,9 @@ class MainActivity : androidx.activity.ComponentActivity() {
     private val pendingNxUri = mutableStateOf<Uri?>(null)
     @Volatile private var activeStreamPlayer: AndroidStreamPlayer? = null
     @Volatile private var streamHudToggle: (() -> Unit)? = null
+    @Volatile private var preGamePadNav: ((Int, Boolean) -> Unit)? = null
     private var hudComboLatched = false
+    private var preGameAxisLatched = false
 
     fun attachStreamSession(player: AndroidStreamPlayer, onToggleHud: () -> Unit) {
         hudComboLatched = false
@@ -215,6 +217,20 @@ class MainActivity : androidx.activity.ComponentActivity() {
             hudComboLatched = false
         }
     }
+
+    fun attachPreGamePadNav(handler: (Int, Boolean) -> Unit) {
+        preGameAxisLatched = false
+        preGamePadNav = handler
+    }
+
+    fun detachPreGamePadNav() {
+        preGamePadNav = null
+        preGameAxisLatched = false
+    }
+
+    internal fun dispatchSecondaryMotionEvent(ev: MotionEvent): Boolean = handleMotionEvent(ev)
+
+    internal fun dispatchSecondaryKeyEvent(event: KeyEvent): Boolean = handleKeyEvent(event)
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)
@@ -263,11 +279,10 @@ class MainActivity : androidx.activity.ComponentActivity() {
         }
     }
 
-    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+    private fun handleMotionEvent(ev: MotionEvent): Boolean {
         val player = activeStreamPlayer
+        val isPad = isGamepadMotionEvent(ev)
         if (player != null) {
-            val isPad = (ev.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
-                (ev.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
             if (isPad && ev.action == MotionEvent.ACTION_MOVE) {
                 fun applyDeadzone(v: Float): Int {
                     return if (abs(v) < 0.08f) 0 else (v.coerceIn(-1f, 1f) * 32767f).toInt()
@@ -298,11 +313,38 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 player.updatePhysicalMotion(newLx, newLy, newRx, newRy, mask)
                 return true
             }
+        } else if (isPad && ev.action == MotionEvent.ACTION_MOVE) {
+            val nav = preGamePadNav
+            if (nav != null) {
+                val hatX = ev.getAxisValue(MotionEvent.AXIS_HAT_X)
+                val stickX = ev.getAxisValue(MotionEvent.AXIS_X)
+                val axisX = if (abs(hatX) > 0.5f) hatX else stickX
+                if (axisX < -0.55f) {
+                    if (!preGameAxisLatched) {
+                        preGameAxisLatched = true
+                        nav(-1, false)
+                    }
+                    return true
+                } else if (axisX > 0.55f) {
+                    if (!preGameAxisLatched) {
+                        preGameAxisLatched = true
+                        nav(1, false)
+                    }
+                    return true
+                } else if (abs(axisX) < 0.25f) {
+                    preGameAxisLatched = false
+                }
+            }
         }
+        return false
+    }
+
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (handleMotionEvent(ev)) return true
         return super.dispatchGenericMotionEvent(ev)
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    private fun handleKeyEvent(event: KeyEvent): Boolean {
         val player = activeStreamPlayer
         if (player != null) {
             if (event.keyCode == KeyEvent.KEYCODE_BUTTON_MODE) {
@@ -350,13 +392,37 @@ class MainActivity : androidx.activity.ComponentActivity() {
                 }
                 return true
             }
+        } else if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && isGamepadKeyEvent(event)) {
+            val nav = preGamePadNav
+            if (nav != null) {
+                when (event.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_UP -> {
+                        nav(-1, false)
+                        return true
+                    }
+                    KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        nav(1, false)
+                        return true
+                    }
+                    KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_START -> {
+                        nav(0, true)
+                        return true
+                    }
+                }
+            }
         }
+        return false
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (handleKeyEvent(event)) return true
         return super.dispatchKeyEvent(event)
     }
 
     override fun onDestroy() {
         activeStreamPlayer = null
         streamHudToggle = null
+        preGamePadNav = null
         stopStreamSessionSerialized()
         super.onDestroy()
     }
@@ -370,7 +436,26 @@ fun RayRootScreen(
     onNxUriConsumed: () -> Unit
 ) {
     val context = LocalContext.current
+    val activity = context.findActivity() as? MainActivity
     val prefs = remember(context) { RayPrefs(context) }
+    val secondaryDisplay = rememberSecondaryDisplay(activity)
+    var dualScreenEnabled by remember { mutableStateOf(prefs.dualScreenEnabled) }
+    var swapDualScreens by remember { mutableStateOf(prefs.swapDualScreens) }
+    var blackoutActive by remember { mutableStateOf(false) }
+    val dualLibraryState = remember { DualScreenLibraryState() }
+    val dualActive = dualScreenEnabled && secondaryDisplay != null && activity != null
+
+    val swapScreens: () -> Unit = {
+        val next = !swapDualScreens
+        swapDualScreens = next
+        prefs.swapDualScreens = next
+    }
+    val setDualScreenEnabled: (Boolean) -> Unit = { enabled ->
+        dualScreenEnabled = enabled
+        prefs.dualScreenEnabled = enabled
+        if (!enabled) blackoutActive = false
+    }
+
     var selectedTab by remember {
         mutableStateOf(
             if (friendLink != null) RayTab.Friends
@@ -402,218 +487,318 @@ fun RayRootScreen(
     LaunchedEffect(activeStream) {
         if (activeStream != null) {
             streamSessionActive.set(true)
+        } else {
+            blackoutActive = false
         }
     }
 
     val closeStream = {
+        blackoutActive = false
         activeStream = null
         stopStreamSessionSerialized()
     }
 
     if (activeStream != null) {
+        val session = activeStream!!
+        val streamPlayer = remember(session) { AndroidStreamPlayer(context) }
+        LaunchedEffect(streamPlayer) {
+            streamPlayer.motionEnabled = prefs.gyroAimEnabled
+        }
+        DisposableEffect(streamPlayer) {
+            onDispose { streamPlayer.stop() }
+        }
         BackHandler(enabled = true) { closeStream() }
-        FullScreenStreamView(
-            session = activeStream!!,
-            prefs = prefs,
-            onClose = closeStream
-        )
+
+        if (dualActive && secondaryDisplay != null && activity != null) {
+            val streamContent: @Composable () -> Unit = {
+                FullScreenStreamView(
+                    session = session,
+                    prefs = prefs,
+                    player = streamPlayer,
+                    dualCompanionActive = true,
+                    onClose = closeStream
+                )
+            }
+            val deckContent: @Composable () -> Unit = {
+                DualScreenStreamDeck(
+                    hostContext = context,
+                    player = streamPlayer,
+                    session = session,
+                    prefs = prefs,
+                    onSwapScreens = swapScreens,
+                    onBlackoutChanged = { blackoutActive = it },
+                    onClose = closeStream
+                )
+            }
+            if (swapDualScreens) deckContent() else streamContent()
+            RaySecondaryPresentationHost(
+                activity = activity,
+                display = secondaryDisplay,
+                blackout = !swapDualScreens && blackoutActive
+            ) {
+                if (swapDualScreens) streamContent() else deckContent()
+            }
+        } else {
+            FullScreenStreamView(
+                session = session,
+                prefs = prefs,
+                player = streamPlayer,
+                dualCompanionActive = false,
+                onClose = closeStream
+            )
+        }
         return
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val isWide = maxWidth >= 640.dp
-        if (isWide) {
-            Row(modifier = Modifier.fillMaxSize()) {
-                // Split-rail frosted sidebar for tablets, foldables, and landscape handhelds
-                Column(
-                    modifier = Modifier
-                        .width(216.dp)
-                        .fillMaxHeight()
-                        .background(GlassSidebar)
-                        .border(BorderStroke(1.dp, BorderSubtle))
-                        .windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start))
-                        .padding(horizontal = 14.dp, vertical = 16.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
-                    ) {
-                        Image(
-                            painter = painterResource(id = R.drawable.ic_ray_emblem),
-                            contentDescription = "NX18 Ray Emblem",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.size(38.dp)
-                        )
-                        Image(
-                            painter = painterResource(id = R.drawable.ic_ray_title_logo),
-                            contentDescription = "NX18 Ray",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.height(42.dp)
-                        )
-                    }
-                    Spacer(Modifier.height(18.dp))
-                    Text(
-                        text = "COMPANION",
-                        color = TextMuted,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.1.sp,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        RayTab.entries.forEach { tab ->
-                            val isSelected = selectedTab == tab
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(if (isSelected) RayCyan.copy(alpha = 0.16f) else Color.Transparent)
-                                    .then(
-                                        if (isSelected) {
-                                            Modifier.border(1.dp, RayCyan.copy(alpha = 0.42f), RoundedCornerShape(12.dp))
-                                        } else {
-                                            Modifier
-                                        }
-                                    )
-                                    .clickable { selectedTab = tab }
-                                    .padding(horizontal = 12.dp, vertical = 11.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                RayNavIcon(
-                                    tab = tab,
-                                    tint = if (isSelected) RayCyan else TextMuted,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Text(
-                                    text = tab.label,
-                                    color = if (isSelected) TextPrimary else TextSecondary,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                    fontSize = 14.sp
-                                )
-                            }
-                        }
-                    }
-                    Spacer(Modifier.weight(1f))
-                    StatusPill(
-                        label = "HW $hwCodec",
-                        accent = RayCyan,
-                        modifier = Modifier.padding(horizontal = 4.dp)
-                    )
-                }
-
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical + WindowInsetsSides.End))
-                ) {
-                    RayTabContent(
-                        tab = selectedTab,
-                        context = context,
-                        prefs = prefs,
-                        currentFriendLink = currentFriendLink,
-                        currentNxUri = currentNxUri,
-                        onNxHandled = { currentNxUri = null },
-                        onStreamStarted = { activeStream = it }
-                    )
-                }
+    DisposableEffect(activity, dualActive, selectedTab) {
+        if (activity != null && dualActive && selectedTab == RayTab.Stream) {
+            activity.attachPreGamePadNav { delta, launch ->
+                if (launch) dualLibraryState.launchHighlighted()
+                else if (delta != 0) dualLibraryState.cycleHighlight(delta)
             }
         } else {
-            Scaffold(
-                containerColor = Color.Transparent,
-                topBar = {
-                    Surface(
-                        color = GlassBar,
-                        border = BorderStroke(1.dp, BorderSubtle),
-                        tonalElevation = 0.dp
+            activity?.detachPreGamePadNav()
+        }
+        onDispose { activity?.detachPreGamePadNav() }
+    }
+
+    val consoleShell: @Composable () -> Unit = {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val isWide = maxWidth >= 640.dp
+            if (isWide) {
+                Row(modifier = Modifier.fillMaxSize()) {
+                    // Split-rail frosted sidebar for tablets, foldables, and landscape handhelds
+                    Column(
+                        modifier = Modifier
+                            .width(216.dp)
+                            .fillMaxHeight()
+                            .background(GlassSidebar)
+                            .border(BorderStroke(1.dp, BorderSubtle))
+                            .windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start))
+                            .padding(horizontal = 14.dp, vertical = 16.dp)
                     ) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .windowInsetsPadding(WindowInsets.statusBars)
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
                         ) {
                             Image(
                                 painter = painterResource(id = R.drawable.ic_ray_emblem),
                                 contentDescription = "NX18 Ray Emblem",
                                 contentScale = ContentScale.Fit,
-                                modifier = Modifier.size(34.dp)
+                                modifier = Modifier.size(38.dp)
                             )
-                            Spacer(Modifier.width(10.dp))
                             Image(
                                 painter = painterResource(id = R.drawable.ic_ray_title_logo),
                                 contentDescription = "NX18 Ray",
                                 contentScale = ContentScale.Fit,
-                                modifier = Modifier.height(34.dp)
-                            )
-                            Spacer(Modifier.weight(1f))
-                            StatusPill(
-                                label = "HW $hwCodec",
-                                accent = RayCyan
+                                modifier = Modifier.height(42.dp)
                             )
                         }
-                    }
-                },
-                bottomBar = {
-                    Surface(
-                        color = GlassBar,
-                        border = BorderStroke(1.dp, BorderSubtle),
-                        tonalElevation = 0.dp
-                    ) {
-                        NavigationBar(
-                            containerColor = Color.Transparent,
-                            tonalElevation = 0.dp,
-                            windowInsets = WindowInsets.navigationBars
-                        ) {
+                        Spacer(Modifier.height(18.dp))
+                        Text(
+                            text = "COMPANION",
+                            color = TextMuted,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.1.sp,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             RayTab.entries.forEach { tab ->
                                 val isSelected = selectedTab == tab
-                                NavigationBarItem(
-                                    selected = isSelected,
-                                    onClick = { selectedTab = tab },
-                                    icon = {
-                                        RayNavIcon(
-                                            tab = tab,
-                                            tint = if (isSelected) RayCyan else TextMuted,
-                                            modifier = Modifier.size(22.dp)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (isSelected) RayCyan.copy(alpha = 0.16f) else Color.Transparent)
+                                        .then(
+                                            if (isSelected) {
+                                                Modifier.border(1.dp, RayCyan.copy(alpha = 0.42f), RoundedCornerShape(12.dp))
+                                            } else {
+                                                Modifier
+                                            }
                                         )
-                                    },
-                                    label = {
-                                        Text(
-                                            tab.label,
-                                            fontSize = 11.sp,
-                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                                        )
-                                    },
-                                    colors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = RayCyan,
-                                        selectedTextColor = TextPrimary,
-                                        unselectedIconColor = TextMuted,
-                                        unselectedTextColor = TextMuted,
-                                        indicatorColor = RayCyan.copy(alpha = 0.16f)
+                                        .clickable { selectedTab = tab }
+                                        .padding(horizontal = 12.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    RayNavIcon(
+                                        tab = tab,
+                                        tint = if (isSelected) RayCyan else TextMuted,
+                                        modifier = Modifier.size(20.dp)
                                     )
+                                    Text(
+                                        text = tab.label,
+                                        color = if (isSelected) TextPrimary else TextSecondary,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        fontSize = 14.sp
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(Modifier.weight(1f))
+                        StatusPill(
+                            label = "HW $hwCodec",
+                            accent = RayCyan,
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical + WindowInsetsSides.End))
+                    ) {
+                        RayTabContent(
+                            tab = selectedTab,
+                            context = context,
+                            prefs = prefs,
+                            currentFriendLink = currentFriendLink,
+                            currentNxUri = currentNxUri,
+                            dualActive = dualActive,
+                            dualLibraryState = dualLibraryState,
+                            secondaryDisplayConnected = secondaryDisplay != null,
+                            dualScreenEnabled = dualScreenEnabled,
+                            swapDualScreens = swapDualScreens,
+                            onDualScreenEnabledChange = setDualScreenEnabled,
+                            onSwapDualScreensChange = swapScreens,
+                            onNxHandled = { currentNxUri = null },
+                            onStreamStarted = { activeStream = it }
+                        )
+                    }
+                }
+            } else {
+                Scaffold(
+                    containerColor = Color.Transparent,
+                    topBar = {
+                        Surface(
+                            color = GlassBar,
+                            border = BorderStroke(1.dp, BorderSubtle),
+                            tonalElevation = 0.dp
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .windowInsetsPadding(WindowInsets.statusBars)
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Image(
+                                    painter = painterResource(id = R.drawable.ic_ray_emblem),
+                                    contentDescription = "NX18 Ray Emblem",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Image(
+                                    painter = painterResource(id = R.drawable.ic_ray_title_logo),
+                                    contentDescription = "NX18 Ray",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.height(34.dp)
+                                )
+                                Spacer(Modifier.weight(1f))
+                                StatusPill(
+                                    label = "HW $hwCodec",
+                                    accent = RayCyan
                                 )
                             }
                         }
+                    },
+                    bottomBar = {
+                        Surface(
+                            color = GlassBar,
+                            border = BorderStroke(1.dp, BorderSubtle),
+                            tonalElevation = 0.dp
+                        ) {
+                            NavigationBar(
+                                containerColor = Color.Transparent,
+                                tonalElevation = 0.dp,
+                                windowInsets = WindowInsets.navigationBars
+                            ) {
+                                RayTab.entries.forEach { tab ->
+                                    val isSelected = selectedTab == tab
+                                    NavigationBarItem(
+                                        selected = isSelected,
+                                        onClick = { selectedTab = tab },
+                                        icon = {
+                                            RayNavIcon(
+                                                tab = tab,
+                                                tint = if (isSelected) RayCyan else TextMuted,
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                        },
+                                        label = {
+                                            Text(
+                                                tab.label,
+                                                fontSize = 11.sp,
+                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                            )
+                                        },
+                                        colors = NavigationBarItemDefaults.colors(
+                                            selectedIconColor = RayCyan,
+                                            selectedTextColor = TextPrimary,
+                                            unselectedIconColor = TextMuted,
+                                            unselectedTextColor = TextMuted,
+                                            indicatorColor = RayCyan.copy(alpha = 0.16f)
+                                        )
+                                    )
+                                }
+                            }
+                        }
                     }
-                }
-            ) { inner ->
-                Box(modifier = Modifier.fillMaxSize().padding(inner)) {
-                    RayTabContent(
-                        tab = selectedTab,
-                        context = context,
-                        prefs = prefs,
-                        currentFriendLink = currentFriendLink,
-                        currentNxUri = currentNxUri,
-                        onNxHandled = { currentNxUri = null },
-                        onStreamStarted = { activeStream = it }
-                    )
+                ) { inner ->
+                    Box(modifier = Modifier.fillMaxSize().padding(inner)) {
+                        RayTabContent(
+                            tab = selectedTab,
+                            context = context,
+                            prefs = prefs,
+                            currentFriendLink = currentFriendLink,
+                            currentNxUri = currentNxUri,
+                            dualActive = dualActive,
+                            dualLibraryState = dualLibraryState,
+                            secondaryDisplayConnected = secondaryDisplay != null,
+                            dualScreenEnabled = dualScreenEnabled,
+                            swapDualScreens = swapDualScreens,
+                            onDualScreenEnabledChange = setDualScreenEnabled,
+                            onSwapDualScreensChange = swapScreens,
+                            onNxHandled = { currentNxUri = null },
+                            onStreamStarted = { activeStream = it }
+                        )
+                    }
                 }
             }
         }
+    }
+
+    if (dualActive && secondaryDisplay != null && activity != null) {
+        val heroShowcase: @Composable () -> Unit = {
+            DualScreenHeroShowcase(
+                state = dualLibraryState,
+                hwCodec = hwCodec,
+                onSwapScreens = swapScreens,
+                onDisableDualScreen = { setDualScreenEnabled(false) }
+            )
+        }
+        val wrappedShell: @Composable () -> Unit = {
+            Box(modifier = Modifier.fillMaxSize()) {
+                RayAmbientBackdrop()
+                consoleShell()
+            }
+        }
+        if (swapDualScreens) wrappedShell() else heroShowcase()
+        RaySecondaryPresentationHost(
+            activity = activity,
+            display = secondaryDisplay,
+            blackout = false
+        ) {
+            if (swapDualScreens) heroShowcase() else wrappedShell()
+        }
+    } else {
+        consoleShell()
     }
 }
 
@@ -624,12 +809,21 @@ private fun RayTabContent(
     prefs: RayPrefs,
     currentFriendLink: String?,
     currentNxUri: Uri?,
+    dualActive: Boolean,
+    dualLibraryState: DualScreenLibraryState,
+    secondaryDisplayConnected: Boolean,
+    dualScreenEnabled: Boolean,
+    swapDualScreens: Boolean,
+    onDualScreenEnabledChange: (Boolean) -> Unit,
+    onSwapDualScreensChange: () -> Unit,
     onNxHandled: () -> Unit,
     onStreamStarted: (JSONObject) -> Unit
 ) {
     when (tab) {
         RayTab.Stream -> StreamHubScreen(
             prefs = prefs,
+            dualActive = dualActive,
+            dualLibraryState = dualLibraryState,
             onStreamStarted = onStreamStarted
         )
         RayTab.Carts -> CartsToolsScreen(
@@ -641,7 +835,15 @@ private fun RayTabContent(
             context = context,
             initialFriendLink = currentFriendLink
         )
-        RayTab.Settings -> SettingsScreen(context = context, prefs = prefs)
+        RayTab.Settings -> SettingsScreen(
+            context = context,
+            prefs = prefs,
+            secondaryDisplayConnected = secondaryDisplayConnected,
+            dualScreenEnabled = dualScreenEnabled,
+            swapDualScreens = swapDualScreens,
+            onDualScreenEnabledChange = onDualScreenEnabledChange,
+            onSwapDualScreensChange = onSwapDualScreensChange
+        )
     }
 }
 
@@ -650,6 +852,8 @@ private enum class StreamSubMode { Library, Party }
 @Composable
 private fun StreamHubScreen(
     prefs: RayPrefs,
+    dualActive: Boolean,
+    dualLibraryState: DualScreenLibraryState,
     onStreamStarted: (JSONObject) -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -710,6 +914,75 @@ private fun StreamHubScreen(
             it.optString("title").lowercase().contains(q) ||
                 it.optString("title_id").lowercase().contains(q)
         }
+    }
+
+    val launchGame: (JSONObject) -> Unit = { game ->
+        val tid = game.optString("title_id")
+        busy = true
+        statusMsg = null
+        scope.launch {
+            val codec = prefs.resolveCodec()
+            val res = withContext(Dispatchers.IO) {
+                JSONObject(
+                    startStreamSessionSerialized {
+                        RayBridge.startStreamSession(
+                            tid,
+                            prefs.resWidth,
+                            prefs.resHeight,
+                            prefs.fps,
+                            prefs.bitrateKbps,
+                            codec,
+                            if (prefs.effectiveHdr()) 1 else 0,
+                            if (prefs.muteMac) 1 else 0
+                        )
+                    }
+                )
+            }
+            busy = false
+            if (res.optBoolean("ok")) {
+                onStreamStarted(res.getJSONObject("data"))
+            } else {
+                statusIsError = true
+                statusMsg = res.optString("error")
+            }
+        }
+    }
+
+    val resolvedCodecUpper = remember(selectedCodec) {
+        (if (selectedCodec == "auto") AndroidCodecProbe.preferredCodec() else selectedCodec).uppercase()
+    }
+    val effectiveHdr = hdrEnabled && resolvedCodecUpper != "H264"
+
+    LaunchedEffect(
+        macStatus,
+        filteredGames,
+        busy,
+        selectedCodec,
+        hdrEnabled,
+        prefs.resHeight,
+        prefs.fps,
+        prefs.bitrateKbps
+    ) {
+        dualLibraryState.paired = macStatus.optBoolean("paired")
+        dualLibraryState.macName = macStatus.optString("mac_name", "Mac Beam")
+        dualLibraryState.usingRemote = macStatus.optBoolean("using_remote")
+        dualLibraryState.games = filteredGames
+        dualLibraryState.busy = busy
+        dualLibraryState.resHeight = prefs.resHeight
+        dualLibraryState.fps = prefs.fps
+        dualLibraryState.bitrateKbps = prefs.bitrateKbps
+        dualLibraryState.codecLabel = resolvedCodecUpper
+        dualLibraryState.hdrActive = effectiveHdr
+        if (filteredGames.isNotEmpty()) {
+            val curId = dualLibraryState.highlightedTitleId
+            if (curId.isNullOrBlank() || filteredGames.none { it.optString("title_id") == curId }) {
+                dualLibraryState.highlightedTitleId = filteredGames.first().optString("title_id")
+            }
+        }
+    }
+
+    SideEffect {
+        dualLibraryState.onLaunchGame = launchGame
     }
 
     Column(
@@ -1046,40 +1319,20 @@ private fun StreamHubScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     items(filteredGames, key = { it.optString("title_id") }) { game ->
+                        val tid = game.optString("title_id")
+                        val isHighlighted = dualActive && (
+                            dualLibraryState.highlightedTitleId == tid ||
+                                (dualLibraryState.highlightedTitleId == null && filteredGames.firstOrNull()?.optString("title_id") == tid)
+                            )
                         UniformGameCard(
                             game = game,
                             fps = prefs.fps,
                             busy = busy,
+                            isHighlighted = isHighlighted,
+                            onSelect = { dualLibraryState.highlightedTitleId = tid },
                             onPlay = {
-                                val tid = game.optString("title_id")
-                                busy = true
-                                statusMsg = null
-                                scope.launch {
-                                    val codec = prefs.resolveCodec()
-                                    val res = withContext(Dispatchers.IO) {
-                                        JSONObject(
-                                            startStreamSessionSerialized {
-                                                RayBridge.startStreamSession(
-                                                    tid,
-                                                    prefs.resWidth,
-                                                    prefs.resHeight,
-                                                    prefs.fps,
-                                                    prefs.bitrateKbps,
-                                                    codec,
-                                                    if (prefs.effectiveHdr()) 1 else 0,
-                                                    if (prefs.muteMac) 1 else 0
-                                                )
-                                            }
-                                        )
-                                    }
-                                    busy = false
-                                    if (res.optBoolean("ok")) {
-                                        onStreamStarted(res.getJSONObject("data"))
-                                    } else {
-                                        statusIsError = true
-                                        statusMsg = res.optString("error")
-                                    }
-                                }
+                                dualLibraryState.highlightedTitleId = tid
+                                launchGame(game)
                             }
                         )
                     }
@@ -1094,6 +1347,8 @@ private fun UniformGameCard(
     game: JSONObject,
     fps: Int,
     busy: Boolean,
+    isHighlighted: Boolean = false,
+    onSelect: (() -> Unit)? = null,
     onPlay: () -> Unit
 ) {
     val titleId = remember(game) { game.optString("title_id") }
@@ -1115,7 +1370,21 @@ private fun UniformGameCard(
     GlassCard(
         modifier = Modifier
             .fillMaxWidth()
-            .height(248.dp),
+            .height(248.dp)
+            .then(
+                if (isHighlighted) {
+                    Modifier.border(2.dp, RayCyan.copy(alpha = 0.85f), RoundedCornerShape(16.dp))
+                } else {
+                    Modifier
+                }
+            )
+            .then(
+                if (onSelect != null) {
+                    Modifier.clickable { onSelect() }
+                } else {
+                    Modifier
+                }
+            ),
         cornerRadius = 16.dp,
         contentPadding = PaddingValues(0.dp)
     ) {
@@ -1255,18 +1524,19 @@ private fun UniformGameCard(
 private fun FullScreenStreamView(
     session: JSONObject,
     prefs: RayPrefs,
+    player: AndroidStreamPlayer,
+    dualCompanionActive: Boolean,
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
     val view = LocalView.current
-    val player = remember { AndroidStreamPlayer(context) }
 
     val initialW = remember(session) { session.optInt("width", 1920).coerceAtLeast(16) }
     val initialH = remember(session) { session.optInt("height", 1080).coerceAtLeast(16) }
     val sessionHdr = remember(session) { session.optBoolean("hdr", false) }
     val allowHdr = remember(prefs.hdr10) { prefs.hdr10 }
     var activeHdr by remember(sessionHdr) { mutableStateOf(sessionHdr) }
-    var showPad by remember { mutableStateOf(prefs.autoShowPad) }
+    var showPad by remember(dualCompanionActive) { mutableStateOf(if (dualCompanionActive) false else prefs.autoShowPad) }
     var hudVisible by remember { mutableStateOf(false) }
 
     val assignedPlayer = remember(session) { session.optInt("assigned_player", 0) }
@@ -1330,7 +1600,6 @@ private fun FullScreenStreamView(
         onDispose {
             player.onHdrStateChanged = null
             activity?.detachStreamSession(player)
-            player.stop()
             if (Build.VERSION.SDK_INT >= 26) {
                 window?.colorMode = ActivityInfo.COLOR_MODE_DEFAULT
             }
@@ -1382,7 +1651,7 @@ private fun FullScreenStreamView(
                             )
                         }
                         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
-                        override fun surfaceDestroyed(holder: SurfaceHolder) { player.stop() }
+                        override fun surfaceDestroyed(holder: SurfaceHolder) { player.stopIfSurface(holder.surface) }
                     })
                     val rootLoc = IntArray(2)
                     setOnTouchListener { v, ev ->
@@ -2619,7 +2888,15 @@ private fun FriendsProfileScreen(
 }
 
 @Composable
-private fun SettingsScreen(context: Context, prefs: RayPrefs) {
+private fun SettingsScreen(
+    context: Context,
+    prefs: RayPrefs,
+    secondaryDisplayConnected: Boolean,
+    dualScreenEnabled: Boolean,
+    swapDualScreens: Boolean,
+    onDualScreenEnabledChange: (Boolean) -> Unit,
+    onSwapDualScreensChange: () -> Unit
+) {
     val scope = rememberCoroutineScope()
     val hasAv1 = remember { AndroidCodecProbe.hasHardwareDecoder(MediaFormat.MIMETYPE_VIDEO_AV1) }
     val hasHevc = remember { AndroidCodecProbe.hasHardwareDecoder(MediaFormat.MIMETYPE_VIDEO_HEVC) }
@@ -2634,6 +2911,7 @@ private fun SettingsScreen(context: Context, prefs: RayPrefs) {
     var hdr10 by remember { mutableStateOf(prefs.hdr10) }
     var muteMac by remember { mutableStateOf(prefs.muteMac) }
     var autoShowPad by remember { mutableStateOf(prefs.autoShowPad) }
+    var gyroAimEnabled by remember { mutableStateOf(prefs.gyroAimEnabled) }
     var statusText by remember { mutableStateOf<String?>(null) }
 
     LazyColumn(
@@ -2752,6 +3030,57 @@ private fun SettingsScreen(context: Context, prefs: RayPrefs) {
                         "Hidden during gameplay — double-tap the top edge of the screen or press L3 + R3 (or − and +) on your controller to show or hide.",
                         color = TextMuted,
                         fontSize = 11.sp
+                    )
+                }
+            }
+        }
+
+        item {
+            GlassCard {
+                SectionHeader(
+                    title = "Dual-Screen Handheld (AYN Thor)",
+                    subtitle = "Projects a 3DS-style hero showcase and 5-tab in-game Companion Deck onto a second display.",
+                    trailing = {
+                        StatusPill(
+                            label = if (secondaryDisplayConnected) "2nd Display Ready" else "Single Display",
+                            accent = if (secondaryDisplayConnected) RayEmerald else TextMuted
+                        )
+                    }
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Dual-Screen Console Mode", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text("Automatically uses the secondary touchscreen when detected", color = TextMuted, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = dualScreenEnabled,
+                        onCheckedChange = onDualScreenEnabledChange,
+                        colors = SwitchDefaults.colors(checkedTrackColor = RayCyan, checkedThumbColor = Color(0xFF06101B))
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Swap Top & Bottom Screens", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text("Use if your handheld enumerates the lower screen as primary", color = TextMuted, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = swapDualScreens,
+                        onCheckedChange = { if (it != swapDualScreens) onSwapDualScreensChange() },
+                        colors = SwitchDefaults.colors(checkedTrackColor = RayIndigo, checkedThumbColor = Color.White)
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Gyro Aim Forwarding", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text("Forward handheld accelerometer & gyroscope data during streams", color = TextMuted, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = gyroAimEnabled,
+                        onCheckedChange = { gyroAimEnabled = it; prefs.gyroAimEnabled = it },
+                        colors = SwitchDefaults.colors(checkedTrackColor = RayCyan, checkedThumbColor = Color(0xFF06101B))
                     )
                 }
             }

@@ -215,6 +215,22 @@ class RayPrefs(context: Context) {
         get() = sp.getBoolean("auto_show_pad", false)
         set(v) { sp.edit().putBoolean("auto_show_pad", v).apply() }
 
+    var dualScreenEnabled: Boolean
+        get() = sp.getBoolean("dual_screen_enabled", true)
+        set(v) { sp.edit().putBoolean("dual_screen_enabled", v).apply() }
+
+    var swapDualScreens: Boolean
+        get() = sp.getBoolean("swap_dual_screens", false)
+        set(v) { sp.edit().putBoolean("swap_dual_screens", v).apply() }
+
+    var trackpadRelativeMode: Boolean
+        get() = sp.getBoolean("trackpad_relative_mode", false)
+        set(v) { sp.edit().putBoolean("trackpad_relative_mode", v).apply() }
+
+    var gyroAimEnabled: Boolean
+        get() = sp.getBoolean("gyro_aim_enabled", true)
+        set(v) { sp.edit().putBoolean("gyro_aim_enabled", v).apply() }
+
     var lastMacHost: String
         get() = sp.getString("last_mac_host", "") ?: ""
         set(v) { sp.edit().putString("last_mac_host", v).apply() }
