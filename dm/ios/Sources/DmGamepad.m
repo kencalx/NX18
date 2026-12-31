@@ -55,11 +55,11 @@ enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_GAME, C_COMBO };   // which
 enum { S_RING = B_N, S_KNOB, S_COMBO, S_N = S_COMBO + TL_COMBOS };   // the pictures of the controls drawn into the game's frame: one per key, then the left stick's ring and knob, then the combo buttons (touchAtlas)
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t g_touch_btn, g_shake_btn;
+static uint64_t g_touch_btn, g_shake_btn, g_duo_btn;
 static int32_t g_touch_lx, g_touch_ly, g_touch_rx, g_touch_ry;
 static void publish(void) {   // the touch gamepad and the shake; the host ORs them with player 1's controller and takes whichever stick is deflected more (hle_hid.c)
     pthread_mutex_lock(&g_mu);
-    dm_input_set(g_touch_btn | g_shake_btn, g_touch_lx, g_touch_ly, g_touch_rx, g_touch_ry);
+    dm_input_set(g_touch_btn | g_shake_btn | g_duo_btn, g_touch_lx, g_touch_ly, g_touch_rx, g_touch_ry);
     pthread_mutex_unlock(&g_mu);
 }
 
@@ -1886,7 +1886,59 @@ void dm_gamepad_active(void) { dispatch_async(dispatch_get_main_queue(), ^{ for 
 void dm_gamepad_reset(void) {   // On resign active: release everything (a key held while switching away and released in background gets no "release")
     dispatch_async(dispatch_get_main_queue(), ^{ [g_view reset]; sensors_active(NO); g_s2_off = 1; dm_switch2_active(0); });
     for (int p = 0; p < DM_PLAYERS; p++) { int s2 = 0; for (s2_pad *d = dm_switch2_pads(); d; d = d->next) if (s2pad_player(d) == p) s2 = 1; if (s2) dm_pad_set_player(p, 0, 0, 0, 0, 0); }
-    pthread_mutex_lock(&g_mu); g_shake_btn = 0; pthread_mutex_unlock(&g_mu); publish();
+    pthread_mutex_lock(&g_mu); g_shake_btn = 0; g_duo_btn = 0; pthread_mutex_unlock(&g_mu); publish();
     if (g_merge) dm_pad_set(0, 0, 0, 0, 0);
     else for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) dm_pad_set_player(p, 0, 0, 0, 0, 0);
+}
+
+static BOOL g_duo_nm_active = NO;
+static CGPoint g_duo_nm_last = {0, 0};
+
+void dm_duo_shake_set(bool on) {
+    pthread_mutex_lock(&g_mu);
+    if (on) g_duo_btn |= DM_BTN_SHAKE;
+    else g_duo_btn &= ~DM_BTN_SHAKE;
+    pthread_mutex_unlock(&g_mu);
+    publish();
+}
+
+void dm_duo_turbo_mask_set(uint64_t mask) {
+    pthread_mutex_lock(&g_mu);
+    g_duo_btn = (g_duo_btn & DM_BTN_SHAKE) | (mask & ~DM_BTN_SHAKE);
+    pthread_mutex_unlock(&g_mu);
+    publish();
+}
+
+void dm_duo_touch_set(const float *pts, int count) {
+    if (!pts || count <= 0) {
+        dm_touch_set(NULL, 0);
+        if (g_duo_nm_active) {
+            g_duo_nm_active = NO;
+            if (dm_joy_mouse_wanted() && !dm_joy_mouse_physical_active()) {
+                dm_host_mouse(0.f, 0.f, 0.f, 0.f, 0, 0, 0, DM_HOST_MOUSE_FLAG_RESET);
+            }
+        }
+        return;
+    }
+    int n = count > 4 ? 4 : count;
+    dm_touch t[4];
+    for (int i = 0; i < n; i++) {
+        float tid = pts[i * 3 + 0];
+        float nx = pts[i * 3 + 1];
+        float ny = pts[i * 3 + 2];
+        if (nx < 0.f) nx = 0.f; else if (nx > 0.999f) nx = 0.999f;
+        if (ny < 0.f) ny = 0.f; else if (ny > 0.999f) ny = 0.999f;
+        t[i] = (dm_touch){(uint32_t)(tid >= 0.f ? tid : 0.f), nx, ny};
+    }
+    dm_touch_set(t, n);
+    if (dm_joy_mouse_wanted() && !dm_joy_mouse_physical_active()) {
+        CGPoint p = CGPointMake(t[0].x, t[0].y);
+        uint32_t btn = n >= 2 ? DM_HOST_MOUSE_RIGHT : DM_HOST_MOUSE_LEFT;
+        float dx = g_duo_nm_active ? (float)((p.x - g_duo_nm_last.x) * 1280.0) : 0.f;
+        float dy = g_duo_nm_active ? (float)((p.y - g_duo_nm_last.y) * 720.0) : 0.f;
+        uint32_t flags = DM_HOST_MOUSE_FLAG_ABS | DM_HOST_MOUSE_FLAG_SURFACE | (g_duo_nm_active ? DM_HOST_MOUSE_FLAG_REL : 0u);
+        g_duo_nm_last = p;
+        g_duo_nm_active = YES;
+        dm_host_mouse((float)p.x, (float)p.y, dx, dy, 0, 0, btn, flags);
+    }
 }

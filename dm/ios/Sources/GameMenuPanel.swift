@@ -976,10 +976,12 @@ private let gameMenuPanelShownAtomic = Atomic<Bool>(false)
 
 @MainActor func gameMenuPanelClose() {
     guard let host = gameMenuPanel else { return }
+    let parentView = host.parent?.view
     gameMenuPanel = nil
     gameMenuPanelShownAtomic.store(false, ordering: .releasing)
     host.model.closed = true
     dm_gamepad_panel_closed()   // at once: the game has its controllers back while the panel fades (it takes no touch meanwhile)
+    parentView?.setNeedsLayout()
     host.hide()
 }
 
@@ -998,6 +1000,7 @@ public func dmGamePanelOpen(_ anchor: UnsafeMutableRawPointer) -> Bool {
         model.close = { gameMenuPanelClose() }
         gameMenuPanel = host
         gameMenuPanelShownAtomic.store(true, ordering: .releasing)
+        parent.view.setNeedsLayout()
         host.show(in: parent)
         return true
     }

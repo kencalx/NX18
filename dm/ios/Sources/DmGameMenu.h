@@ -71,6 +71,14 @@ bool dm_menu_social_copy_room_link(void);
 // 30 s Vitals benchmark trigger/readout (DmVitals.m)
 void dm_vitals_bench_start(void);
 int dm_vitals_bench_status(char *out_title, int title_cap, char *out_sub, int sub_cap);
+// iPhone Duo fold-split Companion Deck bridge (DmGamepad.m, front_ios.m, DuoCompanionDeck.swift)
+void dm_duo_touch_set(const float *pts, int count);
+void dm_duo_shake_set(bool on);
+void dm_duo_turbo_mask_set(uint64_t mask);
+void dm_duo_screenshot(void);
+bool dm_duo_companion_enabled(void);
+void dm_duo_companion_sync(void *parent_vc, double x, double y, double w, double h, bool active);
+void dm_duo_companion_teardown(void);
 #endif
 // A short note over the game (front_ios.m): an SF Symbol and one line, about 5 s, VoiceOver says it. Main thread. The low-battery note uses it (PlayRecord.swift)
 #ifdef __OBJC__

@@ -10,6 +10,8 @@ struct BeamStreamView: View {
     var onExitToOverview: (() -> Void)? = nil
 
     @State private var client = BeamStreamClient()
+    @State private var duoHinge = DuoHingeObserver()
+    @AppStorage("NX18DuoCompanionEnabled") private var duoCompanionEnabled: Bool = true
     @State private var showHUD = false
     @State private var showStats = false
     @State private var copiedJoinCode = false
@@ -22,17 +24,50 @@ struct BeamStreamView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            BeamStreamVideoSurface(
-                metalLayer: client.metalLayer,
-                targetFPS: client.targetFPS,
-                touchEnabled: client.touchModeEnabled,
-                onTouches: { client.updateTouches($0) },
-                onTapHUD: { toggleHUD(fromController: false) },
-                onPresentTick: { targetTS in
-                    client.presentTick(targetTimestamp: targetTS)
+            if duoCompanionEnabled && duoHinge.isFoldSplit {
+                GeometryReader { geo in
+                    let upperH = max(120, min(geo.size.height - 140, duoHinge.divisionRect.minY))
+                    let lowerY = max(upperH, min(geo.size.height - 120, duoHinge.divisionRect.maxY))
+                    let lowerH = max(120, geo.size.height - lowerY)
+
+                    ZStack(alignment: .topLeading) {
+                        BeamStreamVideoSurface(
+                            metalLayer: client.metalLayer,
+                            targetFPS: client.targetFPS,
+                            touchEnabled: client.touchModeEnabled,
+                            onTouches: { client.updateTouches($0) },
+                            onTapHUD: { toggleHUD(fromController: false) },
+                            onPresentTick: { targetTS in
+                                client.presentTick(targetTimestamp: targetTS)
+                            }
+                        )
+                        .frame(width: geo.size.width, height: upperH)
+
+                        BeamStreamDuoDeckView(
+                            client: client,
+                            titleID: launch.session.title_id,
+                            gameTitle: launch.session.title,
+                            onOverview: exitToOverview,
+                            onEndStream: stopAndClose
+                        )
+                        .frame(width: geo.size.width, height: lowerH)
+                        .offset(y: lowerY)
+                    }
                 }
-            )
-            .ignoresSafeArea()
+                .ignoresSafeArea()
+            } else {
+                BeamStreamVideoSurface(
+                    metalLayer: client.metalLayer,
+                    targetFPS: client.targetFPS,
+                    touchEnabled: client.touchModeEnabled,
+                    onTouches: { client.updateTouches($0) },
+                    onTapHUD: { toggleHUD(fromController: false) },
+                    onPresentTick: { targetTS in
+                        client.presentTick(targetTimestamp: targetTS)
+                    }
+                )
+                .ignoresSafeArea()
+            }
 
             if case .connecting = client.phase {
                 VStack(spacing: 12) {
@@ -197,10 +232,11 @@ struct BeamStreamView: View {
                 .allowsHitTesting(false)
             }
 
-            if !client.hasPhysicalController && !client.touchModeEnabled {
+            if !client.hasPhysicalController && !client.touchModeEnabled && !(duoCompanionEnabled && duoHinge.isFoldSplit) {
                 virtualGamepadOverlay
             }
         }
+        .background(DuoHingeSensorOverlay(observer: duoHinge))
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
         .onAppear {

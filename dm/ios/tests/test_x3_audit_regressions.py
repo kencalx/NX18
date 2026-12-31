@@ -111,6 +111,29 @@ class X3AuditRegressions(unittest.TestCase):
         close_fn = body(panel, '@MainActor func gameMenuPanelClose()')
         self.assertIn('gameMenuPanelShownAtomic.store(false', close_fn)
 
+    def test_g_iphone_duo_companion_deck_wiring(self):
+        hdr = read('dm/ios/Sources/DmGameMenu.h')
+        pad = read('dm/ios/Sources/DmGamepad.m')
+        front = read('dm/ios/Sources/front_ios.m')
+        deck = read('dm/ios/Sources/DuoCompanionDeck.swift')
+        hinge = read('beam/ios/Sources/Console/BeamDuoHinge.swift')
+        root = read('beam/ios/Sources/Console/BeamIOSConsoleRootView.swift')
+        stream = read('beam/ios/Sources/Console/BeamStreamView.swift')
+        settings = read('beam/ios/Sources/Console/ConsoleSettingsView.swift')
+        for sym in ('dm_duo_touch_set', 'dm_duo_shake_set', 'dm_duo_turbo_mask_set',
+                    'dm_duo_companion_sync', 'dm_duo_companion_teardown'):
+            self.assertIn(sym, hdr)
+        self.assertIn('g_duo_btn = 0;', body(pad, 'void dm_gamepad_reset(void) {'))
+        self.assertIn('__attribute__((weak)) void dm_duo_companion_sync', front)
+        self.assertIn('__attribute__((weak)) void dm_duo_companion_teardown', front)
+        self.assertIn('@_cdecl("dm_duo_companion_sync")', deck)
+        self.assertIn('@_cdecl("dm_duo_companion_teardown")', deck)
+        self.assertIn('UIHingeInteraction', hinge)
+        self.assertIn('reservedRegions(kind: .division', hinge)
+        self.assertIn('BeamDuoConsoleSplitView', root)
+        self.assertIn('BeamStreamDuoDeckView', stream)
+        self.assertIn('NX18DuoCompanionEnabled', settings)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -208,6 +208,8 @@ struct BeamIOSConsoleRootView: View {
     @State private var emptyPadActive: Bool = false
     @State private var emptyFocusID: String = "addCart"
     @State private var releasedForGameplay: Bool = false
+    @State private var duoHinge = DuoHingeObserver()
+    @AppStorage("NX18DuoCompanionEnabled") private var duoCompanionEnabled: Bool = true
 
     private var cartridgeGames: [ConsoleGameItem] {
         library.games.filter { $0.installKind == .cartridge }
@@ -235,12 +237,42 @@ struct BeamIOSConsoleRootView: View {
                     Color.black.ignoresSafeArea()
                 } else if cartridgeGames.isEmpty {
                     emptyConsoleDeck
+                } else if duoCompanionEnabled && duoHinge.isFoldSplit {
+                    BeamDuoConsoleSplitView(
+                        games: cartridgeGames,
+                        activeGame: activeGame,
+                        division: duoHinge.divisionRect,
+                        onSelectGame: { game in
+                            selectedGameID = game.id
+                        },
+                        onPlayGame: { game in
+                            selectedGameID = game.id
+                            deckStore.state(for: game).model.save()
+                            UserDefaults.standard.set(game.titleID.uppercased(), forKey: NX18GameContext.lastSelectedTitleKey)
+                            library.launchGame(game, skipGate: true)
+                        },
+                        onOpenAllGames: { showOverviewGrid = true },
+                        onOpenAddCart: {
+                            importInitialMode = nil
+                            importAutoOpenQR = false
+                            showBuildImportSheet = true
+                        },
+                        onOpenStream: { showStreamSheet = true },
+                        onOpenFriends: { showFriendsSheet = true },
+                        onOpenAlbum: { showAlbumSheet = true },
+                        onOpenSettings: {
+                            settingsInitialCategory = .all
+                            showSettingsSheet = true
+                        },
+                        onDisableDualScreen: { duoCompanionEnabled = false }
+                    )
                 } else {
                     swipableGameDeck(safeArea: safeArea)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .background(DuoHingeSensorOverlay(observer: duoHinge))
         .ignoresSafeArea(.keyboard)
         .background(GateColor.page.ignoresSafeArea())
         .overlay(alignment: .bottom) {

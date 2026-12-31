@@ -267,6 +267,16 @@ static void front_ios_enforce_game_orientation(DmRootVC *vc) {
         }
     }
 }
+__attribute__((weak)) bool dm_duo_companion_enabled(void) { return false; }
+__attribute__((weak)) void dm_duo_companion_sync(void *parent_vc, double x, double y, double w, double h, bool active) {
+    (void)parent_vc; (void)x; (void)y; (void)w; (void)h; (void)active;
+}
+__attribute__((weak)) void dm_duo_companion_teardown(void) {}
+void dm_duo_screenshot(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_root && g_root.view) dm_capture_screenshot(g_root.view);
+    });
+}
 static void launcher_done(void) { [g_root startGame]; }
 int front_web_touch(void);   // web_apple.m: an offline HTML page is shown over the picture
 void mtl_present_stretch(int on);   // nvn_mtl.m: the present draws the picture over the whole drawable instead of keeping its shape (Picture Stretch)
@@ -489,6 +499,14 @@ static const char *picture_name(DmPictureMode m) { return m == DmPictureFill ? "
         dm_vitals_set_expanded(!shown);
         dm_vitals_layout(s, u, shown ? dm_gamepad_top_center(self.pad) : dm_gamepad_menu_rect(self.pad));
     }
+    BOOL duoCompanionWant = !onTV && layout.separated && !shown && !dm_game_panel_shown()
+        && !CGRectIsEmpty(layout.controls) && layout.controls.size.height >= 120.0
+        && (self.partiallyOpen || !CGRectIsNull(division)) && dm_duo_companion_enabled();
+    dm_duo_companion_sync((__bridge void *)self,
+                          layout.controls.origin.x, layout.controls.origin.y,
+                          layout.controls.size.width, layout.controls.size.height,
+                          duoCompanionWant);
+    if (self.vitals) [self.view bringSubviewToFront:self.vitals];
 }
 - (void)applyVitals:(int)level {   // Vitals: DM_SHOW_FPS at Play (0 off, 1 Standard, 2 Detailed), then the in-game menu's tile (on writes 1)
     if (!self.vitals) { self.vitals = dm_vitals_view(); [self.view addSubview:self.vitals]; }   // always attached (hidden while level == 0) so double-tap peek, controller chord & 30 s Benchmark work when launched with DM_SHOW_FPS=0
@@ -1512,7 +1530,7 @@ void front_ios_focus_event(int ev) {
     if (!g_layer) return;
     switch (ev) {
         case 0: dm_movie_active(0); probe_restore("resign active"); dm_gamepad_reset(); dm_focus_set(2); dm_gfx_inactive(1); break;   // a swipe in the app switcher kills the app with no trip to the background: dm_gfx_inactive, and dm_focus_set starts the cloud save's send
-        case 1: g_power_in_bg = 1; front_ios_heat_timer_set_active(0); dm_state_background(1); dm_vitals_foreground(0); probe_restore("background"); UIApplication.sharedApplication.idleTimerDisabled = NO; dm_focus_set(3); dm_play_record_event(0); g_audio_bg = 1; front_ios_audio_apply(); guest_clock_freeze_for(1, 1); dm_gfx_suspend(1); archive_background(); save_sync_background(); break;
+        case 1: g_power_in_bg = 1; front_ios_heat_timer_set_active(0); dm_duo_companion_teardown(); dm_state_background(1); dm_vitals_foreground(0); probe_restore("background"); UIApplication.sharedApplication.idleTimerDisabled = NO; dm_focus_set(3); dm_play_record_event(0); g_audio_bg = 1; front_ios_audio_apply(); guest_clock_freeze_for(1, 1); dm_gfx_suspend(1); archive_background(); save_sync_background(); break;
         case 2:
             g_power_in_bg = 0; front_ios_heat_timer_set_active(1);
             if (!UIDevice.currentDevice.batteryMonitoringEnabled) UIDevice.currentDevice.batteryMonitoringEnabled = YES;

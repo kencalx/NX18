@@ -90,6 +90,7 @@ struct ConsoleSettingsView: View {
     @ObservedObject private var profile = NX18Profile.shared
     @ObservedObject private var linkMonitor = LauncherLinkMonitor.shared
     @StateObject private var profileFlow = NX18ProfileFlow()
+    @AppStorage("NX18DuoCompanionEnabled") private var duoCompanionEnabled: Bool = true
     @State private var appearance: NX18Appearance = NX18Appearance.current
     @State private var p12Password: String = ""
     @State private var pendingP12Data: Data?
@@ -1101,6 +1102,14 @@ struct ConsoleSettingsView: View {
                 .nxFont(.subheadline, weight: .medium)
                 .foregroundStyle(GateColor.text)
             Text("When plugged into HDMI/DisplayPort via USB-C, cold launches start in Docked mode and your device can act as an OLED-dimmed companion screen.")
+                .nxFont(.caption)
+                .foregroundStyle(GateColor.muted)
+            Divider().overlay(GateColor.separator)
+            Toggle("iPhone Duo Fold Companion Deck", isOn: $duoCompanionEnabled)
+                .tint(GateColor.line)
+                .nxFont(.subheadline, weight: .medium)
+                .foregroundStyle(GateColor.text)
+            Text("When half-folded on an iPhone Duo, splits Console Home into a Hero Showcase + deck and shows the Touch / Vitals / Guide / Notes / Dark Companion Deck below the crease.")
                 .nxFont(.caption)
                 .foregroundStyle(GateColor.muted)
         }
