@@ -62,7 +62,12 @@ static UIColor *vit_fill(void) {
 
 static DmVitalsView *g_view;
 static int g_level, g_menu, g_fg = 1, g_bat_watch, g_expanded;
-static NSTimer *g_timer;
+static int g_peek_on = 1, g_peek_temp;
+static uint64_t g_peek_gen;
+static NSTimer *g_timer, *g_peek_timer;
+static const NSTimeInterval k_vitals_peek_s = 5.0;
+static int vit_eff_level(void) { return g_level > 0 ? g_level : (g_peek_temp ? 1 : 0); }
+static void vit_sync(void);
 static nvn_vitals_smooth g_smooth;
 static nvn_vitals g_last; static int g_fresh, g_fps = -1, g_w10 = -1, g_shown;   // g_shown: the pictures on screen while frame generation shows frames (nvn_vitals_shown_step), 0 otherwise
 static nvn_vitals_hist g_hist;
@@ -182,10 +187,10 @@ static NSString *vit_fit_cached(int left, CGFloat room, CGFloat size, NSAttribut
     int maxDrop = g_expanded ? 3 : 2;
     for (int drop = 0; drop <= maxDrop; drop++) {
         if (g_expanded) {
-            if (left) nvn_vitals_left_expanded(k.s[drop], sizeof k.s[drop], &g_last, g_fps, g_shown, g_w10, g_fresh, g_level == 2, drop);
+            if (left) nvn_vitals_left_expanded(k.s[drop], sizeof k.s[drop], &g_last, g_fps, g_shown, g_w10, g_fresh, vit_eff_level() == 2, drop);
             else nvn_vitals_right_expanded(k.s[drop], sizeof k.s[drop], &g_last, g_fresh, &g_dev, drop);
         } else {
-            if (left) nvn_vitals_left(k.s[drop], sizeof k.s[drop], &g_last, g_fps, g_shown, g_w10, g_fresh, g_level == 2, drop);
+            if (left) nvn_vitals_left(k.s[drop], sizeof k.s[drop], &g_last, g_fps, g_shown, g_w10, g_fresh, vit_eff_level() == 2, drop);
             else nvn_vitals_right(k.s[drop], sizeof k.s[drop], &g_dev, drop);
         }
     }
@@ -208,10 +213,10 @@ static NSString *vit_fit(int left, CGFloat room, CGFloat size, NSAttributedStrin
     int maxDrop = g_expanded ? 3 : 2;
     for (int drop = 0; drop <= maxDrop; drop++) {
         if (g_expanded) {
-            if (left) nvn_vitals_left_expanded(b, sizeof b, &g_last, g_fps, g_shown, g_w10, g_fresh, g_level == 2, drop);
+            if (left) nvn_vitals_left_expanded(b, sizeof b, &g_last, g_fps, g_shown, g_w10, g_fresh, vit_eff_level() == 2, drop);
             else nvn_vitals_right_expanded(b, sizeof b, &g_last, g_fresh, &g_dev, drop);
         } else {
-            if (left) nvn_vitals_left(b, sizeof b, &g_last, g_fps, g_shown, g_w10, g_fresh, g_level == 2, drop);
+            if (left) nvn_vitals_left(b, sizeof b, &g_last, g_fps, g_shown, g_w10, g_fresh, vit_eff_level() == 2, drop);
             else nvn_vitals_right(b, sizeof b, &g_dev, drop);
         }
         s = @(b);
@@ -249,11 +254,12 @@ static void vit_place(void) {   // main thread: fit both halves into the row, ei
     NSAttributedString *la, *ra; CGFloat lw, rw;
     NSString *ls = vit_fit(1, lroom, size, &la, &lw), *rs = vit_fit(0, rroom, size, &ra, &rw);
     char b2[96]; NSString *l2 = @"", *r2 = @"";
-    if (!g_expanded && g_level == 2) {
+    int eff = vit_eff_level();
+    if (!g_expanded && eff == 2) {
         nvn_vitals_left2(b2, sizeof b2, &g_last, g_fresh); l2 = @(b2);
         nvn_vitals_right2(b2, sizeof b2, &g_last, g_fresh); r2 = @(b2);
     }
-    if ((g_expanded || g_level == 2) && &dm_menu_net_status) {
+    if ((g_expanded || eff == 2) && &dm_menu_net_status) {
         char nt[96] = {0}, ns[160] = {0};
         if (dm_menu_net_status(nt, (int)sizeof nt, ns, (int)sizeof ns) && nt[0]) {
             NSString *badge = nil;
@@ -291,7 +297,7 @@ static void vit_place(void) {   // main thread: fit both halves into the row, ei
         if (![l2 isEqualToString:g_t2l]) { L.line2.attributedText = la2; g_t2l = l2; }
         if (![r2 isEqualToString:g_t2r]) { R.line2.attributedText = ra2; g_t2r = r2; }
     }
-    BOOL showSpark = (g_expanded || g_level == 2) && g_hist.count >= 2 && (lw + 52 <= lroom);
+    BOOL showSpark = (g_expanded || eff == 2) && g_hist.count >= 2 && (lw + 52 <= lroom);
     CGFloat sparkReserve = showSpark ? 44 : 0;
     CGFloat lW = MIN(MAX(lw + sparkReserve, lw2) + 16, MAX(lroom, 0)), rW = MIN(MAX(rw, rw2) + 16, MAX(rroom, 0)), H = h1 + h2;
     L.frame = CGRectMake(lx, y, lW, H); R.frame = CGRectMake(rx - rW, y, rW, H);
@@ -330,18 +336,72 @@ static void vit_place(void) {   // main thread: fit both halves into the row, ei
 static void vit_tick(void) {
     vit_device();
     vit_read();
-    if (g_level && !g_menu) vit_place();
+    int eff = vit_eff_level();
+    if (eff && !g_menu && g_view && !g_view.hidden) vit_place();
     if (g_menu) [NSNotificationCenter.defaultCenter postNotificationName:DmVitalsTickNotification object:nil];
 }
-static void vit_timer_update(void) {   // the one 1 s timer: while Vitals is on, a benchmark runs, or the menu is open, in the foreground
-    int want = (g_level || g_menu || g_bench.active) && g_fg;
-    vit_battery_watch((g_level || g_menu || g_bench.active) ? 1 : 0);
+static void vit_peek_fire(void);
+static void vit_arm_peek_timer(void) {
+    [g_peek_timer invalidate]; g_peek_timer = nil;
+    if ((g_peek_on || g_peek_temp) && !g_menu && g_fg && !g_bench.active && vit_eff_level() > 0) {
+        g_peek_timer = [NSTimer timerWithTimeInterval:k_vitals_peek_s repeats:NO block:^(NSTimer *t) { (void)t; vit_peek_fire(); }];
+        g_peek_timer.tolerance = 0.15;
+        [NSRunLoop.mainRunLoop addTimer:g_peek_timer forMode:NSRunLoopCommonModes];
+    }
+}
+static void vit_peek_fire(void) {
+    g_peek_timer = nil;
+    if (g_menu || g_bench.active || UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsSwitchControlRunning()) {
+        vit_arm_peek_timer();
+        return;
+    }
+    uint64_t gen = ++g_peek_gen;
+    if (!g_view || g_view.hidden) {
+        g_peek_on = 0; g_peek_temp = 0;
+        vit_sync();
+        return;
+    }
+    [UIView animateWithDuration:0.35 delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
+        g_view.alpha = 0.0;
+    } completion:^(BOOL finished) {
+        (void)finished;
+        if (gen == g_peek_gen) {
+            g_peek_on = 0; g_peek_temp = 0; g_view.alpha = 1.0;
+            vit_sync();
+        }
+    }];
+}
+static void vit_timer_update(void) {   // the one 1 s timer: only while Vitals is visible over the game, a benchmark runs, or the menu is open, in the foreground
+    int eff = vit_eff_level();
+    int show_over_game = (eff > 0) && (g_peek_on || g_peek_temp || g_bench.active) && !g_menu;
+    int want = (show_over_game || g_menu || g_bench.active) && g_fg;
+    vit_battery_watch((show_over_game || g_menu || g_bench.active) ? 1 : 0);
     if (want && !g_timer) {
         g_timer = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) { (void)t; vit_tick(); }];
         g_timer.tolerance = 0.2;   // iOS may bundle the wakeup with others
         [NSRunLoop.mainRunLoop addTimer:g_timer forMode:NSRunLoopCommonModes];
         vit_tick();
     } else if (!want && g_timer) { [g_timer invalidate]; g_timer = nil; }
+}
+static void vit_sync(void) {
+    int eff = vit_eff_level();
+    int show_over_game = (eff > 0) && (g_peek_on || g_peek_temp || g_bench.active) && !g_menu;
+    BOOL was_hidden = g_view ? g_view.hidden : YES;
+    if (g_view) {
+        if (show_over_game) {
+            [g_view.layer removeAllAnimations];
+            g_view.alpha = 1.0;
+        }
+        g_view.hidden = !show_over_game;
+    }
+    dm_vitals_level_set(show_over_game ? eff : (g_menu ? g_level : 0));
+    vit_timer_update();
+    if (show_over_game) {
+        if (was_hidden) { vit_device(); vit_read(); vit_place(); }
+        vit_arm_peek_timer();
+    } else {
+        [g_peek_timer invalidate]; g_peek_timer = nil;
+    }
 }
 
 UIView *dm_vitals_view(void) {
@@ -364,10 +424,13 @@ UIView *dm_vitals_view(void) {
 void dm_vitals_set_level(int level) {
     level = level < 0 ? 0 : level > 2 ? 2 : level;
     if (level != g_level) LOG("front end: Vitals %s", level == 2 ? "on (Detailed)" : level ? "on" : "off");
-    g_level = level; dm_vitals_level_set(level);
+    g_level = level;
+    g_peek_temp = 0;
+    g_peek_gen++;
+    g_peek_on = (g_level > 0) ? 1 : 0;
+    if (g_level == 0) { [g_peek_timer invalidate]; g_peek_timer = nil; }
     vit_texts_reset();
-    if (g_view) g_view.hidden = !level || g_menu;
-    vit_timer_update();
+    vit_sync();
     if (level && !g_menu) { vit_device(); vit_read(); vit_place(); }
 }
 int dm_vitals_get_level(void) { return g_level; }
@@ -377,7 +440,7 @@ void dm_vitals_set_expanded(int expanded) {
     if (expanded == g_expanded) return;
     g_expanded = expanded;
     vit_texts_reset();
-    if (g_level && !g_menu) {
+    if (vit_eff_level() && !g_menu && g_view && !g_view.hidden) {
         if (expanded) g_dev.ram_mb = vit_ram_mb();
         vit_place();
     }
@@ -385,14 +448,39 @@ void dm_vitals_set_expanded(int expanded) {
 void dm_vitals_menu_open(int open) {
     open = !!open; if (open == g_menu) return;
     g_menu = open; dm_vitals_menu_set(open);
-    if (g_view) g_view.hidden = !g_level || open;
-    if (!open) vit_texts_reset();
-    vit_timer_update();
-    if (!open && g_level) vit_place();
+    if (!open) {
+        vit_texts_reset();
+        if (g_level > 0) { g_peek_on = 1; g_peek_gen++; }
+    }
+    vit_sync();
+    if (!open && vit_eff_level() && g_view && !g_view.hidden) vit_place();
 }
 void dm_vitals_foreground(int fg) {
-    g_fg = !!fg; vit_timer_update();
+    g_fg = !!fg;
+    if (g_fg && g_level > 0) { g_peek_on = 1; g_peek_gen++; }
+    vit_sync();
     if (!fg && g_cache_hits + g_cache_builds) { LOG("front end: Vitals text: %d halves reused, %d built (DM_VITALS_CACHE)", g_cache_hits, g_cache_builds); g_cache_hits = g_cache_builds = 0; }   // each trip away from the game
+}
+void dm_vitals_peek(int force_if_off) {
+    g_peek_gen++;
+    if (g_view) { [g_view.layer removeAllAnimations]; g_view.alpha = 1.0; }
+    if (g_level > 0) g_peek_on = 1;
+    else if (force_if_off) g_peek_temp = 1;
+    vit_texts_reset();
+    vit_sync();
+    if (vit_eff_level() > 0 && !g_menu) { vit_device(); vit_read(); vit_place(); }
+}
+void dm_vitals_hide_peek(void) {
+    if (g_bench.active || UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsSwitchControlRunning()) return;
+    [g_peek_timer invalidate]; g_peek_timer = nil;
+    g_peek_gen++;
+    g_peek_on = 0;
+    g_peek_temp = 0;
+    if (g_view) { [g_view.layer removeAllAnimations]; g_view.alpha = 1.0; }
+    vit_sync();
+}
+int dm_vitals_is_peeking(void) {
+    return (g_view && !g_view.hidden && !g_menu && (g_peek_on || g_peek_temp)) ? 1 : 0;
 }
 const char *dm_vitals_compact_text(int drop) {
     static char b[160];
@@ -405,8 +493,7 @@ int dm_vitals_battery(void) { return g_dev.bat_pct; }
 int dm_vitals_timer_running(void) { return g_timer != nil; }
 void dm_vitals_bench_start(void) {
     nvn_vitals_bench_start(&g_bench, NVN_VITALS_HIST_N);
-    dm_vitals_level_set(g_level ? g_level : 1);
-    vit_timer_update();
+    dm_vitals_peek(1);
 }
 int dm_vitals_bench_status(char *out_title, int title_cap, char *out_sub, int sub_cap) {
     if (out_title && title_cap > 0) out_title[0] = 0;

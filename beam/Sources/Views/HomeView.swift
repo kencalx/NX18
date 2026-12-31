@@ -161,6 +161,7 @@ struct HomeView: View {
         .onAppear { keyFocus = true; active = NSApp.isActive; pad.onPress = { handle($0) }; updatePad(); follow(games.map(\.id)) }
         .onDisappear { pad.stop() }
         .onChange(of: active) { updatePad() }
+        .onChange(of: library.playing) { updatePad() }
         .onChange(of: games.map(\.id)) { _, ids in follow(ids) }   // the order changed (a game played, added or removed): the selected game stays selected
         .onChange(of: focus.selected) { _, i in
             if games.indices.contains(i) {
@@ -555,7 +556,14 @@ struct HomeView: View {
         return .handled
     }
 
-    private func updatePad() { if active { pad.start() } else { pad.stop() } }
+    private func updatePad() {
+        if active && library.playing == nil {
+            pad.start()
+        } else {
+            pad.stop()
+            homeRadar.stop()
+        }
+    }
 
     /// The selected game kept through a new order; the first (the one played last) when it is gone or none was chosen yet
     private func follow(_ ids: [UUID]) {

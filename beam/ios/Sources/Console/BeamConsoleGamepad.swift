@@ -4,18 +4,21 @@
 import Foundation
 import GameController
 import Observation
+import SwiftUI
 
 enum BeamPadAction: Sendable, Equatable {
     case up
     case down
     case left
     case right
-    case confirm      // A / Cross
-    case cancel       // B / Circle
-    case shoulderLeft // L1
+    case confirm       // A / Cross
+    case cancel        // B / Circle
+    case shoulderLeft  // L1
     case shoulderRight // R1
-    case actionX      // X / Square
-    case menu         // + / Menu
+    case actionX       // X / Square
+    case actionY       // Y / Triangle
+    case optionsMinus  // - / Options
+    case menu          // + / Menu
 }
 
 @Observable
@@ -25,6 +28,7 @@ final class BeamConsoleGamepad {
 
     private(set) var connectedCount: Int = 0
     private(set) var isPausedForGameplay: Bool = false
+    var hasConnectedController: Bool { connectedCount > 0 }
 
     @ObservationIgnored private var handlerStack: [(token: UUID, handler: @MainActor (BeamPadAction) -> Void)] = []
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
@@ -61,9 +65,17 @@ final class BeamConsoleGamepad {
 
     func resumeForConsole() {
         isPausedForGameplay = false
+        refreshConnectedCount()
         if !handlerStack.isEmpty {
             attachAll()
         }
+    }
+
+    func stopForGameplay() {
+        isPausedForGameplay = true
+        clearRepeat()
+        handlerStack.removeAll()
+        detachAll()
     }
 
     @discardableResult
@@ -93,6 +105,8 @@ final class BeamConsoleGamepad {
                 pad.buttonA.pressedChangedHandler = nil
                 pad.buttonB.pressedChangedHandler = nil
                 pad.buttonX.pressedChangedHandler = nil
+                pad.buttonY.pressedChangedHandler = nil
+                pad.buttonOptions?.pressedChangedHandler = nil
                 pad.leftShoulder.pressedChangedHandler = nil
                 pad.rightShoulder.pressedChangedHandler = nil
                 pad.buttonMenu.pressedChangedHandler = nil
@@ -142,6 +156,12 @@ final class BeamConsoleGamepad {
                 }
                 pad.buttonX.pressedChangedHandler = { [weak self] _, _, pressed in
                     if pressed { MainActor.assumeIsolated { self?.emit(.actionX) } }
+                }
+                pad.buttonY.pressedChangedHandler = { [weak self] _, _, pressed in
+                    if pressed { MainActor.assumeIsolated { self?.emit(.actionY) } }
+                }
+                pad.buttonOptions?.pressedChangedHandler = { [weak self] _, _, pressed in
+                    if pressed { MainActor.assumeIsolated { self?.emit(.optionsMinus) } }
                 }
                 pad.leftShoulder.pressedChangedHandler = { [weak self] _, _, pressed in
                     if pressed { MainActor.assumeIsolated { self?.emit(.shoulderLeft) } }
@@ -194,5 +214,34 @@ final class BeamConsoleGamepad {
         heldDirection = nil
         repeatTask?.cancel()
         repeatTask = nil
+    }
+}
+
+extension View {
+    func beamControllerFocus(_ focused: Bool, cornerRadius: CGFloat = 14, lineWidth: CGFloat = 2.5) -> some View {
+        overlay {
+            if focused {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: lineWidth)
+            }
+        }
+    }
+
+    func beamControllerCapsuleFocus(_ focused: Bool, lineWidth: CGFloat = 2.5) -> some View {
+        overlay {
+            if focused {
+                Capsule()
+                    .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: lineWidth)
+            }
+        }
+    }
+
+    func beamControllerCircleFocus(_ focused: Bool, lineWidth: CGFloat = 2.5) -> some View {
+        overlay {
+            if focused {
+                Circle()
+                    .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: lineWidth)
+            }
+        }
     }
 }

@@ -7,11 +7,17 @@ import UIKit
 struct BeamStreamView: View {
     let launch: ActiveBeamStreamLaunch
     let onClose: () -> Void
+    var onExitToOverview: (() -> Void)? = nil
 
     @State private var client = BeamStreamClient()
     @State private var showHUD = true
     @State private var showStats = false
     @State private var copiedJoinCode = false
+    @State private var hudAutoHideGen = 0
+    @State private var hudNavActive = false
+    @State private var hudFocusIndex = 0
+
+    private let hudItemCount = 4   // 0: Exit to Overview, 1: End Stream, 2: Stats, 3: Touch
 
     var body: some View {
         ZStack {
@@ -22,14 +28,24 @@ struct BeamStreamView: View {
                 targetFPS: client.targetFPS,
                 touchEnabled: client.touchModeEnabled,
                 onTouches: { client.updateTouches($0) },
-                onTapHUD: {
-                    withAnimation(.easeInOut(duration: 0.2)) { showHUD.toggle() }
-                },
+                onTapHUD: {},
                 onPresentTick: { targetTS in
                     client.presentTick(targetTimestamp: targetTS)
                 }
             )
             .ignoresSafeArea()
+
+            // Top bar double-tap strip: summons the HUD without interfering with gameplay touch input below.
+            VStack(spacing: 0) {
+                Color.clear
+                    .frame(height: 88)
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        toggleHUD(fromController: false)
+                    }
+                Spacer(minLength: 0)
+            }
+            .ignoresSafeArea(edges: .top)
 
             if case .connecting = client.phase {
                 VStack(spacing: 12) {
@@ -65,12 +81,29 @@ struct BeamStreamView: View {
             if showHUD {
                 VStack {
                     HStack(spacing: 10) {
+                        Button(action: exitToOverview) {
+                            Label("Overview", systemImage: "square.grid.2x2.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color.white.opacity(0.22))
+                        .overlay {
+                            if hudNavActive && hudFocusIndex == 0 {
+                                Capsule().strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+                            }
+                        }
+
                         Button(action: stopAndClose) {
                             Label("End Stream", systemImage: "xmark.circle.fill")
                                 .font(.system(size: 13, weight: .semibold))
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.red.opacity(0.85))
+                        .overlay {
+                            if hudNavActive && hudFocusIndex == 1 {
+                                Capsule().strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+                            }
+                        }
 
                         Text("P\(client.assignedPlayer + 1)")
                             .font(.system(size: 11.5, weight: .black, design: .monospaced))
@@ -113,19 +146,31 @@ struct BeamStreamView: View {
 
                         Button {
                             showStats.toggle()
+                            armHUDTimer()
                         } label: {
                             Image(systemName: "waveform.path.ecg")
                         }
                         .buttonStyle(.bordered)
                         .tint(showStats ? .cyan : .white.opacity(0.7))
+                        .overlay {
+                            if hudNavActive && hudFocusIndex == 2 {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+                            }
+                        }
 
                         Button {
                             client.touchModeEnabled.toggle()
+                            armHUDTimer()
                         } label: {
                             Image(systemName: client.touchModeEnabled ? "hand.tap.fill" : "hand.tap")
                         }
                         .buttonStyle(.bordered)
                         .tint(client.touchModeEnabled ? .green : .white.opacity(0.7))
+                        .overlay {
+                            if hudNavActive && hudFocusIndex == 3 {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+                            }
+                        }
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
@@ -146,12 +191,99 @@ struct BeamStreamView: View {
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             ConsoleSocialManager.shared.setStreamQuietMode(true)
+            client.onToggleHUD = {
+                toggleHUD(fromController: true)
+            }
+            client.onHUDPadAction = { action in
+                handleHUDPadAction(action)
+            }
             client.start(host: launch.host, session: launch.session)
+            armHUDTimer()
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+            hudAutoHideGen += 1
+            client.setHUDNavActive(false)
+            client.onToggleHUD = nil
+            client.onHUDPadAction = nil
             client.stop()
             ConsoleSocialManager.shared.setStreamQuietMode(false)
+        }
+    }
+
+    private func toggleHUD(fromController: Bool) {
+        if showHUD {
+            hideHUD()
+        } else {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                showHUD = true
+                if fromController {
+                    hudNavActive = true
+                    hudFocusIndex = 0
+                    client.setHUDNavActive(true)
+                }
+            }
+            armHUDTimer()
+        }
+    }
+
+    private func hideHUD() {
+        hudAutoHideGen += 1
+        withAnimation(.easeInOut(duration: 0.25)) {
+            showHUD = false
+            hudNavActive = false
+            client.setHUDNavActive(false)
+        }
+    }
+
+    private func armHUDTimer() {
+        hudAutoHideGen += 1
+        let gen = hudAutoHideGen
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled, hudAutoHideGen == gen, showHUD else { return }
+            hideHUD()
+        }
+    }
+
+    private func handleHUDPadAction(_ action: BeamPadAction) -> Bool {
+        guard showHUD && hudNavActive else { return false }
+        switch action {
+        case .left:
+            hudFocusIndex = max(0, hudFocusIndex - 1)
+            armHUDTimer()
+            return true
+        case .right:
+            hudFocusIndex = min(hudItemCount - 1, hudFocusIndex + 1)
+            armHUDTimer()
+            return true
+        case .cancel:
+            hideHUD()
+            return true
+        case .confirm:
+            switch hudFocusIndex {
+            case 0: exitToOverview()
+            case 1: stopAndClose()
+            case 2:
+                showStats.toggle()
+                armHUDTimer()
+            default:
+                client.touchModeEnabled.toggle()
+                armHUDTimer()
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func exitToOverview() {
+        client.stop()
+        if let onExitToOverview {
+            onExitToOverview()
+        } else {
+            UserDefaults.standard.set(true, forKey: "nx18.beam.returnToOverview")
+            onClose()
         }
     }
 

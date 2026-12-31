@@ -16,6 +16,9 @@ struct ConsoleFriendsView: View {
     @State private var showRelaySheet = false
     @State private var selectedFriend: ConsoleFriendRecord?
     @State private var appearance: NX18Appearance = NX18Appearance.current
+    @State private var padToken: UUID?
+    @State private var padActive: Bool = false
+    @State private var focusedFriendIdx: Int = 0
 
     private var social: ConsoleSocialManager { ConsoleSocialManager.shared }
     private var voice: ConsoleVoicePartyManager { ConsoleVoicePartyManager.shared }
@@ -78,6 +81,15 @@ struct ConsoleFriendsView: View {
             social.start()
             voice.attachSocialManager()
             consumeRequestedConversation()
+            padToken = BeamConsoleGamepad.shared.pushHandler { action in
+                handlePad(action)
+            }
+        }
+        .onDisappear {
+            if let tok = padToken {
+                BeamConsoleGamepad.shared.popHandler(tok)
+                padToken = nil
+            }
         }
         .onChange(of: social.requestedConversationCode) { _, _ in
             consumeRequestedConversation()
@@ -107,6 +119,39 @@ struct ConsoleFriendsView: View {
         }
         .sheet(item: $selectedFriend) { f in
             ConsoleFriendChatSheet(friend: f, library: library)
+        }
+    }
+
+    private func handlePad(_ action: BeamPadAction) {
+        let accepted = social.acceptedFriends
+        switch action {
+        case .cancel:
+            if showMyQR { showMyQR = false }
+            else if showQRScanner { showQRScanner = false }
+            else if showRelaySheet { showRelaySheet = false }
+            else if selectedFriend != nil { selectedFriend = nil }
+            else { dismiss() }
+        case .up, .left:
+            guard !accepted.isEmpty else { return }
+            padActive = true
+            focusedFriendIdx = max(0, focusedFriendIdx - 1)
+        case .down, .right:
+            guard !accepted.isEmpty else { return }
+            padActive = true
+            focusedFriendIdx = min(accepted.count - 1, focusedFriendIdx + 1)
+        case .confirm:
+            guard accepted.indices.contains(focusedFriendIdx) else { return }
+            selectedFriend = accepted[focusedFriendIdx]
+        case .actionX:
+            showMyQR = true
+        case .actionY:
+            showQRScanner = true
+        case .shoulderLeft:
+            showRelaySheet = true
+        case .shoulderRight:
+            Task { await social.refreshNow() }
+        default:
+            break
         }
     }
 
@@ -535,12 +580,13 @@ struct ConsoleFriendsView: View {
                 .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.well))
             } else {
                 VStack(spacing: 8) {
-                    ForEach(social.acceptedFriends) { f in
+                    ForEach(Array(social.acceptedFriends.enumerated()), id: \.element.id) { idx, f in
                         Button {
                             social.markConversationRead(friendCode: f.friendCode)
                             selectedFriend = f
                         } label: {
                             friendRow(f)
+                                .beamControllerFocus(padActive && focusedFriendIdx == idx, cornerRadius: 14)
                         }
                         .buttonStyle(NX18PressStyle())
                         .contextMenu {

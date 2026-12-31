@@ -70,6 +70,10 @@ struct ConsoleBuildImportView: View {
     @State private var isScanningFolders: Bool = false
     @State private var folderStatusMessage: String?
     @State private var showBeamLinkQRScanner: Bool = false
+    @Environment(\.dismiss) private var dismiss
+    @State private var padToken: UUID?
+    @State private var padActive: Bool = false
+    @State private var focusedAction: Int = 0
 
     private enum SingleArchiveTarget {
         case base, update
@@ -132,6 +136,15 @@ struct ConsoleBuildImportView: View {
                 }
             }
             scanExternalCartFolders()
+            padToken = BeamConsoleGamepad.shared.pushHandler { action in
+                handlePad(action)
+            }
+        }
+        .onDisappear {
+            if let tok = padToken {
+                BeamConsoleGamepad.shared.popHandler(tok)
+                padToken = nil
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -189,6 +202,50 @@ struct ConsoleBuildImportView: View {
                     break
                 }
             }
+        }
+    }
+
+    private func handlePad(_ action: BeamPadAction) {
+        let modes = ConsoleAddCartMode.allCases
+        switch action {
+        case .cancel:
+            if showBeamLinkQRScanner { showBeamLinkQRScanner = false }
+            else { dismiss() }
+        case .shoulderLeft, .left:
+            padActive = true
+            let cur = modes.firstIndex(of: activeMode) ?? 0
+            activeMode = modes[(cur - 1 + modes.count) % modes.count]
+        case .shoulderRight, .right:
+            padActive = true
+            let cur = modes.firstIndex(of: activeMode) ?? 0
+            activeMode = modes[(cur + 1) % modes.count]
+        case .actionX:
+            if activeMode == .fromMac {
+                showBeamLinkQRScanner = true
+            } else {
+                showFileImporter = true
+            }
+        case .actionY:
+            if activeMode == .fromMac && beamLink.isPaired {
+                Task { await beamLink.fetchRemoteGames() }
+            } else {
+                showCartFolderPicker = true
+            }
+        case .confirm:
+            switch activeMode {
+            case .fromMac:
+                if !beamLink.isPaired {
+                    showBeamLinkQRScanner = true
+                } else {
+                    Task { await beamLink.fetchRemoteGames() }
+                }
+            case .importCart:
+                showFileImporter = true
+            case .buildOnDevice:
+                showSingleArchiveImporter = true
+            }
+        default:
+            break
         }
     }
 

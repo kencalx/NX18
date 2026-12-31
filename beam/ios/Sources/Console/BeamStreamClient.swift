@@ -53,6 +53,14 @@ final class BeamStreamClient {
     var targetFPS: Int = 60
     var assignedPlayer: Int = 0
     var joinCode: String? = nil
+    @ObservationIgnored var onToggleHUD: (@MainActor () -> Void)?
+    @ObservationIgnored var onHUDPadAction: (@MainActor (BeamPadAction) -> Bool)?
+    @ObservationIgnored private var hudNavActive: Bool = false
+
+    func setHUDNavActive(_ active: Bool) {
+        hudNavActive = active
+        worker?.setHUDInterceptsInput(active)
+    }
 
     let metalLayer: CAMetalLayer = {
         let layer = CAMetalLayer()
@@ -114,6 +122,17 @@ final class BeamStreamClient {
             }
         )
         worker = w
+        w.onShortcutToggleHUD = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.onToggleHUD?()
+            }
+        }
+        w.onHUDPadAction = { [weak self] action in
+            Task { @MainActor [weak self] in
+                _ = self?.onHUDPadAction?(action)
+            }
+        }
+        w.setHUDInterceptsInput(hudNavActive)
         w.start()
 
         statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -502,7 +521,14 @@ private final class BeamStreamWorker: @unchecked Sendable {
     private let tunnelURL: URL?
     private let tunnelBearerToken: String?
     private let onEvent: @Sendable (Event) -> Void
+    var onShortcutToggleHUD: (@Sendable () -> Void)?
+    var onHUDPadAction: (@Sendable (BeamPadAction) -> Void)?
+    private var hudInterceptsInput: Bool = false
     private var isTunnelMode: Bool { tunnelURL != nil }
+
+    func setHUDInterceptsInput(_ active: Bool) {
+        lock.withLock { hudInterceptsInput = active }
+    }
 
     private let ioQueue = DispatchQueue(label: "org.nx18.beam.stream.io", qos: .userInteractive)
     private let videoQueue = DispatchQueue(label: "org.nx18.beam.stream.video", qos: .userInteractive)
@@ -1929,6 +1955,12 @@ private final class BeamStreamWorker: @unchecked Sendable {
         var lastLX: Int32 = 0, lastLY: Int32 = 0, lastRX: Int32 = 0, lastRY: Int32 = 0
         var lastTouches: [(UInt8, Int, Int)] = []
         var lastSentTime: CFAbsoluteTime = 0
+        var lastInfoChord = false
+        var lastHome = false
+        var lastHudLeft = false
+        var lastHudRight = false
+        var lastHudA = false
+        var lastHudB = false
 
         while isRunning() {
             var pkt = lock.withLock { () -> BeamStreamInputPacket in
@@ -1937,10 +1969,38 @@ private final class BeamStreamWorker: @unchecked Sendable {
                 p.touches = activeTouches
                 return p
             }
+            let interceptHUD = lock.withLock { hudInterceptsInput }
             if let gp = GCController.controllers().first(where: { $0.extendedGamepad != nil })?.extendedGamepad {
+                let infoChord = (gp.leftThumbstickButton?.isPressed == true && gp.rightThumbstickButton?.isPressed == true)
+                    || (gp.buttonOptions?.isPressed == true && gp.leftShoulder.isPressed)
+                if infoChord && !lastInfoChord {
+                    onShortcutToggleHUD?()
+                }
+                lastInfoChord = infoChord
+
+                let homeNow = gp.buttonHome?.isPressed == true
+                if homeNow && !lastHome {
+                    onShortcutToggleHUD?()
+                }
+                lastHome = homeNow
+
+                let dl = gp.dpad.left.isPressed
+                let dr = gp.dpad.right.isPressed
+                let ba = gp.buttonA.isPressed
+                let bb = gp.buttonB.isPressed
+                if interceptHUD {
+                    if dl && !lastHudLeft { onHUDPadAction?(.left) }
+                    if dr && !lastHudRight { onHUDPadAction?(.right) }
+                    if ba && !lastHudA { onHUDPadAction?(.confirm) }
+                    if bb && !lastHudB { onHUDPadAction?(.cancel) }
+                }
+                lastHudLeft = dl; lastHudRight = dr; lastHudA = ba; lastHudB = bb
+
                 // Switch HID button bit positions matching DmGamepad.m / hle_hid.c
-                if gp.buttonA.isPressed { pkt.buttons |= 1 << 0 }       // A
-                if gp.buttonB.isPressed { pkt.buttons |= 1 << 1 }       // B
+                if !interceptHUD {
+                    if gp.buttonA.isPressed { pkt.buttons |= 1 << 0 }       // A
+                    if gp.buttonB.isPressed { pkt.buttons |= 1 << 1 }       // B
+                }
                 if gp.buttonX.isPressed { pkt.buttons |= 1 << 2 }       // X
                 if gp.buttonY.isPressed { pkt.buttons |= 1 << 3 }       // Y
                 if gp.leftThumbstickButton?.isPressed == true { pkt.buttons |= 1 << 4 }
@@ -1951,10 +2011,12 @@ private final class BeamStreamWorker: @unchecked Sendable {
                 if gp.rightTrigger.value > 0.35 { pkt.buttons |= 1 << 9 } // ZR
                 if gp.buttonMenu.isPressed { pkt.buttons |= 1 << 10 }     // Plus
                 if gp.buttonOptions?.isPressed == true { pkt.buttons |= 1 << 11 } // Minus
-                if gp.dpad.left.isPressed { pkt.buttons |= 1 << 12 }
-                if gp.dpad.up.isPressed { pkt.buttons |= 1 << 13 }
-                if gp.dpad.right.isPressed { pkt.buttons |= 1 << 14 }
-                if gp.dpad.down.isPressed { pkt.buttons |= 1 << 15 }
+                if !interceptHUD {
+                    if gp.dpad.left.isPressed { pkt.buttons |= 1 << 12 }
+                    if gp.dpad.up.isPressed { pkt.buttons |= 1 << 13 }
+                    if gp.dpad.right.isPressed { pkt.buttons |= 1 << 14 }
+                    if gp.dpad.down.isPressed { pkt.buttons |= 1 << 15 }
+                }
                 pkt.lx = Int32(max(-32767, min(32767, gp.leftThumbstick.xAxis.value * 32767)))
                 pkt.ly = Int32(max(-32767, min(32767, gp.leftThumbstick.yAxis.value * 32767)))
                 pkt.rx = Int32(max(-32767, min(32767, gp.rightThumbstick.xAxis.value * 32767)))

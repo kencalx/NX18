@@ -1666,6 +1666,47 @@ int beam_ios_request_cartridge_handoff(const char *title_id,
 @interface BeamIOSAppDelegate : UIResponder <UIApplicationDelegate>
 @end
 
+// Weak hooks resolved by front_ios.m so standalone Gate IPAs remain untouched.
+int dm_beam_is_console_app(void) { return 1; }
+
+extern void dm_gfx_quit_begin(void) __attribute__((weak_import));
+
+static void beam_ios_reset_social_presence_idle(void) {
+    NSString *bridgePath = [[documents_dir() stringByAppendingPathComponent:@"Friends"]
+                            stringByAppendingPathComponent:@"ingame_bridge.json"];
+    NSData *raw = [NSData dataWithContentsOfFile:bridgePath];
+    if (raw.length == 0) return;
+    id parsed = [NSJSONSerialization JSONObjectWithData:raw options:NSJSONReadingMutableContainers error:nil];
+    if (![parsed isKindOfClass:NSMutableDictionary.class]) return;
+    NSMutableDictionary *dict = parsed;
+    dict[@"presence"] = @"online";
+    dict[@"inGame"] = @NO;
+    dict[@"titleID"] = NSNull.null;
+    dict[@"gameName"] = NSNull.null;
+    NSData *out = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
+    if (out.length > 0) [out writeToFile:bridgePath atomically:YES];
+}
+
+static void beam_ios_touch_active_game_log_mtime(void) {
+    NSString *tid = [NSUserDefaults.standardUserDefaults stringForKey:@"nx18.playtime.activeTitleID"];
+    if (!tid.length) return;
+    NSString *logPath = [[[documents_dir() stringByAppendingPathComponent:@"Games"]
+                          stringByAppendingPathComponent:tid.uppercaseString]
+                         stringByAppendingPathComponent:@"log.txt"];
+    if ([NSFileManager.defaultManager fileExistsAtPath:logPath]) {
+        [NSFileManager.defaultManager setAttributes:@{NSFileModificationDate: NSDate.date}
+                                       ofItemAtPath:logPath
+                                              error:nil];
+    }
+}
+
+void dm_beam_prepare_exit_to_overview(void) {
+    beam_ios_touch_active_game_log_mtime();
+    beam_ios_reset_social_presence_idle();
+    [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"nx18.beam.returnToOverview"];
+    [NSUserDefaults.standardUserDefaults synchronize];
+}
+
 @implementation BeamIOSAppDelegate
 - (BOOL)application:(UIApplication *)application
 didFinishLaunchingWithOptions:(NSDictionary<UIApplicationLaunchOptionsKey, id> *)launchOptions {
@@ -1673,8 +1714,29 @@ didFinishLaunchingWithOptions:(NSDictionary<UIApplicationLaunchOptionsKey, id> *
     (void)launchOptions;
     if (!g_gameplay_mode) {
         [BeamIOSConsoleHosting registerBackgroundTasks];
+        // Request local notification permission once gently so Exit to Overview can post a 1-tap return banner on iOS.
+        [UNUserNotificationCenter.currentNotificationCenter getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+            if (settings.authorizationStatus == UNAuthorizationStatusNotDetermined) {
+                [UNUserNotificationCenter.currentNotificationCenter requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
+                                                                                completionHandler:^(BOOL granted, NSError *err) { (void)granted; (void)err; }];
+            }
+        }];
     }
     return YES;
+}
+
+- (void)applicationWillTerminate:(UIApplication *)application {
+    (void)application;
+    beam_ios_touch_active_game_log_mtime();
+    beam_ios_reset_social_presence_idle();
+    if (g_gameplay_mode && dm_gfx_quit_begin) {
+        dm_gfx_quit_begin();
+    }
+    if (g_active_external_nx_url) {
+        [g_active_external_nx_url stopAccessingSecurityScopedResource];
+        g_active_external_nx_url = nil;
+    }
+    [NSUserDefaults.standardUserDefaults synchronize];
 }
 
 - (UISceneConfiguration *)application:(UIApplication *)application

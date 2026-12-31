@@ -111,6 +111,14 @@ final class BeamDeckStore {
         }
     }
 
+    func purgeAllForGameplay() {
+        cache.removeAll()
+        generations.removeAll()
+        sharedByTitle.removeAll()
+        inFlightSelfHeal.removeAll()
+        revision += 1
+    }
+
     func healAllNeeded(in games: [ConsoleGameItem]) async {
         for game in games where game.installKind == .cartridge {
             await healIfNeeded(for: game)
@@ -356,6 +364,7 @@ struct BeamGamePageView: View {
     @State private var showGameInviteSheet: Bool = false
     @State private var showSaveSnapshotsSheet: Bool = false
     @State private var showDiagnosticsSheet: Bool = false
+    @State private var cartDrawerFocusIdx: Int = 0
     @State private var exportedCartImageURL: URL?
     @State private var mediaError: String?
     @State private var isSyncingDesign: Bool = false
@@ -389,6 +398,9 @@ struct BeamGamePageView: View {
             },
             extraCartridgeDrawerSection: {
                 AnyView(cartridgeManagementDrawerSection(state: state))
+            },
+            extraCartridgeDrawerPadHandler: { event in
+                handleCartDrawerPad(event, state: state)
             }
         )
 
@@ -606,6 +618,33 @@ struct BeamGamePageView: View {
         }
     }
 
+    private func handleCartDrawerPad(_ event: LauncherPadEvent, state: BeamGamePageState) -> Bool {
+        let maxIdx = beamLink != nil ? 4 : 3
+        switch event {
+        case .up:
+            cartDrawerFocusIdx = max(0, cartDrawerFocusIdx - 1)
+            return true
+        case .down:
+            cartDrawerFocusIdx = min(maxIdx, cartDrawerFocusIdx + 1)
+            return true
+        case .a:
+            switch cartDrawerFocusIdx {
+            case 0: onManageCartridge(game)
+            case 1: if game.installKind == .cartridge, game.directoryURL != nil { showSaveSnapshotsSheet = true }
+            case 2: if game.installKind == .cartridge, game.directoryURL != nil { showDiagnosticsSheet = true }
+            case 3: showRemoveConfirm = true
+            case 4:
+                if let beamLink, beamLink.isPaired, !isSyncingDesign {
+                    syncDesignFromMac(beamLink: beamLink, gameDir: resolvedGameDir(state: state))
+                }
+            default: break
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
     @ViewBuilder
     private func cartridgeManagementDrawerSection(state: BeamGamePageState) -> some View {
         let design = VirtualCartDesignStore.load(
@@ -689,7 +728,7 @@ struct BeamGamePageView: View {
                         ? "Switch .nx versions, toggle cheats, export .nx or standalone .ipa"
                         : "Toggle cheats, manuals, export .nx or standalone .ipa",
                     destructive: false,
-                    focused: false,
+                    focused: cartDrawerFocusIdx == 0,
                     enabled: true
                 ) {
                     onManageCartridge(game)
@@ -703,7 +742,7 @@ struct BeamGamePageView: View {
                             ? "Auto backups & manual save slots · Played \(ConsolePlaytimeStore.formatDuration(played))"
                             : "Auto pre-launch backups & manual save slots",
                         destructive: false,
-                        focused: false,
+                        focused: cartDrawerFocusIdx == 1,
                         enabled: true
                     ) {
                         showSaveSnapshotsSheet = true
@@ -713,7 +752,7 @@ struct BeamGamePageView: View {
                         title: "Session Diagnostics & Logs…",
                         subtitle: "View [RED] lines, crash markers, PSO count & export bundle",
                         destructive: false,
-                        focused: false,
+                        focused: cartDrawerFocusIdx == 2,
                         enabled: true
                     ) {
                         showDiagnosticsSheet = true
@@ -816,7 +855,7 @@ struct BeamGamePageView: View {
                     title: "Remove from Beam…",
                     subtitle: "Free storage while optionally keeping your saves",
                     destructive: true,
-                    focused: false,
+                    focused: cartDrawerFocusIdx == 3,
                     enabled: true
                 ) {
                     showRemoveConfirm = true
@@ -852,7 +891,7 @@ struct BeamGamePageView: View {
                             ? "Pulls hero art, video, logo, icon & cart design over Beam Link"
                             : "Pair with your Mac in Build & Import or Settings first",
                         destructive: false,
-                        focused: false,
+                        focused: cartDrawerFocusIdx == 4,
                         enabled: beamLink.isPaired && !isSyncingDesign
                     ) {
                         syncDesignFromMac(beamLink: beamLink, gameDir: resolvedGameDir(state: state))

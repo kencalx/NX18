@@ -162,6 +162,9 @@ struct ConsoleSaveSnapshotsSheet: View {
     @State private var newSlotName: String = ""
     @State private var pendingRestore: ConsoleSaveSnapshot?
     @State private var statusMessage: String?
+    @State private var padToken: UUID?
+    @State private var padActive: Bool = false
+    @State private var focusedIndex: Int = 0   // 0: Save manual slot, 1...snapshots.count: restore row
 
     var body: some View {
         NavigationStack {
@@ -180,7 +183,7 @@ struct ConsoleSaveSnapshotsSheet: View {
                         Text("No snapshots yet. Automatic backups are saved before you launch a game once it has save data.")
                             .foregroundStyle(.secondary)
                     } else {
-                        ForEach(snapshots) { snap in
+                        ForEach(Array(snapshots.enumerated()), id: \.element.id) { idx, snap in
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
@@ -205,6 +208,7 @@ struct ConsoleSaveSnapshotsSheet: View {
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                             }
+                            .beamControllerFocus(padActive && focusedIndex == idx + 1, cornerRadius: 10)
                             .swipeActions(edge: .trailing) {
                                 Button("Delete", role: .destructive) {
                                     try? ConsoleSaveSnapshotManager.delete(id: snap.id, gameDir: gameDir)
@@ -229,7 +233,18 @@ struct ConsoleSaveSnapshotsSheet: View {
                     Button("Done") { dismiss() }
                 }
             }
-            .onAppear { reload() }
+            .onAppear {
+                reload()
+                padToken = BeamConsoleGamepad.shared.pushHandler { action in
+                    handlePad(action)
+                }
+            }
+            .onDisappear {
+                if let tok = padToken {
+                    BeamConsoleGamepad.shared.popHandler(tok)
+                    padToken = nil
+                }
+            }
             .confirmationDialog(
                 "Restore \"\(pendingRestore?.name ?? "")\"?",
                 isPresented: Binding(get: { pendingRestore != nil }, set: { if !$0 { pendingRestore = nil } }),
@@ -252,6 +267,34 @@ struct ConsoleSaveSnapshotsSheet: View {
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private func handlePad(_ action: BeamPadAction) {
+        let maxIdx = snapshots.count
+        switch action {
+        case .cancel:
+            if pendingRestore != nil { pendingRestore = nil } else { dismiss() }
+        case .up:
+            padActive = true
+            focusedIndex = max(0, focusedIndex - 1)
+        case .down:
+            padActive = true
+            focusedIndex = min(maxIdx, focusedIndex + 1)
+        case .confirm:
+            if focusedIndex == 0 {
+                createManual()
+            } else if snapshots.indices.contains(focusedIndex - 1) {
+                pendingRestore = snapshots[focusedIndex - 1]
+            }
+        case .actionX:
+            if focusedIndex > 0, snapshots.indices.contains(focusedIndex - 1) {
+                try? ConsoleSaveSnapshotManager.delete(id: snapshots[focusedIndex - 1].id, gameDir: gameDir)
+                reload()
+                focusedIndex = min(focusedIndex, snapshots.count)
+            }
+        default:
+            break
+        }
     }
 
     private func reload() {

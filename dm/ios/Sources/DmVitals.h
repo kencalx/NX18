@@ -21,6 +21,9 @@ int dm_vitals_battery(void);                        // percent, -1 unknown: the 
 int dm_vitals_timer_running(void);                  // tests: the one 1 s timer exists
 void dm_vitals_bench_start(void);                   // starts a 30 s benchmark window inside Vitals
 int dm_vitals_bench_status(char *out_title, int title_cap, char *out_sub, int sub_cap); // 0=idle, 1=running, 2=done
+void dm_vitals_peek(int force_if_off);              // shows Vitals for 5 s; if level == 0 and force_if_off != 0, shows a temporary Standard (level 1) peek
+void dm_vitals_hide_peek(void);                     // cancels peek timer and fades Vitals out (unless benchmark/VoiceOver/SwitchControl holds it)
+int dm_vitals_is_peeking(void);                     // 1 while visible in an active peek over gameplay, 0 when hidden
 extern NSString *const DmVitalsTickNotification;    // posted on the main queue after each tick while the menu is open
 #ifdef __cplusplus
 }

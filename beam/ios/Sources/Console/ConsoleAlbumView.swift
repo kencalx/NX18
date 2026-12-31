@@ -355,6 +355,7 @@ private struct AlbumCaptureDetailSheet: View {
     @State private var heroStatus: String?
     @State private var showShare: Bool = false
     @State private var showFriendPicker: Bool = false
+    @State private var padToken: UUID?
 
     var body: some View {
         NavigationStack {
@@ -468,6 +469,20 @@ private struct AlbumCaptureDetailSheet: View {
                 player = nil
             }
             .task {
+                padToken = BeamConsoleGamepad.shared.pushHandler { action in
+                    switch action {
+                    case .cancel:
+                        if showFriendPicker { showFriendPicker = false }
+                        else if showShare { showShare = false }
+                        else { dismiss() }
+                    case .confirm, .actionX:
+                        showShare = true
+                    case .actionY:
+                        if item.isVideo { Task { await exportTrimmedClip() } }
+                    default:
+                        break
+                    }
+                }
                 if item.isVideo {
                     let asset = AVURLAsset(url: item.url)
                     if let cm = try? await asset.load(.duration) {
@@ -475,6 +490,12 @@ private struct AlbumCaptureDetailSheet: View {
                         durationSeconds = secs
                         trimEnd = secs
                     }
+                }
+            }
+            .onDisappear {
+                if let tok = padToken {
+                    BeamConsoleGamepad.shared.popHandler(tok)
+                    padToken = nil
                 }
             }
             .sheet(isPresented: $showShare) {

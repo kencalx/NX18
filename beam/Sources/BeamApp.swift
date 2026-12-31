@@ -50,6 +50,17 @@ import SwiftUI
                         if settings.beamSyncEnabled && !BeamLinkServer.shared.isRunning {
                             BeamLinkServer.shared.start(library: library)
                         }
+                        DistributedNotificationCenter.default().addObserver(
+                            forName: Notification.Name("org.nx18.beam.returnToOverview"),
+                            object: nil,
+                            queue: .main
+                        ) { _ in
+                            MainActor.assumeIsolated {
+                                library.settingsRequest = nil
+                                NSApp.activate(ignoringOtherApps: true)
+                                NSApp.windows.first(where: { $0.isVisible || $0.isMiniaturized })?.makeKeyAndOrderFront(nil)
+                            }
+                        }
                     }
                     delegate.open = { urls in
                         for u in urls {

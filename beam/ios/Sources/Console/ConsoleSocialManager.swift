@@ -218,6 +218,11 @@ final class ConsoleSocialManager {
         guard isGameplayMode != active else { return }
         isGameplayMode = active
         if active {
+            nearbyPeers.removeAll()
+            if acceptedFriends.isEmpty {
+                pauseForGameplayOrBackground()
+                return
+            }
             if !isStarted {
                 start()
             } else if isPaused {

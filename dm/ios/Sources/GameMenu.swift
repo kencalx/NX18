@@ -167,7 +167,11 @@ private let systemMenuRoot = UIMenu.Identifier("org.nx18.game-menu")
         NX18Discord.openSupport(gameName: ctx.displayName, gameVersion: ctx.displayVersion, preset: preset)
     }
     var last: [GameMenuItem] = []
-    if let m = gameMenuModel { last.append(settingsAtStartRow(m)) }
+    if let m = gameMenuModel {
+        last.append(settingsAtStartRow(m))
+    } else if NX18GameContext.activeFromRuntime().isBeamMultiGame {
+        last.append(GameMenuExit.make(title: "Exit and return to Overview", note: "Ends the game and returns to Beam Overview; unsaved progress is lost", yes: "Exit to Overview") { dm_exit_to_gate() })
+    }
     sections.append(GameMenuSection(id: "section:app", heading: "More", items: [shot, clip, record] + last + [share, discord]))
     #else
     sections.append(GameMenuSection(id: "section:app", heading: "More", items: macMoreRows()))
@@ -233,6 +237,15 @@ let gameMenuTileOrder = ["DM_OPMODE", "DM_FULLSCREEN", "DM_RUMBLE"]   // the Mac
     #endif
     let more = flat.filter { gameMenuMoreIDs.contains($0.id) }
     home.doors.append(GameMenuItem(id: "door.more", title: "More", subtitle: gameMenuMoreSummary, symbol: "ellipsis.circle", kind: .submenu([GameMenuSection(id: "more.all", inline: false, items: more)])))
+    #if os(iOS)
+    if NX18GameContext.activeFromRuntime().isBeamMultiGame {
+        home.doors.append(GameMenuExit.make(title: "Exit to Overview", note: "Return to Beam library", yes: "Exit to Overview") { dm_exit_to_gate() })
+    }
+    #else
+    if MacExitTarget.of(ProcessInfo.processInfo.environment) == .beam {
+        home.doors.append(GameMenuExit.make(title: "Exit to Overview", note: "Return to NX 18 Beam", yes: "Exit to Overview") { macExitToGate() })
+    }
+    #endif
     return home
 }
 
@@ -478,7 +491,7 @@ enum GameMenuExit {
 @MainActor func settingsAtStartRow(_ m: LauncherModel) -> GameMenuItem {
     let ctx = NX18GameContext.activeFromRuntime()
     if ctx.isBeamMultiGame {
-        return GameMenuExit.make(title: "Exit and return to Beam", note: "Ends the game; unsaved progress is lost", yes: "Exit to Beam") { dm_exit_to_gate() }
+        return GameMenuExit.make(title: "Exit and return to Overview", note: "Ends the game and returns to Beam Overview; unsaved progress is lost", yes: "Exit to Overview") { dm_exit_to_gate() }
     }
     return GameMenuExit.make { dm_exit_to_gate() }
 }
@@ -545,7 +558,7 @@ enum MacExitTarget: Equatable, Sendable {
 
 @MainActor func macExitRow() -> GameMenuItem {
     MacExitTarget.of(ProcessInfo.processInfo.environment) == .beam
-        ? GameMenuExit.make(title: "Exit and return to Beam", note: "Ends the game; unsaved progress is lost", yes: "Exit to Beam") { macExitToGate() }
+        ? GameMenuExit.make(title: "Exit and return to Overview", note: "Ends the game and returns to NX 18 Beam; unsaved progress is lost", yes: "Exit to Overview") { macExitToGate() }
         : GameMenuExit.make { macExitToGate() }
 }
 
@@ -555,6 +568,12 @@ enum MacExitTarget: Equatable, Sendable {
 @MainActor func macExitToGate() {
     switch MacExitTarget.of(ProcessInfo.processInfo.environment) {
     case .beam:
+        DistributedNotificationCenter.default().postNotificationName(
+            Notification.Name("org.nx18.beam.returnToOverview"),
+            object: nil,
+            userInfo: nil,
+            deliverImmediately: true
+        )
         if let beam = NSRunningApplication.runningApplications(withBundleIdentifier: MacExitTarget.beamBundleID).first {
             _ = beam.activate(from: NSRunningApplication.current, options: [])
         } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: MacExitTarget.beamBundleID) {

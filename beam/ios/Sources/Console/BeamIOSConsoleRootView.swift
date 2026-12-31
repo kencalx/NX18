@@ -203,6 +203,11 @@ struct BeamIOSConsoleRootView: View {
     @State private var isPhoneScreenDimmed: Bool = false
     @State private var connectedPadCount: Int = 0
     @State private var pendingPairPrompt: (host: String, port: UInt16, code: String)?
+    @State private var emptyToolsExpanded: Bool = false
+    @State private var emptyPadToken: UUID?
+    @State private var emptyPadActive: Bool = false
+    @State private var emptyFocusID: String = "addCart"
+    @State private var releasedForGameplay: Bool = false
 
     private var cartridgeGames: [ConsoleGameItem] {
         library.games.filter { $0.installKind == .cartridge }
@@ -226,7 +231,9 @@ struct BeamIOSConsoleRootView: View {
         GeometryReader { rootGeo in
             let safeArea = rootGeo.safeAreaInsets
             ZStack {
-                if cartridgeGames.isEmpty {
+                if releasedForGameplay {
+                    Color.black.ignoresSafeArea()
+                } else if cartridgeGames.isEmpty {
                     emptyConsoleDeck
                 } else {
                     swipableGameDeck(safeArea: safeArea)
@@ -268,6 +275,8 @@ struct BeamIOSConsoleRootView: View {
                 settingsInitialCategory = .player
                 showSettingsSheet = true
             }
+            LauncherLinkMonitor.shared.resumeIfNeeded()
+            consumeReturnToOverviewIfNeeded()
             refreshTVState()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { _ in
@@ -348,6 +357,8 @@ struct BeamIOSConsoleRootView: View {
                 packaging: packaging
             )
             if phase == .active {
+                LauncherLinkMonitor.shared.resumeIfNeeded()
+                consumeReturnToOverviewIfNeeded()
                 signingEnv.detectSideloaders()
                 profile.lookAtFolder()
                 ConsolePlaytimeStore.shared.finalizePendingSessionIfNeeded()
@@ -394,10 +405,44 @@ struct BeamIOSConsoleRootView: View {
         .onChange(of: router.pendingAction) { _, _ in
             processPendingDeepLink()
         }
-        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("NX18BeamWillEnterGameplay"))) { _ in
-            beamLink.teardownForGameplay()
-            ConsoleSocialManager.shared.setGameplayMode(true)
+        .onChange(of: showStreamSheet) { _, shown in
+            if !shown { consumeReturnToOverviewIfNeeded() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("NX18BeamWillEnterGameplay"))) { _ in
+            releaseAllUIResourcesForGameplay()
+        }
+    }
+
+    private func consumeReturnToOverviewIfNeeded() {
+        let ud = UserDefaults.standard
+        if ud.bool(forKey: "nx18.beam.returnToOverview") {
+            ud.removeObject(forKey: "nx18.beam.returnToOverview")
+            if !cartridgeGames.isEmpty && !releasedForGameplay {
+                showOverviewGrid = true
+            }
+        }
+    }
+
+    private func releaseAllUIResourcesForGameplay() {
+        beamLink.teardownForGameplay()
+        ConsoleSocialManager.shared.setGameplayMode(true)
+        ConsoleImageCache.invalidate()
+        VirtualCartDesignStore.purgeMemoryCache()
+        deckStore.purgeAllForGameplay()
+        NX18MiiStore.shared.purgeMemoryForGameplay()
+        LauncherLinkMonitor.shared.pauseForGameplay()
+        BeamConsoleGamepad.shared.stopForGameplay()
+        LauncherTV.gate(nil)
+        backdropImage = nil
+        showOverviewGrid = false
+        showQuickHubSheet = false
+        showBuildImportSheet = false
+        showStreamSheet = false
+        showAlbumSheet = false
+        showFriendsSheet = false
+        showSettingsSheet = false
+        sheetGame = nil
+        releasedForGameplay = true
     }
 
     private func withModalModifiers<Content: View>(_ content: Content) -> some View {
@@ -872,6 +917,97 @@ struct BeamIOSConsoleRootView: View {
 
     // MARK: - Empty Console Deck Onboarding
 
+    private var emptyToolItems: [Switch2ToolChipItem] {
+        [
+            Switch2ToolChipItem(id: "tool.add", systemImage: "plus", title: "Add Cart", accessibilityLabel: "Add or Build Virtual Cart") {
+                importInitialMode = nil
+                importAutoOpenQR = false
+                showBuildImportSheet = true
+            },
+            Switch2ToolChipItem(id: "tool.stream", systemImage: "play.display", title: "Stream", accessibilityLabel: "Beam Stream") {
+                showStreamSheet = true
+            },
+            Switch2ToolChipItem(id: "tool.album", systemImage: "photo.on.rectangle.angled", title: "Album", accessibilityLabel: "Captures Album") {
+                showAlbumSheet = true
+            },
+            Switch2ToolChipItem(id: "tool.settings", systemImage: "gearshape.fill", title: "Settings", accessibilityLabel: "System Settings") {
+                showSettingsSheet = true
+            },
+            Switch2ToolChipItem(id: "tool.search", systemImage: "magnifyingglass", title: "Search", accessibilityLabel: "Quick Jump") {
+                showQuickHubSheet = true
+            },
+        ]
+    }
+
+    private var emptyFocusOrder: [String] {
+        var ids = ["profile", "friends"]
+        if emptyToolsExpanded {
+            ids.append(contentsOf: emptyToolItems.map(\.id))
+        } else {
+            ids.append("tools.collapsed")
+        }
+        if !onboardingSkipSteps {
+            ids.append(contentsOf: ["step.signing", "step.cloud", "step.external"])
+        }
+        ids.append(contentsOf: ["addCart", "pairMac", "skipSetup"])
+        return ids
+    }
+
+    private func handleEmptyDeckPad(_ action: BeamPadAction) {
+        guard cartridgeGames.isEmpty && !showSettingsSheet && !showFriendsSheet && !showBuildImportSheet && !showStreamSheet && !showAlbumSheet && !showQuickHubSheet else { return }
+        let order = emptyFocusOrder
+        let cur = order.firstIndex(of: emptyFocusID) ?? 0
+        switch action {
+        case .left, .up:
+            emptyPadActive = true
+            let nextID = order[max(0, cur - 1)]
+            if !nextID.hasPrefix("tool.") && emptyToolsExpanded {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { emptyToolsExpanded = false }
+            }
+            emptyFocusID = nextID
+        case .right, .down:
+            emptyPadActive = true
+            let nextID = order[min(order.count - 1, cur + 1)]
+            if nextID == "tools.collapsed" {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { emptyToolsExpanded = true }
+                emptyFocusID = emptyToolItems[0].id
+            } else {
+                if !nextID.hasPrefix("tool.") && emptyToolsExpanded {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { emptyToolsExpanded = false }
+                }
+                emptyFocusID = nextID
+            }
+        case .cancel:
+            if emptyToolsExpanded {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { emptyToolsExpanded = false }
+                if emptyFocusID.hasPrefix("tool.") { emptyFocusID = "friends" }
+            }
+        case .confirm:
+            switch emptyFocusID {
+            case "profile", "step.signing": showSettingsSheet = true
+            case "friends": showFriendsSheet = true
+            case "tools.collapsed":
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { emptyToolsExpanded = true }
+                emptyFocusID = emptyToolItems[0].id
+            case "step.cloud": showOnboardingCloudPicker = true
+            case "step.external": showOnboardingCartFolderPicker = true
+            case "addCart":
+                importInitialMode = nil; importAutoOpenQR = false; showBuildImportSheet = true
+            case "pairMac":
+                importInitialMode = .fromMac; importAutoOpenQR = true; showBuildImportSheet = true
+            case "skipSetup":
+                onboardingSkipSteps.toggle()
+            default:
+                if let tool = emptyToolItems.first(where: { $0.id == emptyFocusID }) {
+                    emptyToolsExpanded = false
+                    tool.action()
+                }
+            }
+        default:
+            break
+        }
+    }
+
     private var emptyConsoleDeck: some View {
         ZStack {
             ConsoleAmbientBackdrop(image: nil)
@@ -889,6 +1025,7 @@ struct BeamIOSConsoleRootView: View {
                         .frame(width: 38, height: 38)
                         .clipShape(Circle())
                         .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 1.5))
+                        .beamControllerCircleFocus(emptyPadActive && emptyFocusID == "profile")
                     }
                     .buttonStyle(.plain)
 
@@ -927,71 +1064,21 @@ struct BeamIOSConsoleRootView: View {
                         .foregroundStyle(.white)
                         .frame(width: 38, height: 38)
                         .background(Circle().fill(Color.white.opacity(0.12)))
+                        .beamControllerCircleFocus(emptyPadActive && emptyFocusID == "friends")
                     }
                     .buttonStyle(NX18PressStyle())
                     .accessibilityLabel("Friends")
 
-                    Button {
-                        importInitialMode = nil
-                        importAutoOpenQR = false
-                        showBuildImportSheet = true
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
-                            .background(Circle().fill(Color.white.opacity(0.12)))
-                    }
-                    .buttonStyle(NX18PressStyle())
-                    .accessibilityLabel("Add or Build Virtual Cart")
-
-                    Button {
-                        showStreamSheet = true
-                    } label: {
-                        Image(systemName: "play.display")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
-                            .background(Circle().fill(Color.white.opacity(0.12)))
-                    }
-                    .buttonStyle(NX18PressStyle())
-                    .accessibilityLabel("Beam Stream")
-
-                    Button {
-                        showAlbumSheet = true
-                    } label: {
-                        Image(systemName: "photo.on.rectangle.angled")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
-                            .background(Circle().fill(Color.white.opacity(0.12)))
-                    }
-                    .buttonStyle(NX18PressStyle())
-                    .accessibilityLabel("Captures Album")
-
-                    Button {
-                        showSettingsSheet = true
-                    } label: {
-                        Image(systemName: "gearshape.fill")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
-                            .background(Circle().fill(Color.white.opacity(0.12)))
-                    }
-                    .buttonStyle(NX18PressStyle())
-                    .accessibilityLabel("System Settings")
-
-                    Button {
-                        showQuickHubSheet = true
-                    } label: {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
-                            .background(Circle().fill(Color.white.opacity(0.12)))
-                    }
-                    .buttonStyle(NX18PressStyle())
-                    .accessibilityLabel("Quick Jump")
+                    Switch2CollapsibleToolsChip(
+                        items: emptyToolItems,
+                        isExpanded: $emptyToolsExpanded,
+                        pillHeight: 38,
+                        iconSize: 15,
+                        showLabels: false,
+                        focusedItemID: emptyPadActive ? emptyFocusID : nil,
+                        collapsedFocused: emptyPadActive && emptyFocusID == "tools.collapsed",
+                        darkSurfaceOnly: true
+                    )
                 }
                 .padding(.horizontal, 22)
                 .padding(.top, 14)
@@ -1063,6 +1150,7 @@ struct BeamIOSConsoleRootView: View {
                                 .padding(.horizontal, 18)
                                 .padding(.vertical, 12)
                                 .background(Capsule().fill(IOSWidgetTheme.switchRed))
+                                .beamControllerCapsuleFocus(emptyPadActive && emptyFocusID == "addCart")
                         }
                         .buttonStyle(NX18PressStyle())
 
@@ -1078,6 +1166,7 @@ struct BeamIOSConsoleRootView: View {
                                 .padding(.vertical, 12)
                                 .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.32)))
                                 .overlay(Capsule().strokeBorder(IOSWidgetTheme.cyan.opacity(0.6), lineWidth: 1))
+                                .beamControllerCapsuleFocus(emptyPadActive && emptyFocusID == "pairMac")
                         }
                         .buttonStyle(NX18PressStyle())
 
@@ -1091,6 +1180,7 @@ struct BeamIOSConsoleRootView: View {
                                 .padding(.vertical, 12)
                                 .background(Capsule().fill(Color.white.opacity(0.14)))
                                 .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
+                                .beamControllerCapsuleFocus(emptyPadActive && emptyFocusID == "skipSetup")
                         }
                         .buttonStyle(NX18PressStyle())
                     }
@@ -1102,6 +1192,17 @@ struct BeamIOSConsoleRootView: View {
                 .padding(.horizontal, 20)
 
                 Spacer()
+            }
+        }
+        .onAppear {
+            emptyPadToken = BeamConsoleGamepad.shared.pushHandler { action in
+                handleEmptyDeckPad(action)
+            }
+        }
+        .onDisappear {
+            if let tok = emptyPadToken {
+                BeamConsoleGamepad.shared.popHandler(tok)
+                emptyPadToken = nil
             }
         }
     }

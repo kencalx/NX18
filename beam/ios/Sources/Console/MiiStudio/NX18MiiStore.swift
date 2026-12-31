@@ -91,6 +91,11 @@ public final class NX18MiiStore {
         reload()
     }
 
+    public func purgeMemoryForGameplay() {
+        statusNote = nil
+        ledger = NX18MiiDatabaseLedger()
+    }
+
     public func reload() {
         let fm = FileManager.default
         if let data = try? Data(contentsOf: databaseJSONURL),

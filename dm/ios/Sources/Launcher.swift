@@ -32,11 +32,18 @@ final class LauncherLinkMonitor: ObservableObject {
     @Published private(set) var symbolName: String = "wifi"
     @Published private(set) var statusLabel: String = "Wi-Fi"
 
-    private let monitor = NWPathMonitor()
+    private var monitor: NWPathMonitor?
     private let queue = DispatchQueue(label: "nx18.launcher.link-monitor", qos: .utility)
+    private var isPausedForGameplay = false
 
     private init() {
-        monitor.pathUpdateHandler = { [weak self] path in
+        startMonitor()
+    }
+
+    private func startMonitor() {
+        guard monitor == nil else { return }
+        let m = NWPathMonitor()
+        m.pathUpdateHandler = { [weak self] path in
             let (symbol, label) = Self.describe(path: path)
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -44,7 +51,20 @@ final class LauncherLinkMonitor: ObservableObject {
                 if self.statusLabel != label { self.statusLabel = label }
             }
         }
-        monitor.start(queue: queue)
+        monitor = m
+        m.start(queue: queue)
+    }
+
+    func pauseForGameplay() {
+        isPausedForGameplay = true
+        monitor?.cancel()
+        monitor = nil
+    }
+
+    func resumeIfNeeded() {
+        guard isPausedForGameplay || monitor == nil else { return }
+        isPausedForGameplay = false
+        startMonitor()
     }
 
     private nonisolated static func describe(path: NWPath) -> (String, String) {
@@ -180,6 +200,159 @@ struct LauncherDeckChrome {
     var onInteractiveDragChanged: ((Bool) -> Void)? = nil
     var canAnimateLaunch: (() -> Bool)? = nil
     var extraCartridgeDrawerSection: (() -> AnyView)? = nil
+    var extraCartridgeDrawerPadHandler: ((LauncherPadEvent) -> Bool)? = nil
+}
+
+struct Switch2ToolChipItem: Identifiable {
+    let id: String
+    let systemImage: String
+    var title: String? = nil
+    let accessibilityLabel: String
+    let action: () -> Void
+}
+
+/// Reusable Switch 2 Liquid Glass collapsible top-bar tools chip (`+`, `Stream`, `Album`, `Settings`, `Search`).
+/// Stays collapsed into a single `ellipsis` chip until tapped, hovered, or highlighted by controller focus.
+struct Switch2CollapsibleToolsChip: View {
+    let items: [Switch2ToolChipItem]
+    @Binding var isExpanded: Bool
+    var pillHeight: CGFloat = 36
+    var iconSize: CGFloat = 14
+    var showLabels: Bool = false
+    var large: Bool = false
+    var focusedItemID: String? = nil
+    var collapsedFocused: Bool = false
+    var darkSurfaceOnly: Bool = false
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: large ? 8 : 6) {
+            if isExpanded {
+                ForEach(items) { item in
+                    let isItemFocused = focusedItemID == item.id
+                    Button {
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
+                            isExpanded = false
+                        }
+                        item.action()
+                    } label: {
+                        HStack(spacing: large ? 7 : 5) {
+                            Image(systemName: item.systemImage)
+                                .font(.system(size: iconSize, weight: .semibold))   // system: symbol
+                            if showLabels, let title = item.title {
+                                Text(title)
+                                    .nxFont(large ? .callout : .caption, weight: .semibold)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .foregroundStyle(darkSurfaceOnly ? .white : GateColor.text)
+                        .padding(.horizontal, (showLabels && item.title != nil) ? (large ? 14 : 11) : 0)
+                        .frame(minWidth: pillHeight, minHeight: pillHeight)
+                        .frame(height: pillHeight)
+                        .modifier(ToolChipSurface(
+                            isCapsule: showLabels && item.title != nil,
+                            darkSurfaceOnly: darkSurfaceOnly,
+                            focused: isItemFocused
+                        ))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(NX18PressStyle())
+                    .accessibilityLabel(item.accessibilityLabel)
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.84, anchor: .leading).combined(with: .opacity))
+                }
+
+                Button {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
+                        isExpanded = false
+                    }
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: max(11, iconSize - 2), weight: .bold))   // system: symbol
+                        .foregroundStyle(darkSurfaceOnly ? .white.opacity(0.82) : GateColor.muted)
+                        .frame(width: max(28, pillHeight - 6), height: pillHeight)
+                        .modifier(ToolChipSurface(isCapsule: false, darkSurfaceOnly: darkSurfaceOnly, focused: false))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(NX18PressStyle())
+                .accessibilityLabel("Collapse tools")
+                .transition(reduceMotion ? .opacity : .scale(scale: 0.8, anchor: .leading).combined(with: .opacity))
+            } else {
+                Button {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
+                        isExpanded = true
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: iconSize + 1, weight: .bold))   // system: symbol
+                        .foregroundStyle(darkSurfaceOnly ? .white : GateColor.text)
+                        .frame(width: pillHeight, height: pillHeight)
+                        .modifier(ToolChipSurface(isCapsule: false, darkSurfaceOnly: darkSurfaceOnly, focused: collapsedFocused))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(NX18PressStyle())
+                .accessibilityLabel("More tools")
+                .accessibilityHint("Expands Add Cart, Stream, Album, Settings, and Search")
+            }
+        }
+        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82), value: isExpanded)
+        .onHover { hovering in
+            if hovering && !isExpanded {
+                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
+                    isExpanded = true
+                }
+            }
+        }
+        .onChange(of: collapsedFocused) { _, nowFocused in
+            if nowFocused && !isExpanded {
+                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
+                    isExpanded = true
+                }
+            }
+        }
+    }
+
+    private struct ToolChipSurface: ViewModifier {
+        let isCapsule: Bool
+        let darkSurfaceOnly: Bool
+        let focused: Bool
+
+        func body(content: Content) -> some View {
+            if darkSurfaceOnly {
+                content
+                    .background(
+                        Group {
+                            if isCapsule { Capsule().fill(Color.white.opacity(0.14)) }
+                            else { Circle().fill(Color.white.opacity(0.14)) }
+                        }
+                    )
+                    .overlay {
+                        if focused {
+                            if isCapsule { Capsule().strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5) }
+                            else { Circle().strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5) }
+                        }
+                    }
+            } else if isCapsule {
+                content
+                    .nx18Surface(Capsule(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
+                    .overlay {
+                        if focused { Capsule().strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5) }
+                    }
+            } else {
+                content
+                    .nx18Surface(Circle(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
+                    .overlay {
+                        if focused { Circle().strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5) }
+                    }
+            }
+        }
+    }
+}
+
+private enum DeckFocusZone: Equatable {
+    case topBar(String)
+    case hero(String)
+    case dock
 }
 
 // The settings screen. Internal (not private) so a harness or a preview can show it with its own model and content
@@ -223,6 +396,11 @@ struct LauncherView: View {
     private var heroVideoActive: Bool { content.artVideo != nil && isPageActive && !reduceMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dockFocus: Int = 0         // controller focus on Switch2DockBar: 0 = Play, 1... = dock tab
+    @State private var deckFocusZone: DeckFocusZone = .hero("play")
+    @State private var toolsChipExpanded: Bool = false
+    @State private var filesFocusIndex: Int = 0
+    @State private var filesActionTrigger: Int = 0
+    @State private var filesRowCount: Int = 0
     @State private var appearance: NX18Appearance = NX18Appearance.current
     @ObservedObject private var linkMonitor = LauncherLinkMonitor.shared
     @State private var batteryLevel: Float = -1   // UIDevice batteryLevel (0...1, or -1 if unavailable)
@@ -242,6 +420,7 @@ struct LauncherView: View {
         _shared = ObservedObject(wrappedValue: shared ?? LauncherShared(artFocus: artwork.focus))
         self.tv = tv
         _arrived = State(initialValue: (tv || deckChrome != nil) ? true : LauncherView.arrivedOnce)   // deck pages appear immediately for smooth horizontal paging
+        _deckFocusZone = State(initialValue: deckChrome != nil ? .hero("play") : .dock)
     }
 
     // The TV's copy of this Gate (LauncherTV): the same model and shared state, the content and art this screen opened with
@@ -370,7 +549,7 @@ struct LauncherView: View {
                                 axis: .vertical,
                                 tabs: dockTabs,
                                 showPlayButton: showsDockPlay,
-                                focusedIndex: (pad.connected && dockTab == nil && sheet == nil && !cardOpen && !cloudPicking) ? dockFocus : nil,
+                                focusedIndex: (pad.connected && dockTab == nil && sheet == nil && !cardOpen && !cloudPicking && deckFocusZone == .dock) ? dockFocus : nil,
                                 immersive: appearance.isImmersive,
                                 large: isPad,
                                 play: { start() }
@@ -404,7 +583,7 @@ struct LauncherView: View {
                                 axis: .horizontal,
                                 tabs: dockTabs,
                                 showPlayButton: showsDockPlay,
-                                focusedIndex: (pad.connected && dockTab == nil && sheet == nil && !cardOpen && !cloudPicking) ? dockFocus : nil,
+                                focusedIndex: (pad.connected && dockTab == nil && sheet == nil && !cardOpen && !cloudPicking && deckFocusZone == .dock) ? dockFocus : nil,
                                 immersive: appearance.isImmersive,
                                 large: isPad,
                                 play: { start() }
@@ -493,12 +672,67 @@ struct LauncherView: View {
         )
     }
 
+    private var topBarToolItems: [Switch2ToolChipItem] {
+        guard let deck = deckChrome, !tv else { return [] }
+        var items: [Switch2ToolChipItem] = [
+            Switch2ToolChipItem(id: "tool.add", systemImage: "plus", title: nil, accessibilityLabel: "Add or Build Virtual Cart", action: deck.onOpenAddCart)
+        ]
+        if let openStream = deck.onOpenStream {
+            items.append(Switch2ToolChipItem(id: "tool.stream", systemImage: "play.display", title: "Stream", accessibilityLabel: "Beam Stream", action: openStream))
+        }
+        if let openAlbum = deck.onOpenAlbum {
+            items.append(Switch2ToolChipItem(id: "tool.album", systemImage: "photo.on.rectangle.angled", title: nil, accessibilityLabel: "Captures Album", action: openAlbum))
+        }
+        if let openSettings = deck.onOpenSettings {
+            items.append(Switch2ToolChipItem(id: "tool.settings", systemImage: "gearshape.fill", title: nil, accessibilityLabel: "System Settings", action: openSettings))
+        }
+        if let openQuickHub = deck.onOpenQuickHub {
+            items.append(Switch2ToolChipItem(id: "tool.search", systemImage: "magnifyingglass", title: nil, accessibilityLabel: "Quick Jump", action: openQuickHub))
+        }
+        return items
+    }
+
+    private var activeTopBarFocusID: String? {
+        guard pad.connected && dockTab == nil && sheet == nil && !cardOpen && !cloudPicking else { return nil }
+        if case .topBar(let id) = deckFocusZone { return id }
+        return nil
+    }
+
+    private var activeHeroFocusID: String? {
+        guard pad.connected && dockTab == nil && sheet == nil && !cardOpen && !cloudPicking else { return nil }
+        if case .hero(let id) = deckFocusZone { return id }
+        return nil
+    }
+
+    private var topBarFocusIDs: [String] {
+        var ids = ["profile"]
+        if let deck = deckChrome, !tv {
+            ids.append("overview")
+            if deck.onOpenFriends != nil { ids.append("friends") }
+            if toolsChipExpanded {
+                ids.append(contentsOf: topBarToolItems.map(\.id))
+            } else {
+                ids.append("tools.collapsed")
+            }
+        }
+        return ids
+    }
+
+    private var heroFocusIDs: [String] {
+        var ids: [String] = []
+        if deckChrome?.onInviteFriends != nil { ids.append("invite") }
+        ids.append("guide")
+        ids.append("play")
+        return ids
+    }
+
     private func switch2TopBar(wide: Bool, isPad: Bool) -> some View {
         let avatarSize: CGFloat = isPad ? 48 : (wide ? 38 : 34)
         let pillHeight: CGFloat = isPad ? 46 : (wide ? 36 : 32)
         let iconSize: CGFloat = isPad ? 17 : (wide ? 14 : 13)
         let clusterSpacing: CGFloat = isPad ? 10 : (wide ? 8 : 6)
         let showPillLabels = wide || isPad
+        let topFocus = activeTopBarFocusID
 
         let profileButton = Button {
             if !tv { openCard() }
@@ -508,6 +742,11 @@ struct LauncherView: View {
                 .frame(width: avatarSize, height: avatarSize)
                 .clipShape(Circle())
                 .overlay(Circle().strokeBorder(Color.white.opacity(scheme == .light ? 0.95 : 0.25), lineWidth: 2))
+                .overlay {
+                    if topFocus == "profile" {
+                        Circle().strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5).padding(-3)
+                    }
+                }
                 .shadow(color: Color.black.opacity(scheme == .light ? 0.10 : 0.35), radius: 5, y: 2)
         }
         .buttonStyle(.plain)
@@ -557,6 +796,11 @@ struct LauncherView: View {
                     .padding(.horizontal, showPillLabels ? (isPad ? 15 : 12) : 9)
                     .frame(height: pillHeight)
                     .nx18Surface(Capsule(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
+                    .overlay {
+                        if topFocus == "overview" {
+                            Capsule().strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+                        }
+                    }
                     .contentShape(Capsule())
                 }
                 .buttonStyle(NX18PressStyle())
@@ -576,6 +820,11 @@ struct LauncherView: View {
                         .padding(.horizontal, showPillLabels ? (isPad ? 15 : 12) : 9)
                         .frame(height: pillHeight)
                         .nx18Surface(Capsule(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
+                        .overlay {
+                            if topFocus == "friends" {
+                                Capsule().strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+                            }
+                        }
                         .overlay(alignment: .topTrailing) {
                             if deck.friendsUnreadCount > 0 {
                                 Text(deck.friendsUnreadCount > 9 ? "9+" : "\(deck.friendsUnreadCount)")
@@ -599,75 +848,16 @@ struct LauncherView: View {
                     .accessibilityLabel(deck.friendsUnreadCount > 0 ? "Friends (\(deck.friendsUnreadCount) unread)" : "Friends")
                 }
 
-                Button(action: deck.onOpenAddCart) {
-                    Image(systemName: "plus")
-                        .font(.system(size: iconSize + 1, weight: .bold))   // system: symbol
-                        .foregroundStyle(GateColor.text)
-                        .frame(width: pillHeight, height: pillHeight)
-                        .nx18Surface(Circle(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(NX18PressStyle())
-                .accessibilityLabel("Add or Build Virtual Cart")
-
-                if let openStream = deck.onOpenStream {
-                    Button(action: openStream) {
-                        HStack(spacing: isPad ? 7 : 5) {
-                            Image(systemName: "play.display")
-                                .font(.system(size: iconSize, weight: .semibold))   // system: symbol
-                            if showPillLabels {
-                                Text("Stream")
-                                    .nxFont(isPad ? .callout : .caption, weight: .semibold)
-                            }
-                        }
-                        .foregroundStyle(GateColor.text)
-                        .padding(.horizontal, showPillLabels ? (isPad ? 15 : 11) : 9)
-                        .frame(height: pillHeight)
-                        .nx18Surface(Capsule(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(NX18PressStyle())
-                    .accessibilityLabel("Beam Stream")
-                }
-
-                if let openAlbum = deck.onOpenAlbum {
-                    Button(action: openAlbum) {
-                        Image(systemName: "photo.on.rectangle.angled")
-                            .font(.system(size: iconSize, weight: .semibold))   // system: symbol
-                            .foregroundStyle(GateColor.text)
-                            .frame(width: pillHeight, height: pillHeight)
-                            .nx18Surface(Circle(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(NX18PressStyle())
-                    .accessibilityLabel("Captures Album")
-                }
-
-                if let openSettings = deck.onOpenSettings {
-                    Button(action: openSettings) {
-                        Image(systemName: "gearshape.fill")
-                            .font(.system(size: iconSize, weight: .semibold))   // system: symbol
-                            .foregroundStyle(GateColor.text)
-                            .frame(width: pillHeight, height: pillHeight)
-                            .nx18Surface(Circle(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(NX18PressStyle())
-                    .accessibilityLabel("System Settings")
-                }
-
-                if let openQuickHub = deck.onOpenQuickHub {
-                    Button(action: openQuickHub) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: iconSize, weight: .semibold))   // system: symbol
-                            .foregroundStyle(GateColor.text)
-                            .frame(width: pillHeight, height: pillHeight)
-                            .nx18Surface(Circle(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(NX18PressStyle())
-                    .accessibilityLabel("Quick Jump")
-                }
+                Switch2CollapsibleToolsChip(
+                    items: topBarToolItems,
+                    isExpanded: $toolsChipExpanded,
+                    pillHeight: pillHeight,
+                    iconSize: iconSize,
+                    showLabels: showPillLabels,
+                    large: isPad,
+                    focusedItemID: topFocus,
+                    collapsedFocused: topFocus == "tools.collapsed"
+                )
             }
         }
 
@@ -855,6 +1045,7 @@ struct LauncherView: View {
                             let hasMedia = (artwork.art != nil || heroVideoActive) && !cardOpen
                             let switchRed = Color(red: 0xE6 / 255.0, green: 0x00 / 255.0, blue: 0x12 / 255.0)
                             let actionMinHeight: CGFloat = isPad ? 50 : 40
+                            let heroFocus = activeHeroFocusID
                             GlassEffectContainer(spacing: isPad ? 10 : 8) {
                                 HStack(spacing: isPad ? 10 : 8) {
                                     if let onInvite = deckChrome?.onInviteFriends {
@@ -874,6 +1065,11 @@ struct LauncherView: View {
                                             .padding(.horizontal, isPad ? 18 : (wide ? 14 : 12))
                                             .frame(minHeight: actionMinHeight)
                                             .nx18Surface(Capsule(), fill: Color.white.opacity(0.22), hairline: Color.white.opacity(0.32), tint: Color.black.opacity(0.18), interactive: true, art: hasMedia)
+                                            .overlay {
+                                                if heroFocus == "invite" {
+                                                    Capsule().strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+                                                }
+                                            }
                                             .contentShape(Capsule())
                                         }
                                         .buttonStyle(NX18HeroButtonStyle())
@@ -896,6 +1092,11 @@ struct LauncherView: View {
                                             .padding(.horizontal, isPad ? 18 : 14)
                                             .frame(minHeight: actionMinHeight)
                                             .nx18Surface(Capsule(), fill: Color.white.opacity(0.22), hairline: Color.white.opacity(0.32), tint: Color.black.opacity(0.18), interactive: true, art: hasMedia)
+                                            .overlay {
+                                                if heroFocus == "guide" {
+                                                    Capsule().strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+                                                }
+                                            }
                                             .contentShape(Capsule())
                                     }
                                     .buttonStyle(NX18HeroButtonStyle())
@@ -916,6 +1117,11 @@ struct LauncherView: View {
                                             .padding(.horizontal, isPad ? 22 : 16)
                                             .frame(minHeight: actionMinHeight)
                                             .nx18Surface(Capsule(), fill: switchRed, hairline: .clear, tint: switchRed.opacity(0.85), interactive: true, art: hasMedia)
+                                            .overlay {
+                                                if heroFocus == "play" {
+                                                    Capsule().strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 3)
+                                                }
+                                            }
                                             .contentShape(Capsule())
                                     }
                                     .buttonStyle(NX18HeroButtonStyle())
@@ -1065,6 +1271,12 @@ struct LauncherView: View {
                     documents: mine,
                     hasManual: content.manual != nil,
                     hasGuide: content.guide != nil,
+                    focusedIndex: (pad.connected && dockTab == .files) ? filesFocusIndex : nil,
+                    actionTrigger: filesActionTrigger,
+                    onItemCountChanged: { count in
+                        filesRowCount = count
+                        if count > 0 && filesFocusIndex >= count { filesFocusIndex = count - 1 }
+                    },
                     openDocs: {
                         withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
                         if hasReading { openGuide() } else { NX18Manual.open() }
@@ -1778,37 +1990,14 @@ struct LauncherView: View {
         // L and R step the chips (Custom last) with wrap from anywhere; X is Undo while a preset change's toast shows (presets-first W9)
         if m.hasPresets, e == .l || e == .r { m.stepPreset(e == .r ? 1 : -1); return }
         if e == .x { if m.undoState != nil { m.undo() }; return }
-        // Switch 2 dock controller navigation when no drawer is open
+        // 2D spatial controller navigation across Top Bar (with auto-unrolling tools chip), Hero Card, and Switch 2 Dock Bar
         if dockTab == nil {
             let dockCount = dockTabs.count + (showsDockPlay ? 1 : 0)
-            let maxIdx = Swift.max(0, dockCount - 1)
+            let maxDock = Swift.max(0, dockCount - 1)
+            let topIDs = topBarFocusIDs
+            let hIDs = heroFocusIDs
+
             switch e {
-            case .up:
-                if !stacked { dockFocus = Swift.max(0, dockFocus - 1) }
-                return
-            case .down:
-                if !stacked { dockFocus = Swift.min(maxIdx, dockFocus + 1) }
-                return
-            case .left:
-                if stacked { dockFocus = Swift.max(0, dockFocus - 1) }
-                return
-            case .right:
-                if stacked { dockFocus = Swift.min(maxIdx, dockFocus + 1) }
-                return
-            case .a:
-                if showsDockPlay && dockFocus == 0 {
-                    start()
-                } else {
-                    let tabIdx = dockFocus - (showsDockPlay ? 1 : 0)
-                    guard dockTabs.indices.contains(tabIdx) else { return }
-                    let tab = dockTabs[tabIdx]
-                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
-                        dockTab = tab
-                        shared.pages = tab.gatePages
-                        focus = focusMap.lines.first?.first
-                    }
-                }
-                return
             case .plus:
                 start()
                 return
@@ -1819,41 +2008,167 @@ struct LauncherView: View {
                     withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
                         dockTab = .files
                         dockFocus = dockFocusIndex(for: .files)
+                        filesFocusIndex = 0
                     }
                 }
                 return
-            default: break
+            case .b:
+                if toolsChipExpanded {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
+                        toolsChipExpanded = false
+                    }
+                    if case .topBar(let id) = deckFocusZone, id.hasPrefix("tool.") {
+                        deckFocusZone = .topBar(topIDs.contains("friends") ? "friends" : "overview")
+                    }
+                }
+                return
+            default:
+                break
             }
-            return
+
+            switch deckFocusZone {
+            case .topBar(let id):
+                let curIdx = topIDs.firstIndex(of: id) ?? 0
+                switch e {
+                case .left:
+                    let nextIdx = Swift.max(0, curIdx - 1)
+                    let nextID = topIDs[nextIdx]
+                    if !nextID.hasPrefix("tool.") && toolsChipExpanded {
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
+                            toolsChipExpanded = false
+                        }
+                    }
+                    deckFocusZone = .topBar(nextID)
+                case .right:
+                    let nextIdx = Swift.min(topIDs.count - 1, curIdx + 1)
+                    let nextID = topIDs[nextIdx]
+                    if nextID == "tools.collapsed" {
+                        let tools = topBarToolItems
+                        if !tools.isEmpty {
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
+                                toolsChipExpanded = true
+                            }
+                            deckFocusZone = .topBar(tools[0].id)
+                        } else {
+                            deckFocusZone = .topBar(nextID)
+                        }
+                    } else {
+                        deckFocusZone = .topBar(nextID)
+                    }
+                case .down:
+                    if toolsChipExpanded {
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
+                            toolsChipExpanded = false
+                        }
+                    }
+                    deckFocusZone = .hero("play")
+                case .a:
+                    activateTopBar(id)
+                default:
+                    break
+                }
+                return
+
+            case .hero(let id):
+                let curIdx = hIDs.firstIndex(of: id) ?? (hIDs.count - 1)
+                switch e {
+                case .left:
+                    if curIdx > 0 { deckFocusZone = .hero(hIDs[curIdx - 1]) }
+                case .right:
+                    if curIdx < hIDs.count - 1 {
+                        deckFocusZone = .hero(hIDs[curIdx + 1])
+                    } else if !stacked {
+                        deckFocusZone = .dock
+                    }
+                case .up:
+                    let target = topIDs.contains("overview") ? "overview" : "profile"
+                    deckFocusZone = .topBar(target)
+                case .down:
+                    if stacked { deckFocusZone = .dock }
+                case .a:
+                    activateHero(id)
+                default:
+                    break
+                }
+                return
+
+            case .dock:
+                switch e {
+                case .up:
+                    if !stacked {
+                        if dockFocus > 0 { dockFocus -= 1 }
+                        else { deckFocusZone = .topBar(topIDs.contains("overview") ? "overview" : "profile") }
+                    } else {
+                        deckFocusZone = .hero("play")
+                    }
+                case .down:
+                    if !stacked { dockFocus = Swift.min(maxDock, dockFocus + 1) }
+                case .left:
+                    if stacked {
+                        dockFocus = Swift.max(0, dockFocus - 1)
+                    } else {
+                        deckFocusZone = .hero("play")
+                    }
+                case .right:
+                    if stacked { dockFocus = Swift.min(maxDock, dockFocus + 1) }
+                case .a:
+                    if showsDockPlay && dockFocus == 0 {
+                        start()
+                    } else {
+                        let tabIdx = dockFocus - (showsDockPlay ? 1 : 0)
+                        guard dockTabs.indices.contains(tabIdx) else { return }
+                        let tab = dockTabs[tabIdx]
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+                            dockTab = tab
+                            shared.pages = tab.gatePages
+                            focus = focusMap.lines.first?.first
+                            if tab == .files { filesFocusIndex = 0 }
+                        }
+                    }
+                default:
+                    break
+                }
+                return
+            }
         }
-        // Captures & Docs drawer: B closes back to the dock icon, A opens docs/manual, + plays
+        // Captures & Docs drawer: full D-pad/A/B focus navigation
         if dockTab == .files {
             switch e {
             case .b:
                 withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
                     dockTab = nil
                     dockFocus = dockFocusIndex(for: .files)
+                    deckFocusZone = .dock
+                }
+            case .up:
+                filesFocusIndex = Swift.max(0, filesFocusIndex - 1)
+            case .down:
+                if filesRowCount > 0 {
+                    filesFocusIndex = Swift.min(filesRowCount - 1, filesFocusIndex + 1)
                 }
             case .a:
-                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) { dockTab = nil }
-                if hasReading { openGuide() } else { NX18Manual.open() }
+                filesActionTrigger &+= 1
             case .plus:
                 start()
             default: break
             }
             return
         }
-        // Cart Manager drawer: B closes back to the dock icon, + plays
+        // Cart Manager drawer: delegate D-pad/A to drawer handler when supplied, B closes, + plays
         if dockTab == .cartManager {
-            switch e {
-            case .b:
+            if e == .plus {
+                start()
+                return
+            }
+            if deckChrome?.extraCartridgeDrawerPadHandler?(e) == true {
+                return
+            }
+            if e == .b {
                 withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
                     dockTab = nil
                     dockFocus = dockFocusIndex(for: .cartManager)
+                    deckFocusZone = .dock
                 }
-            case .plus:
-                start()
-            default: break
             }
             return
         }
@@ -1891,6 +2206,52 @@ struct LauncherView: View {
         case .plus: start()
         case .y: openGuide()
         case .x, .minus, .l, .r, .zl, .zr: break
+        }
+    }
+
+    private func activateTopBar(_ id: String) {
+        switch id {
+        case "profile":
+            if !tv { openCard() }
+        case "overview":
+            deckChrome?.onOpenOverview()
+        case "friends":
+            deckChrome?.onOpenFriends?()
+        case "tools.collapsed":
+            let tools = topBarToolItems
+            if !tools.isEmpty {
+                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
+                    toolsChipExpanded = true
+                }
+                deckFocusZone = .topBar(tools[0].id)
+            }
+        default:
+            if let tool = topBarToolItems.first(where: { $0.id == id }) {
+                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
+                    toolsChipExpanded = false
+                }
+                tool.action()
+            }
+        }
+    }
+
+    private func activateHero(_ id: String) {
+        switch id {
+        case "invite":
+            deckChrome?.onInviteFriends?()
+        case "guide":
+            if hasReading { openGuide() }
+            else if NX18Manual.url != nil { NX18Manual.open() }
+            else {
+                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+                    dockTab = .files
+                    filesFocusIndex = 0
+                }
+            }
+        case "play":
+            start()
+        default:
+            break
         }
     }
 
@@ -2209,6 +2570,7 @@ public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @c
         host = nil
         LauncherTV.gate(nil)   // the TV's copy goes before the game starts: the TV shows the game's picture, as before
         LauncherShortcuts.screenUp = false   // a shortcut from now on finds the game running
+        LauncherLinkMonitor.shared.pauseForGameplay()
         model.apply()
         // dismissing ends the view's tasks: its controller polling stops. Its idle wait's handlers go back first (handBack), as the task ends only after done() has started the game,
         // so the game's DmGamepad.m finds the controllers as they were. Dismissed from the parent, so
@@ -2378,6 +2740,12 @@ private struct HeroVideoLoopView: UIViewRepresentable {
                 MainActor.assumeIsolated {
                     if !ProcessInfo.processInfo.isLowPowerModeEnabled { self?.player?.play() }
                 }
+            })
+            observers.append(nc.addObserver(forName: Notification.Name("NX18BeamWillEnterGameplay"), object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.teardownPlayer() }
+            })
+            observers.append(nc.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.teardownPlayer() }
             })
         }
 
@@ -2560,151 +2928,211 @@ private struct Switch2FilesDrawer: View {
     let documents: [GameDocument]
     let hasManual: Bool
     let hasGuide: Bool
+    var focusedIndex: Int? = nil
+    var actionTrigger: Int = 0
+    var onItemCountChanged: ((Int) -> Void)? = nil
     let openDocs: () -> Void
     @State private var captures: [CaptureItem] = []
 
+    private var hasAnyDoc: Bool { hasManual || hasGuide || !documents.isEmpty }
+    private var docListCount: Int { hasAnyDoc ? 1 + min(documents.count, 6) : 0 }
+    private var hasCapSetting: Bool { model.gateRow("DM_CAPTURE_SYSTEM") != nil }
+    private var totalFocusItems: Int { 1 + docListCount + (hasCapSetting ? 1 : 0) + captures.count }
+
+    private func focusRing(for index: Int, cornerRadius: CGFloat = 12) -> some View {
+        Group {
+            if focusedIndex == index {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+            }
+        }
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                StadiumActionButton(title: "Share Play Card", subtitle: "Post your game art, playtime & preset to Discord", destructive: false, focused: false, enabled: true) {
-                    sharePlayCard()
-                }
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    StadiumActionButton(title: "Share Play Card", subtitle: "Post your game art, playtime & preset to Discord", destructive: false, focused: focusedIndex == 0, enabled: true) {
+                        sharePlayCard()
+                    }
+                    .id("files.0")
 
-                // Documents & Guides section
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("DOCUMENTS & GUIDES")
-                        .nxFont(.caption2, weight: .bold)
-                        .tracking(0.8)
-                        .foregroundStyle(accent)
-                        .padding(.bottom, 6)
+                    // Documents & Guides section
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("DOCUMENTS & GUIDES")
+                            .nxFont(.caption2, weight: .bold)
+                            .tracking(0.8)
+                            .foregroundStyle(accent)
+                            .padding(.bottom, 6)
 
-                    if hasManual || hasGuide || !documents.isEmpty {
-                        Button(action: openDocs) {
-                            HStack(spacing: 10) {
-                                Image(systemName: "book.closed.fill")
-                                    .font(.system(size: 15, weight: .semibold))   // system: symbol
-                                    .foregroundStyle(accent)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(hasManual ? "Game Manual" : hasGuide ? "Game Guide" : "My Files")
-                                        .nxFont(.subheadline, weight: .medium)
-                                        .foregroundStyle(GateColor.text)
-                                    Text(documents.isEmpty ? "Tap to open" : "\(documents.count) uploaded file\(documents.count == 1 ? "" : "s")")
-                                        .nxFont(.caption2)
-                                        .foregroundStyle(GateColor.muted)
-                                }
-                                Spacer()
-                                Text(verbatim: "›").nxFont(.title3).foregroundStyle(GateColor.muted.opacity(0.6))
-                            }
-                            .frame(maxWidth: .infinity, minHeight: 48)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        ForEach(documents.prefix(6)) { doc in
-                            DrawerHairline()
+                        if hasAnyDoc {
                             Button(action: openDocs) {
                                 HStack(spacing: 10) {
-                                    Image(systemName: "doc.text")
-                                        .font(.system(size: 14, weight: .medium))   // system: symbol
-                                        .foregroundStyle(GateColor.muted)
-                                    Text(doc.title)
-                                        .nxFont(.subheadline)
-                                        .foregroundStyle(GateColor.text)
-                                        .lineLimit(1)
+                                    Image(systemName: "book.closed.fill")
+                                        .font(.system(size: 15, weight: .semibold))   // system: symbol
+                                        .foregroundStyle(accent)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(hasManual ? "Game Manual" : hasGuide ? "Game Guide" : "My Files")
+                                            .nxFont(.subheadline, weight: .medium)
+                                            .foregroundStyle(GateColor.text)
+                                        Text(documents.isEmpty ? "Tap to open" : "\(documents.count) uploaded file\(documents.count == 1 ? "" : "s")")
+                                            .nxFont(.caption2)
+                                            .foregroundStyle(GateColor.muted)
+                                    }
                                     Spacer()
                                     Text(verbatim: "›").nxFont(.title3).foregroundStyle(GateColor.muted.opacity(0.6))
                                 }
-                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .padding(.horizontal, 6)
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                                .overlay { focusRing(for: 1) }
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                        }
-                    } else {
-                        Text("No documents uploaded yet. Add manuals or guides via the game folder or NX 18 folder.")
-                            .nxFont(.caption)
-                            .foregroundStyle(GateColor.muted)
-                            .padding(.vertical, 6)
-                    }
-                }
+                            .id("files.1")
 
-                // Captures section
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("GAME CAPTURES")
-                        .nxFont(.caption2, weight: .bold)
-                        .tracking(0.8)
-                        .foregroundStyle(accent)
-                        .padding(.bottom, 6)
-
-                    if let capSetting = model.gateRow("DM_CAPTURE_SYSTEM") {
-                        let on = model.shown(capSetting) == capSetting.onValue
-                        Button {
-                            model.pick(capSetting, on ? capSetting.offValue : capSetting.onValue)
-                        } label: {
-                            HStack(spacing: 10) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(capSetting.label)
-                                        .nxFont(.subheadline, weight: .medium)
-                                        .foregroundStyle(GateColor.text)
-                                    Text("Also save iOS screenshots to this game's Captures folder.")
-                                        .nxFont(.caption2)
-                                        .foregroundStyle(GateColor.muted)
-                                }
-                                Spacer(minLength: 8)
-                                CapsuleSwitch(on: on, accent: accent, enabled: true)
-                            }
-                            .frame(maxWidth: .infinity, minHeight: 48)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(capSetting.label)
-                        .accessibilityValue(on ? "On" : "Off")
-                        DrawerHairline()
-                            .padding(.bottom, 10)
-                    }
-
-                    if captures.isEmpty {
-                        Text("No screenshots or recordings saved yet.")
-                            .nxFont(.caption)
-                            .foregroundStyle(GateColor.muted)
-                            .padding(.vertical, 4)
-                    } else {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 8)], spacing: 8) {
-                            ForEach(captures) { item in
-                                Button {
-                                    Self.shareCapture(item.url, gameName: gameName, preset: model.hasPresets ? model.presetLabel : nil)
-                                } label: {
-                                    ZStack(alignment: .bottomTrailing) {
-                                        if let img = item.thumb {
-                                            Image(uiImage: img)
-                                                .resizable()
-                                                .aspectRatio(16 / 9, contentMode: .fill)
-                                                .clipped()
-                                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                        } else {
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .fill(Color.white.opacity(0.08))
-                                                .aspectRatio(16 / 9, contentMode: .fit)
-                                                .overlay { Image(systemName: "video.fill").foregroundStyle(GateColor.muted) }
-                                        }
-                                        Image(systemName: "square.and.arrow.up")
-                                            .font(.system(size: 10, weight: .bold))   // system: symbol
-                                            .foregroundStyle(.white)
-                                            .padding(4)
-                                            .background(Circle().fill(Color.black.opacity(0.55)))
-                                            .padding(4)
+                            ForEach(Array(documents.prefix(6).enumerated()), id: \.element.id) { idx, doc in
+                                let rowIdx = 2 + idx
+                                DrawerHairline()
+                                Button(action: openDocs) {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "doc.text")
+                                            .font(.system(size: 14, weight: .medium))   // system: symbol
+                                            .foregroundStyle(GateColor.muted)
+                                        Text(doc.title)
+                                            .nxFont(.subheadline)
+                                            .foregroundStyle(GateColor.text)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text(verbatim: "›").nxFont(.title3).foregroundStyle(GateColor.muted.opacity(0.6))
                                     }
+                                    .padding(.horizontal, 6)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .overlay { focusRing(for: rowIdx) }
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .accessibilityLabel("Share capture")
-                                .accessibilityHint("Opens the share sheet to post to Discord or save")
+                                .id("files.\(rowIdx)")
+                            }
+                        } else {
+                            Text("No documents uploaded yet. Add manuals or guides via the game folder or NX 18 folder.")
+                                .nxFont(.caption)
+                                .foregroundStyle(GateColor.muted)
+                                .padding(.vertical, 6)
+                        }
+                    }
+
+                    // Captures section
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("GAME CAPTURES")
+                            .nxFont(.caption2, weight: .bold)
+                            .tracking(0.8)
+                            .foregroundStyle(accent)
+                            .padding(.bottom, 6)
+
+                        if let capSetting = model.gateRow("DM_CAPTURE_SYSTEM") {
+                            let capIdx = 1 + docListCount
+                            let on = model.shown(capSetting) == capSetting.onValue
+                            Button {
+                                model.pick(capSetting, on ? capSetting.offValue : capSetting.onValue)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(capSetting.label)
+                                            .nxFont(.subheadline, weight: .medium)
+                                            .foregroundStyle(GateColor.text)
+                                        Text("Also save iOS screenshots to this game's Captures folder.")
+                                            .nxFont(.caption2)
+                                            .foregroundStyle(GateColor.muted)
+                                    }
+                                    Spacer(minLength: 8)
+                                    CapsuleSwitch(on: on, accent: accent, enabled: true)
+                                }
+                                .padding(.horizontal, 6)
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                                .overlay { focusRing(for: capIdx) }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .id("files.\(capIdx)")
+                            .accessibilityLabel(capSetting.label)
+                            .accessibilityValue(on ? "On" : "Off")
+                            DrawerHairline()
+                                .padding(.bottom, 10)
+                        }
+
+                        if captures.isEmpty {
+                            Text("No screenshots or recordings saved yet.")
+                                .nxFont(.caption)
+                                .foregroundStyle(GateColor.muted)
+                                .padding(.vertical, 4)
+                        } else {
+                            let capBase = 1 + docListCount + (hasCapSetting ? 1 : 0)
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 8)], spacing: 8) {
+                                ForEach(Array(captures.enumerated()), id: \.element.id) { idx, item in
+                                    let fIdx = capBase + idx
+                                    Button {
+                                        Self.shareCapture(item.url, gameName: gameName, preset: model.hasPresets ? model.presetLabel : nil)
+                                    } label: {
+                                        ZStack(alignment: .bottomTrailing) {
+                                            if let img = item.thumb {
+                                                Image(uiImage: img)
+                                                    .resizable()
+                                                    .aspectRatio(16 / 9, contentMode: .fill)
+                                                    .clipped()
+                                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                            } else {
+                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                    .fill(Color.white.opacity(0.08))
+                                                    .aspectRatio(16 / 9, contentMode: .fit)
+                                                    .overlay { Image(systemName: "video.fill").foregroundStyle(GateColor.muted) }
+                                            }
+                                            Image(systemName: "square.and.arrow.up")
+                                                .font(.system(size: 10, weight: .bold))   // system: symbol
+                                                .foregroundStyle(.white)
+                                                .padding(4)
+                                                .background(Circle().fill(Color.black.opacity(0.55)))
+                                                .padding(4)
+                                        }
+                                        .overlay { focusRing(for: fIdx, cornerRadius: 12) }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .id("files.\(fIdx)")
+                                    .accessibilityLabel("Share capture")
+                                    .accessibilityHint("Opens the share sheet to post to Discord or save")
+                                }
                             }
                         }
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+            }
+            .onChange(of: focusedIndex) { _, idx in
+                guard let idx else { return }
+                withAnimation(.easeOut(duration: 0.14)) {
+                    proxy.scrollTo("files.\(idx)", anchor: .center)
+                }
+            }
+            .onChange(of: actionTrigger) { _, _ in
+                guard let idx = focusedIndex else { return }
+                if idx == 0 {
+                    sharePlayCard()
+                } else if idx >= 1 && idx < 1 + docListCount {
+                    openDocs()
+                } else if hasCapSetting && idx == 1 + docListCount, let capSetting = model.gateRow("DM_CAPTURE_SYSTEM") {
+                    let on = model.shown(capSetting) == capSetting.onValue
+                    model.pick(capSetting, on ? capSetting.offValue : capSetting.onValue)
+                } else {
+                    let capBase = 1 + docListCount + (hasCapSetting ? 1 : 0)
+                    let ci = idx - capBase
+                    if captures.indices.contains(ci) {
+                        Self.shareCapture(captures[ci].url, gameName: gameName, preset: model.hasPresets ? model.presetLabel : nil)
                     }
                 }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 14)
         }
+        .onAppear { onItemCountChanged?(totalFocusItems) }
+        .onChange(of: captures.count) { _, _ in onItemCountChanged?(totalFocusItems) }
         .task {
             let dirs = captureDirs.isEmpty
                 ? [FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("Captures")].compactMap { $0 }

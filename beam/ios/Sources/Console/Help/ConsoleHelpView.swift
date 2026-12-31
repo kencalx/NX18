@@ -20,6 +20,9 @@ struct ConsoleHelpView: View {
     @State private var navPath: [String] = []
     @State private var query: String = ""
     @State private var selectedGroupID: String? = nil
+    @State private var padToken: UUID?
+    @State private var padActive: Bool = false
+    @State private var focusedIdx: Int = 0
 
     private var isSearching: Bool {
         !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -124,8 +127,9 @@ struct ConsoleHelpView: View {
                         .padding(.vertical, 36)
                     } else {
                         VStack(spacing: 8) {
-                            ForEach(visibleTopics) { topic in
+                            ForEach(Array(visibleTopics.enumerated()), id: \.element.id) { idx, topic in
                                 topicRow(topic)
+                                    .beamControllerFocus(padActive && focusedIdx == idx, cornerRadius: 15)
                             }
                         }
                     }
@@ -150,9 +154,50 @@ struct ConsoleHelpView: View {
                 if navPath.isEmpty, let initID = initialTopicID, HelpBook.topic(initID) != nil {
                     navPath = [initID]
                 }
+                padToken = BeamConsoleGamepad.shared.pushHandler { action in
+                    handlePad(action)
+                }
+            }
+            .onDisappear {
+                if let tok = padToken {
+                    BeamConsoleGamepad.shared.popHandler(tok)
+                    padToken = nil
+                }
             }
         }
         .nxTextRoot()
+    }
+
+    private func handlePad(_ action: BeamPadAction) {
+        let groupIDs: [String?] = [nil] + HelpBook.groups.map { Optional($0.id) }
+        switch action {
+        case .cancel:
+            if !navPath.isEmpty { navPath.removeLast() }
+            else { dismiss() }
+        case .shoulderLeft:
+            let cur = groupIDs.firstIndex(of: selectedGroupID) ?? 0
+            selectedGroupID = groupIDs[(cur - 1 + groupIDs.count) % groupIDs.count]
+            focusedIdx = 0
+        case .shoulderRight:
+            let cur = groupIDs.firstIndex(of: selectedGroupID) ?? 0
+            selectedGroupID = groupIDs[(cur + 1) % groupIDs.count]
+            focusedIdx = 0
+        case .up:
+            guard !visibleTopics.isEmpty else { return }
+            padActive = true
+            focusedIdx = max(0, focusedIdx - 1)
+        case .down:
+            guard !visibleTopics.isEmpty else { return }
+            padActive = true
+            focusedIdx = min(visibleTopics.count - 1, focusedIdx + 1)
+        case .confirm:
+            guard visibleTopics.indices.contains(focusedIdx) else { return }
+            navPath.append(visibleTopics[focusedIdx].id)
+        case .actionX:
+            if NX18Manual.url != nil { NX18Manual.open() }
+        default:
+            break
+        }
     }
 
     private func topicRow(_ topic: HelpTopic) -> some View {

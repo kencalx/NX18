@@ -54,6 +54,8 @@ struct BeamOverviewGridView: View {
     @State private var designRevision: Int = 0
     @State private var playMinutesByTID: [String: Double] = [:]
     @State private var focusedIndex: Int = 0
+    @State private var headerFocusID: String? = nil
+    @State private var toolsChipExpanded: Bool = false
     @State private var padToken: UUID?
     @State private var padActive: Bool = false
     @State private var currentCols: Int = 3
@@ -244,8 +246,37 @@ struct BeamOverviewGridView: View {
         }
     }
 
+    private var overviewToolItems: [Switch2ToolChipItem] {
+        var items: [Switch2ToolChipItem] = [
+            Switch2ToolChipItem(id: "tool.add", systemImage: "plus", title: "Add Cart", accessibilityLabel: "Add or Build Virtual Cart", action: onOpenAddCart)
+        ]
+        if let onOpenStream {
+            items.append(Switch2ToolChipItem(id: "tool.stream", systemImage: "play.display", title: "Stream", accessibilityLabel: "Beam Stream", action: onOpenStream))
+        }
+        items.append(Switch2ToolChipItem(id: "tool.album", systemImage: "photo.on.rectangle.angled", title: "Album", accessibilityLabel: "Captures Album", action: onOpenAlbum))
+        items.append(Switch2ToolChipItem(id: "tool.settings", systemImage: "gearshape.fill", title: "Settings", accessibilityLabel: "System Settings", action: onOpenSettings))
+        if let onOpenQuickHub {
+            items.append(Switch2ToolChipItem(id: "tool.search", systemImage: "magnifyingglass", title: "Search", accessibilityLabel: "Quick Jump", action: onOpenQuickHub))
+        }
+        return items
+    }
+
+    private var headerFocusIDs: [String] {
+        var ids = ["profile", "friends"]
+        if toolsChipExpanded {
+            ids.append(contentsOf: overviewToolItems.map(\.id))
+        } else {
+            ids.append("tools.collapsed")
+        }
+        ids.append("style")
+        ids.append("sort")
+        ids.append("close")
+        return ids
+    }
+
     private func headerBar(wide: Bool) -> some View {
-        HStack(spacing: 10) {
+        let activeHeader = padActive ? headerFocusID : nil
+        return HStack(spacing: 10) {
             Button(action: onOpenSettings) {
                 NX18ProfilePictureView(
                     version: profile.pictureVersion,
@@ -255,6 +286,7 @@ struct BeamOverviewGridView: View {
                 .frame(width: 36, height: 36)
                 .clipShape(Circle())
                 .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 1.5))
+                .beamControllerCircleFocus(activeHeader == "profile")
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Profile and System Settings")
@@ -282,26 +314,23 @@ struct BeamOverviewGridView: View {
                     .accessibilityLabel("Refresh External Drives")
                 }
                 friendsHeaderPill(wide: wide)
-                headerPill(title: wide ? "Add Cart" : nil, systemImage: "plus", action: onOpenAddCart)
-                    .accessibilityLabel("Add or Build Virtual Cart")
-                if let onOpenStream {
-                    headerPill(title: wide ? "Stream" : nil, systemImage: "play.display", action: onOpenStream)
-                        .accessibilityLabel("Beam Stream")
-                }
-                headerPill(title: wide ? "Album" : nil, systemImage: "photo.on.rectangle.angled", action: onOpenAlbum)
-                    .accessibilityLabel("Captures Album")
-                headerPill(title: wide ? "Settings" : nil, systemImage: "gearshape.fill", action: onOpenSettings)
-                    .accessibilityLabel("System Settings")
-                if let onOpenQuickHub {
-                    headerPill(title: nil, systemImage: "magnifyingglass", action: onOpenQuickHub)
-                        .accessibilityLabel("Quick Jump")
-                }
+                    .beamControllerCapsuleFocus(activeHeader == "friends")
+                Switch2CollapsibleToolsChip(
+                    items: overviewToolItems,
+                    isExpanded: $toolsChipExpanded,
+                    pillHeight: 36,
+                    iconSize: 13.5,
+                    showLabels: wide,
+                    focusedItemID: activeHeader,
+                    collapsedFocused: activeHeader == "tools.collapsed"
+                )
                 Button(action: onClose) {
                     Image(systemName: "xmark")
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(GateColor.text)
                         .frame(width: 36, height: 36)
                         .nx18Surface(Circle(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
+                        .beamControllerCircleFocus(activeHeader == "close")
                         .contentShape(Circle())
                 }
                 .buttonStyle(NX18PressStyle())
@@ -440,6 +469,7 @@ struct BeamOverviewGridView: View {
             .padding(4)
             .background(Capsule().fill(GateColor.slab.opacity(0.78)))
             .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
+            .beamControllerCapsuleFocus(padActive && headerFocusID == "style")
 
             Menu {
                 ForEach(BeamGridSortMode.allCases) { mode in
@@ -466,6 +496,41 @@ struct BeamOverviewGridView: View {
                 .frame(height: 38)
                 .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(GateColor.slab.opacity(0.78)))
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+                .beamControllerFocus(padActive && headerFocusID == "sort", cornerRadius: 12)
+            }
+        }
+    }
+
+    private func cycleSort(by delta: Int) {
+        let all = BeamGridSortMode.allCases
+        if let cur = all.firstIndex(of: sortMode) {
+            sortMode = all[(cur + delta + all.count) % all.count]
+        }
+    }
+
+    private func toggleDisplayStyle() {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            displayStyleRaw = (displayStyle == .cartridges ? BeamOverviewDisplayStyle.posters : .cartridges).rawValue
+        }
+    }
+
+    private func activateHeader(_ id: String) {
+        switch id {
+        case "profile": onOpenSettings()
+        case "friends": onOpenFriends()
+        case "tools.collapsed":
+            let tools = overviewToolItems
+            if !tools.isEmpty {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { toolsChipExpanded = true }
+                headerFocusID = tools[0].id
+            }
+        case "style": toggleDisplayStyle()
+        case "sort": cycleSort(by: 1)
+        case "close": onClose()
+        default:
+            if let tool = overviewToolItems.first(where: { $0.id == id }) {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { toolsChipExpanded = false }
+                tool.action()
             }
         }
     }
@@ -473,15 +538,73 @@ struct BeamOverviewGridView: View {
     private func handlePadAction(_ action: BeamPadAction) {
         let items = filteredGames
         let cols = max(1, currentCols)
+        let hIDs = headerFocusIDs
+
         switch action {
         case .cancel:
-            onClose()
-        case .shoulderLeft, .shoulderRight:
-            let all = BeamGridSortMode.allCases
-            if let cur = all.firstIndex(of: sortMode) {
-                let delta = action == .shoulderRight ? 1 : -1
-                sortMode = all[(cur + delta + all.count) % all.count]
+            if toolsChipExpanded {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { toolsChipExpanded = false }
+                if headerFocusID?.hasPrefix("tool.") == true { headerFocusID = "friends" }
+            } else {
+                onClose()
             }
+            return
+        case .shoulderLeft:
+            cycleSort(by: -1)
+            return
+        case .shoulderRight:
+            cycleSort(by: 1)
+            return
+        case .actionY:
+            cycleSort(by: 1)
+            return
+        default:
+            break
+        }
+
+        if let hID = headerFocusID {
+            let cur = hIDs.firstIndex(of: hID) ?? 0
+            switch action {
+            case .left:
+                let nextID = hIDs[max(0, cur - 1)]
+                if !nextID.hasPrefix("tool.") && toolsChipExpanded {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { toolsChipExpanded = false }
+                }
+                headerFocusID = nextID
+            case .right:
+                let nextID = hIDs[min(hIDs.count - 1, cur + 1)]
+                if nextID == "tools.collapsed" {
+                    let tools = overviewToolItems
+                    if !tools.isEmpty {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { toolsChipExpanded = true }
+                        headerFocusID = tools[0].id
+                    } else {
+                        headerFocusID = nextID
+                    }
+                } else {
+                    if !nextID.hasPrefix("tool.") && toolsChipExpanded {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { toolsChipExpanded = false }
+                    }
+                    headerFocusID = nextID
+                }
+            case .down:
+                if toolsChipExpanded {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { toolsChipExpanded = false }
+                }
+                if !items.isEmpty {
+                    headerFocusID = nil
+                    padActive = true
+                    focusedIndex = min(focusedIndex, items.count - 1)
+                }
+            case .confirm:
+                activateHeader(hID)
+            default:
+                break
+            }
+            return
+        }
+
+        switch action {
         case .left:
             guard !items.isEmpty else { return }
             padActive = true
@@ -491,9 +614,12 @@ struct BeamOverviewGridView: View {
             padActive = true
             focusedIndex = min(items.count - 1, focusedIndex + 1)
         case .up:
-            guard !items.isEmpty else { return }
             padActive = true
-            focusedIndex = max(0, focusedIndex - cols)
+            if items.isEmpty || focusedIndex < cols {
+                headerFocusID = "friends"
+            } else {
+                focusedIndex = max(0, focusedIndex - cols)
+            }
         case .down:
             guard !items.isEmpty else { return }
             padActive = true
@@ -503,10 +629,12 @@ struct BeamOverviewGridView: View {
             onSelectGame(items[focusedIndex])
         case .actionX:
             guard items.indices.contains(focusedIndex) else { return }
-            onPlayGame(items[focusedIndex])
+            onManageGame(items[focusedIndex])
         case .menu:
             guard items.indices.contains(focusedIndex) else { return }
-            onManageGame(items[focusedIndex])
+            onPlayGame(items[focusedIndex])
+        default:
+            break
         }
     }
 

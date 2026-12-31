@@ -28,6 +28,9 @@ struct BeamStreamHubSheet: View {
     @State private var joinCodeInput: String = ""
     @State private var isJoiningGuest: Bool = false
     @State private var guestJoinError: String?
+    @State private var padToken: UUID?
+    @State private var padActive: Bool = false
+    @State private var focusedGameIdx: Int = 0
 
     private var streamableGames: [RemoteBeamGame] {
         let base = beamLink.remoteGames.filter(\.canStream)
@@ -91,7 +94,7 @@ struct BeamStreamHubSheet: View {
                         if let focused = focusedStreamGame {
                             VStack(alignment: .leading, spacing: 8) {
                                 sectionCaption("CURRENTLY SELECTED GAME")
-                                streamGameRow(focused, highlighted: true)
+                                streamGameRow(focused, highlighted: true, isPadFocused: padActive && focusedGameIdx == 0)
                             }
                         }
 
@@ -102,11 +105,12 @@ struct BeamStreamHubSheet: View {
                         if streamableGames.isEmpty {
                             emptyLibraryCard
                         } else if !remainingStreamGames.isEmpty {
+                            let remBase = focusedStreamGame == nil ? 0 : 1
                             VStack(alignment: .leading, spacing: 8) {
                                 sectionCaption(focusedStreamGame == nil ? "STREAMABLE MAC GAMES" : "MORE MAC GAMES")
                                 VStack(spacing: 10) {
-                                    ForEach(remainingStreamGames) { remote in
-                                        streamGameRow(remote, highlighted: false)
+                                    ForEach(Array(remainingStreamGames.enumerated()), id: \.element.id) { offset, remote in
+                                        streamGameRow(remote, highlighted: false, isPadFocused: padActive && focusedGameIdx == remBase + offset)
                                     }
                                 }
                             }
@@ -152,25 +156,79 @@ struct BeamStreamHubSheet: View {
                 }
             }
         }
-        .fullScreenCover(item: $activeStreamLaunch) { launch in
-            BeamStreamView(launch: launch) {
-                activeStreamLaunch = nil
-                Task {
-                    if launch.isGuest, let code = launch.session.join_code, !code.isEmpty {
-                        await beamLink.leaveGameShare(
-                            host: launch.host,
-                            port: launch.guestPort,
-                            joinCode: code,
-                            assignedPlayer: launch.session.assigned_player ?? 1
-                        )
-                    } else {
-                        await beamLink.stopRemoteStream()
-                    }
-                }
+        .onAppear {
+            padToken = BeamConsoleGamepad.shared.pushHandler { action in
+                handlePad(action)
             }
+        }
+        .onDisappear {
+            if let tok = padToken {
+                BeamConsoleGamepad.shared.popHandler(tok)
+                padToken = nil
+            }
+        }
+        .fullScreenCover(item: $activeStreamLaunch) { launch in
+            BeamStreamView(
+                launch: launch,
+                onClose: {
+                    closeStream(launch, returnToOverview: false)
+                },
+                onExitToOverview: {
+                    closeStream(launch, returnToOverview: true)
+                }
+            )
         }
         .nxTextRoot()
         .tint(GateColor.line)
+    }
+
+    private func closeStream(_ launch: ActiveBeamStreamLaunch, returnToOverview: Bool) {
+        activeStreamLaunch = nil
+        Task {
+            if launch.isGuest, let code = launch.session.join_code, !code.isEmpty {
+                await beamLink.leaveGameShare(
+                    host: launch.host,
+                    port: launch.guestPort,
+                    joinCode: code,
+                    assignedPlayer: launch.session.assigned_player ?? 1
+                )
+            } else {
+                await beamLink.stopRemoteStream()
+            }
+        }
+        if returnToOverview {
+            UserDefaults.standard.set(true, forKey: "nx18.beam.returnToOverview")
+            dismiss()
+        }
+    }
+
+    private func handlePad(_ action: BeamPadAction) {
+        let games = streamableGames
+        switch action {
+        case .cancel:
+            if activeStreamLaunch == nil { dismiss() }
+        case .up, .left:
+            guard !games.isEmpty else { return }
+            padActive = true
+            focusedGameIdx = max(0, focusedGameIdx - 1)
+        case .down, .right:
+            guard !games.isEmpty else { return }
+            padActive = true
+            focusedGameIdx = min(games.count - 1, focusedGameIdx + 1)
+        case .confirm:
+            guard games.indices.contains(focusedGameIdx) else { return }
+            launchStream(for: games[focusedGameIdx])
+        case .actionX:
+            use120FPS.toggle()
+        case .actionY:
+            use720p.toggle()
+        case .shoulderRight:
+            if beamLink.isSyncEnabled && beamLink.isPaired {
+                Task { await beamLink.fetchRemoteGames() }
+            }
+        default:
+            break
+        }
     }
 
     private var statusHeaderCard: some View {
@@ -426,7 +484,7 @@ struct BeamStreamHubSheet: View {
         .nx18Surface(RoundedRectangle(cornerRadius: 20, style: .continuous), fill: GateColor.slab, hairline: GateColor.hairline, tint: nil, art: true)
     }
 
-    private func streamGameRow(_ remote: RemoteBeamGame, highlighted: Bool) -> some View {
+    private func streamGameRow(_ remote: RemoteBeamGame, highlighted: Bool, isPadFocused: Bool = false) -> some View {
         let isStarting = startingTitleID == remote.titleID
         return HStack(spacing: 12) {
             ZStack {
@@ -489,6 +547,7 @@ struct BeamStreamHubSheet: View {
             tint: nil,
             art: true
         )
+        .beamControllerFocus(isPadFocused, cornerRadius: 18)
     }
 
     private var joinGameShareCard: some View {

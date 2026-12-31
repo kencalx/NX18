@@ -561,6 +561,19 @@ static int itemOf(int b) {   // the control a key belongs to
 // The menu button's visibility (see the top of this file): shown, then faded out 5 s after the last show or touch unless its menu is open
 static const NSTimeInterval k_menu_hide_s = 5;
 static BOOL assistive_running(void) { return UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsSwitchControlRunning(); }   // the menu button stays while either runs
+- (BOOL)inTopBarArea:(CGPoint)p {
+    CGFloat safeTop = MAX(self.safeAreaInsets.top, 12.0);
+    CGFloat u = self.u;
+    CGFloat band = 76.0 * (u > 0 ? u : 1.0);
+    return p.y <= safeTop + band;
+}
+- (void)menuHideNow {
+    ++_menuGen;
+    if (_menuOpen || assistive_running() || front_web_touch()) return;
+    [_menu.layer removeAllAnimations];
+    _menu.alpha = 0;
+    _menu.hidden = YES;
+}
 - (void)menuShow {
     if (_menu.hidden || _menu.alpha < 1) { _menu.hidden = NO; [UIView animateWithDuration:0.2 animations:^{ self->_menu.alpha = 1; }]; }
     [self menuScheduleHide];
@@ -917,7 +930,14 @@ static uint32_t gc_mouse_buttons(GCMouseInput *mi) API_AVAILABLE(ios(14.0)) {
 - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     BOOL game = NO;
     if (_menuOpen) [self menuClosed];   // a touch on the game: the menu is gone, whether or not its end was reported
-    for (UITouch *t in ts) if (t.tapCount >= 2 && ![self drawnControlAt:[t locationInView:self]]) { [self menuShow]; break; }   // a double tap off the controls shows the menu button
+    for (UITouch *t in ts) {
+        CGPoint p = [t locationInView:self];
+        if (t.tapCount >= 2 && [self inTopBarArea:p] && ![self drawnControlAt:p]) {
+            [self menuShow];
+            dm_vitals_peek(1);
+            break;
+        }
+    }   // a double tap in the top bar area off the controls shows the top info bar & menu button
     for (UITouch *t in ts) {
         if (_padOff) { game |= [self gameBegin:t]; continue; }
         CGPoint p = [t locationInView:self];
@@ -1335,7 +1355,29 @@ static uint64_t pad_buttons(GCController *c) { return c.extendedGamepad ? pad_ma
 // was held (the B that closed it), which the game must not see; 0 the game has them. Home opens and closes the panel: its press, on any controller
 static int g_menu_block;
 static NSHashTable<GCController *> *g_home_down;
+static NSHashTable<GCController *> *g_info_chord_down;
 static int cp_up(void);
+static void pad_info_bar_toggle(GCExtendedGamepad *g) {
+    GCController *c = g.controller;
+    if (!g_info_chord_down) g_info_chord_down = [NSHashTable weakObjectsHashTable];
+    BOOL l3r3 = g.leftThumbstickButton.isPressed && g.rightThumbstickButton.isPressed;
+    BOOL minusL = g.buttonOptions.isPressed && g.leftShoulder.isPressed;
+    BOOL held = l3r3 || minusL;
+    if (!held) { [g_info_chord_down removeObject:c]; return; }
+    if ([g_info_chord_down containsObject:c]) return;
+    [g_info_chord_down addObject:c];
+    if (!g_view || cp_up() || g_menu_block) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_view || g_menu_block) return;
+        if (dm_vitals_is_peeking()) {
+            dm_vitals_hide_peek();
+            [g_view menuHideNow];
+        } else {
+            [g_view menuShow];
+            dm_vitals_peek(1);
+        }
+    });
+}
 static BOOL pad_home(GCExtendedGamepad *g) {   // YES on Home's press, which then opens or closes the panel
     GCControllerButtonInput *h = g.buttonHome; GCController *c = g.controller;
     if (!g_home_down) g_home_down = [NSHashTable weakObjectsHashTable];
@@ -1402,6 +1444,7 @@ static void read_pad(GCController *c) {
     if (g_editing) { if (g) pad_home(g); edit_pad_b(c); return; }   // Home's press is kept track of (it opens nothing over the editor: panelOpen); nothing reaches the game
     int p = g_merge ? 0 : pad_slot_of(&g_slots, (__bridge const void *)c); if (p < 0 && !g_press_to_join) return;
     if (g && pad_home(g)) return;   // a lone Joy-Con's Home stays with the system (pad_listen)
+    if (g) pad_info_bar_toggle(g);
     if (g_menu_block == 1 || (g_menu_block == 2 && pads_any_pressed())) return;   // the panel has the controllers, or a button that closed it is still down
     if (g_menu_block == 2) {   // all let go: each controller read as it is now (a stick held over the close)
         g_menu_block = 0;
@@ -1791,7 +1834,7 @@ void dm_gamepad_touch_look(const char *env, const char *value) {   // front_ios.
 double dm_gamepad_size(void) { return g_touch_size; }   // front_ios.m: the frame-rate counter sits in the top row by the same units
 bool dm_gamepad_panel_open_now(void) { if (g_view) [g_view panelOpenAlways]; return dm_game_panel_shown(); }   // main thread (GameDocumentsViewer.swift)
 void dm_gamepad_menu_open(void) { if (g_view) [g_view menuOpenNow]; else LOG("front end: no touch controls yet: the in-game menu cannot open"); }   // main thread (LauncherShortcuts.swift)
-void dm_gamepad_hint(void) { [g_view menuShow]; }   // main thread: the menu button shows for 5 s (front_ios.m: the game's first picture, the end of the progress screen)
+void dm_gamepad_hint(void) { [g_view menuShow]; dm_vitals_peek(0); }   // main thread: the menu button & Vitals show for 5 s (front_ios.m: the game's first picture, the end of the progress screen)
 int dm_pad_layout(void) { return g_view ? [g_view padLayout] : 0; }
 int dm_gamepad_touch_hidden(void) { return g_view ? [g_view touchHidden] : 0; }   // front_ios.m dm_setting_why: the touch rows' note in the in-game menu
 bool dm_pad_layout_offered(int layout) { return layout == 0 || layout == 1 || (layout == 2 && dm_opmode() == 0); }

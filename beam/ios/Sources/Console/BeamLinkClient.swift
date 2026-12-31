@@ -1012,6 +1012,8 @@ final class BeamLinkClient {
         activeDownloadTask?.cancel()
         activeDownloadTask = nil
         interruptedTransfer = nil
+        remoteGames = []
+        discoveredMacs = []
         if let token = keepAliveToken {
             keepAliveToken = nil
             BeamBackgroundKeepAlive.shared.release(token: token)

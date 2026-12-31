@@ -111,6 +111,11 @@ struct ConsoleSettingsView: View {
     @State private var showHelpSheet: Bool = false
     @State private var copiedDiscordReport: Bool = false
     @AppStorage(ConsoleSaveSyncManager.autoSyncDefaultsKey) private var autoSyncSavesWithMac: Bool = false
+    @Environment(\.dismiss) private var dismiss
+    @State private var padToken: UUID?
+    @State private var padActive: Bool = false
+    @State private var focusedCatIdx: Int = 0
+    @State private var focusedActionIdx: Int = 0
 
     private enum VaultImportKind {
         case p12, mobileprovision, prodKeys
@@ -160,6 +165,16 @@ struct ConsoleSettingsView: View {
             appearance = NX18Appearance.current
             packaging.refreshVaultStatus()
             ConsolePlaytimeStore.shared.reload()
+            focusedCatIdx = ConsoleSettingsCategory.allCases.firstIndex(of: selectedCategory) ?? 0
+            padToken = BeamConsoleGamepad.shared.pushHandler { action in
+                handlePad(action)
+            }
+        }
+        .onDisappear {
+            if let tok = padToken {
+                BeamConsoleGamepad.shared.popHandler(tok)
+                padToken = nil
+            }
         }
         .fileImporter(
             isPresented: $showVaultPicker,
@@ -186,6 +201,103 @@ struct ConsoleSettingsView: View {
         }
         .nxTextRoot()
         .tint(GateColor.line)
+    }
+
+    private var categoryControllerActions: [(id: String, label: String, icon: String, run: () -> Void)] {
+        switch selectedCategory {
+        case .player:
+            return [
+                ("name", "Edit Name", "pencil", { profileFlow.editName(pad: true) }),
+                ("photo", "Edit Photo", "photo", { profileFlow.choosePicture(pad: true) }),
+                ("theme", "Theme: \(appearance.title)", "circle.lefthalf.filled", {
+                    appearance = appearance.stepped(1)
+                    NX18Appearance.current = appearance
+                }),
+                ("folder", "iCloud NX 18 Folder", "folder.badge.plus", { profileFlow.chooseFolder(pad: true) }),
+                ("p12", "Import .p12", "key.fill", { importTarget = .p12; showVaultPicker = true }),
+                ("prodkeys", "Import prod.keys", "lock.doc.fill", { importTarget = .prodKeys; showVaultPicker = true }),
+                ("widget", "Widget Direct Play: \(widgetDirectPlayDefault ? "On" : "Off")", "square.grid.2x2", { widgetDirectPlayDefault.toggle() }),
+                ("tv", "Auto-Docked TV: \(tvAutoDocked ? "On" : "Off")", "tv.fill", { tvAutoDocked.toggle() }),
+            ]
+        case .multiplayerLAN:
+            return [
+                ("beamsync", "Beam Sync: \(beamLink.isSyncEnabled ? "On" : "Off")", "bolt.horizontal.fill", { beamLink.isSyncEnabled.toggle() }),
+                ("pairqr", "Pair Mac QR", "qrcode.viewfinder", { onOpenBeamLinkQR?() }),
+                ("refreshmac", "Refresh Mac", "arrow.clockwise", {
+                    if beamLink.isPaired { Task { await beamLink.fetchRemoteGames() } }
+                }),
+                ("mpmode", "Mode: \(mpModeRaw.uppercased())", "antenna.radiowaves.left.and.right", {
+                    let all = ConsoleMultiplayerMode.allCases
+                    let cur = ConsoleMultiplayerMode(rawValue: mpModeRaw) ?? .off
+                    let idx = all.firstIndex(of: cur) ?? 0
+                    mpModeRaw = all[(idx + 1) % all.count].rawValue
+                }),
+                ("autosync", "Auto-Sync Saves: \(autoSyncSavesWithMac ? "On" : "Off")", "arrow.triangle.2.circlepath", { autoSyncSavesWithMac.toggle() }),
+                ("friends", "Friends Hub", "person.2.fill", { onOpenFriends?() }),
+            ]
+        case .storageAmiibo:
+            return [
+                ("clearcache", "Clear Temp Caches", "trash", {
+                    let freed = library.clearTempAndStagingCaches()
+                    storageActionNote = freed > 0
+                        ? "Cleared \(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file))."
+                        : "Caches already clean."
+                }),
+                ("rescan", "Rescan Library", "arrow.clockwise", {
+                    Task { await library.reload(force: true) }
+                }),
+            ]
+        case .statsDiagnostics:
+            var list: [(id: String, label: String, icon: String, run: () -> Void)] = [
+                ("help", "Help & Manual", "questionmark.circle.fill", { showHelpSheet = true })
+            ]
+            if let firstGame = library.games.first(where: { $0.installKind == .cartridge }) {
+                list.append(("log", "Session Log", "doc.text.magnifyingglass", { showDiagnosticsForGame = firstGame }))
+            }
+            return list
+        }
+    }
+
+    private func handlePad(_ action: BeamPadAction) {
+        let cats = ConsoleSettingsCategory.allCases
+        let actions = categoryControllerActions
+        switch action {
+        case .cancel:
+            if showHelpSheet { showHelpSheet = false }
+            else if showDiagnosticsForGame != nil { showDiagnosticsForGame = nil }
+            else { dismiss() }
+        case .shoulderLeft:
+            padActive = true
+            let next = (focusedCatIdx - 1 + cats.count) % cats.count
+            focusedCatIdx = next
+            selectedCategory = cats[next]
+            searchText = ""
+            focusedActionIdx = 0
+        case .shoulderRight:
+            padActive = true
+            let next = (focusedCatIdx + 1) % cats.count
+            focusedCatIdx = next
+            selectedCategory = cats[next]
+            searchText = ""
+            focusedActionIdx = 0
+        case .left, .up:
+            guard !actions.isEmpty else { return }
+            padActive = true
+            focusedActionIdx = max(0, focusedActionIdx - 1)
+        case .right, .down:
+            guard !actions.isEmpty else { return }
+            padActive = true
+            focusedActionIdx = min(actions.count - 1, focusedActionIdx + 1)
+        case .confirm:
+            guard actions.indices.contains(focusedActionIdx) else { return }
+            actions[focusedActionIdx].run()
+        case .actionY:
+            showHelpSheet = true
+        case .actionX:
+            onOpenFriends?()
+        default:
+            break
+        }
     }
 
     // MARK: - Split-Rail Sidebar (iPad & Landscape iPhone)
@@ -247,6 +359,15 @@ struct ConsoleSettingsView: View {
                         .background(
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
                                 .fill(active ? GateColor.chosen : Color.clear)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(
+                                    padActive && selectedCategory == cat
+                                        ? AnyShapeStyle(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center))
+                                        : AnyShapeStyle(Color.clear),
+                                    lineWidth: 2.5
+                                )
                         )
                         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
@@ -378,6 +499,26 @@ struct ConsoleSettingsView: View {
                                 .foregroundStyle(GateColor.muted)
                         }
                         Spacer()
+                    }
+                    if padActive || BeamConsoleGamepad.shared.hasConnectedController {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(Array(categoryControllerActions.enumerated()), id: \.element.id) { idx, item in
+                                    Button(action: item.run) {
+                                        Label(item.label, systemImage: item.icon)
+                                            .nxFont(.caption, weight: .semibold)
+                                            .foregroundStyle(GateColor.text)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 7)
+                                            .background(Capsule().fill(GateColor.slab))
+                                            .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
+                                            .beamControllerCapsuleFocus(padActive && idx == focusedActionIdx)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
                     }
                 } else {
                     Text("Search Results")

@@ -65,6 +65,9 @@ struct ConsoleGameSheetView: View {
     @State private var discoveredPrograms: [NXProgramInspection] = []
     @State private var discoveredHasSwitch2Edition: Bool = false
     @State private var selectedProgramIndex: UInt32 = 0
+    @State private var padToken: UUID?
+    @State private var padActive: Bool = false
+    @State private var focusedRowIdx: Int = 0
 
     private var currentGame: ConsoleGameItem {
         library.game(for: game.titleID) ?? game
@@ -149,6 +152,15 @@ struct ConsoleGameSheetView: View {
                 refreshICloudStatus()
                 refreshPSOExportAvailability()
                 inspectProgramsIfNeeded()
+                padToken = BeamConsoleGamepad.shared.pushHandler { action in
+                    handlePad(action)
+                }
+            }
+            .onDisappear {
+                if let tok = padToken {
+                    BeamConsoleGamepad.shared.popHandler(tok)
+                    padToken = nil
+                }
             }
             .onChange(of: currentGame.nxActiveVersion) { _, newVersion in
                 if let newVersion {
@@ -333,6 +345,7 @@ struct ConsoleGameSheetView: View {
                 }
                 .padding(12)
                 .background(RoundedRectangle(cornerRadius: 14).fill(.ultraThinMaterial))
+                .beamControllerFocus(padActive && tab == .cheats && focusedRowIdx == 0, cornerRadius: 14)
 
             HStack {
                 Text("Build ID: \(currentGame.buildID.isEmpty ? "Unknown" : currentGame.buildID)")
@@ -357,7 +370,7 @@ struct ConsoleGameSheetView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(RoundedRectangle(cornerRadius: 14).fill(.ultraThinMaterial))
             } else {
-                ForEach($cheats) { $entry in
+                ForEach(Array($cheats.enumerated()), id: \.element.id) { idx, $entry in
                     Toggle(isOn: $entry.enabled) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(entry.name).font(.subheadline.weight(.semibold))
@@ -370,6 +383,7 @@ struct ConsoleGameSheetView: View {
                     }
                     .padding(12)
                     .background(RoundedRectangle(cornerRadius: 14).fill(.ultraThinMaterial))
+                    .beamControllerFocus(padActive && tab == .cheats && focusedRowIdx == 1 + idx, cornerRadius: 14)
                 }
             }
 
@@ -398,7 +412,7 @@ struct ConsoleGameSheetView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(RoundedRectangle(cornerRadius: 14).fill(.ultraThinMaterial))
             } else {
-                ForEach(modLayers) { mod in
+                ForEach(Array(modLayers.enumerated()), id: \.element.id) { idx, mod in
                     HStack(spacing: 10) {
                         Toggle(isOn: Binding(
                             get: { mod.enabled },
@@ -443,6 +457,7 @@ struct ConsoleGameSheetView: View {
                     }
                     .padding(12)
                     .background(RoundedRectangle(cornerRadius: 14).fill(.ultraThinMaterial))
+                    .beamControllerFocus(padActive && tab == .cheats && focusedRowIdx == 1 + cheats.count + idx, cornerRadius: 14)
                 }
             }
         }
@@ -472,7 +487,7 @@ struct ConsoleGameSheetView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(RoundedRectangle(cornerRadius: 14).fill(.ultraThinMaterial))
             } else {
-                ForEach(docFiles, id: \.path) { url in
+                ForEach(Array(docFiles.enumerated()), id: \.element.path) { idx, url in
                     Button {
                         selectedDocName = url.lastPathComponent
                         selectedDocPreview = (try? String(contentsOf: url, encoding: .utf8)) ?? "Binary document (\(url.lastPathComponent))"
@@ -489,6 +504,7 @@ struct ConsoleGameSheetView: View {
                         }
                         .padding(12)
                         .background(RoundedRectangle(cornerRadius: 14).fill(.ultraThinMaterial))
+                        .beamControllerFocus(padActive && tab == .docs && focusedRowIdx == idx, cornerRadius: 14)
                     }
                     .buttonStyle(.plain)
                 }
@@ -1450,6 +1466,98 @@ struct ConsoleGameSheetView: View {
                 iCloudSyncStatus = "Connected to \(folderName) — ready for cloud saves."
                 iCloudSyncDetail = "No save data on this device or in iCloud yet."
             }
+        }
+    }
+
+    private func handlePad(_ action: BeamPadAction) {
+        let tabs = GameSheetTab.allCases
+        switch action {
+        case .cancel:
+            if tab == .docs && selectedDocPreview != nil {
+                selectedDocPreview = nil
+                selectedDocName = nil
+            } else {
+                dismiss()
+            }
+        case .shoulderLeft:
+            let cur = tabs.firstIndex(of: tab) ?? 0
+            tab = tabs[(cur - 1 + tabs.count) % tabs.count]
+            focusedRowIdx = 0
+        case .shoulderRight:
+            let cur = tabs.firstIndex(of: tab) ?? 0
+            tab = tabs[(cur + 1) % tabs.count]
+            focusedRowIdx = 0
+        case .left:
+            if tab == .cart && effectivePrograms.count > 1 {
+                let progs = effectivePrograms.map(\.programIndex)
+                if let cur = progs.firstIndex(of: selectedProgramIndex) {
+                    selectedProgramIndex = progs[(cur - 1 + progs.count) % progs.count]
+                }
+            } else {
+                let cur = tabs.firstIndex(of: tab) ?? 0
+                tab = tabs[(cur - 1 + tabs.count) % tabs.count]
+                focusedRowIdx = 0
+            }
+        case .right:
+            if tab == .cart && effectivePrograms.count > 1 {
+                let progs = effectivePrograms.map(\.programIndex)
+                if let cur = progs.firstIndex(of: selectedProgramIndex) {
+                    selectedProgramIndex = progs[(cur + 1) % progs.count]
+                }
+            } else {
+                let cur = tabs.firstIndex(of: tab) ?? 0
+                tab = tabs[(cur + 1) % tabs.count]
+                focusedRowIdx = 0
+            }
+        case .up:
+            padActive = true
+            focusedRowIdx = max(0, focusedRowIdx - 1)
+        case .down:
+            padActive = true
+            let maxIdx: Int
+            switch tab {
+            case .cheats: maxIdx = cheats.count + modLayers.count
+            case .docs: maxIdx = max(0, docFiles.count - 1)
+            case .cart: maxIdx = 2
+            }
+            focusedRowIdx = min(maxIdx, focusedRowIdx + 1)
+        case .confirm:
+            switch tab {
+            case .cheats:
+                if focusedRowIdx == 0 {
+                    cheatsMasterEnabled.toggle()
+                } else if focusedRowIdx <= cheats.count {
+                    let i = focusedRowIdx - 1
+                    cheats[i].enabled.toggle()
+                    persistEnabledCheats()
+                } else {
+                    let j = focusedRowIdx - 1 - cheats.count
+                    if modLayers.indices.contains(j), let dir = currentGame.directoryURL {
+                        GameModManager.setEnabled(!modLayers[j].enabled, modID: modLayers[j].id, in: dir)
+                        loadMods()
+                    }
+                }
+            case .docs:
+                if docFiles.indices.contains(focusedRowIdx) {
+                    let url = docFiles[focusedRowIdx]
+                    selectedDocName = url.lastPathComponent
+                    selectedDocPreview = (try? String(contentsOf: url, encoding: .utf8)) ?? "Binary document (\(url.lastPathComponent))"
+                }
+            case .cart:
+                if focusedRowIdx == 0 {
+                    dismiss()
+                    library.launchGame(currentGame, skipGate: true, program: Int(selectedProgramIndex))
+                } else if focusedRowIdx == 1 {
+                    showNX18FolderPicker = true
+                } else if focusedRowIdx == 2 {
+                    showDeleteConfirm = true
+                }
+            }
+        case .menu, .actionY:
+            dismiss()
+            library.launchGame(currentGame, skipGate: true, program: Int(selectedProgramIndex))
+        default:
+            break
         }
     }
 }

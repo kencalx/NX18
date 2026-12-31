@@ -12,6 +12,9 @@ struct ConsoleDiagnosticsSheet: View {
     @State private var copiedDiscordNotice = false
     @State private var exportURL: URL?
     @State private var exportError: String?
+    @State private var padToken: UUID?
+    @State private var padActive: Bool = false
+    @State private var focusedAction: Int = 0   // 0: Discord report, 1: Copy Summary, 2: Export .zip
 
     var body: some View {
         NavigationStack {
@@ -83,6 +86,7 @@ struct ConsoleDiagnosticsSheet: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 11)
                             .background(Capsule().fill(Color.indigo.opacity(0.85)))
+                            .beamControllerCapsuleFocus(padActive && focusedAction == 0)
                         }
                         .buttonStyle(.plain)
 
@@ -101,6 +105,7 @@ struct ConsoleDiagnosticsSheet: View {
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 11)
                                     .background(Capsule().fill(Color.white.opacity(0.14)))
+                                    .beamControllerCapsuleFocus(padActive && focusedAction == 1)
                             }
                             .buttonStyle(.plain)
 
@@ -113,6 +118,7 @@ struct ConsoleDiagnosticsSheet: View {
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 11)
                                     .background(Capsule().fill(IOSWidgetTheme.cyan))
+                                    .beamControllerCapsuleFocus(padActive && focusedAction == 2)
                             }
                             .buttonStyle(.plain)
                         }
@@ -141,6 +147,44 @@ struct ConsoleDiagnosticsSheet: View {
                     BeamActivityShareSheet(items: [url])
                 }
             }
+            .onAppear {
+                padToken = BeamConsoleGamepad.shared.pushHandler { action in
+                    handlePad(action)
+                }
+            }
+            .onDisappear {
+                if let tok = padToken {
+                    BeamConsoleGamepad.shared.popHandler(tok)
+                    padToken = nil
+                }
+            }
+        }
+    }
+
+    private func handlePad(_ action: BeamPadAction) {
+        switch action {
+        case .cancel:
+            dismiss()
+        case .up, .left:
+            padActive = true
+            focusedAction = max(0, focusedAction - 1)
+        case .down, .right:
+            padActive = true
+            focusedAction = min(2, focusedAction + 1)
+        case .confirm:
+            if focusedAction == 0 {
+                UIPasteboard.general.string = BeamDiagnosticsExporter.discordTesterReport(for: game)
+                copiedDiscordNotice = true
+                Task { try? await Task.sleep(for: .seconds(2)); copiedDiscordNotice = false }
+            } else if focusedAction == 1 {
+                UIPasteboard.general.string = BeamDiagnosticsExporter.formattedSummary(for: game, report: report)
+                copiedNotice = true
+                Task { try? await Task.sleep(for: .seconds(2)); copiedNotice = false }
+            } else {
+                exportBundle()
+            }
+        default:
+            break
         }
     }
 

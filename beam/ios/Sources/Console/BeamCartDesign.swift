@@ -623,6 +623,11 @@ extension VirtualCartDesignStore {
     }()
 
     @MainActor
+    static func purgeMemoryCache() {
+        decodedImageCache.removeAllObjects()
+    }
+
+    @MainActor
     private static func cachedImage(at url: URL) -> UIImage? {
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
