@@ -12,6 +12,7 @@ from contextvars import ContextVar
 import errno
 import fnmatch
 import functools
+import hashlib
 import io
 import mmap as _mmap
 import os as _os
@@ -44,9 +45,39 @@ ZBLK_MAX = 1 << 20
 NX_STORED_MAX = ZBLK_MAX + 65536
 NX_CHECK_SIZE = 16384
 NX_DATA_START = 8192
+NX_PAGE_SIZE = 4096
 NX_FLAG_VERIFY_CRC = 1
+NX18_MAGIC = b'N18C'
+NXAR_MAGIC = b'NXAR'
+NX18_SEAL_TAG = b'NX18S001'
+NX18_SEAL_CRC_XOR = 0x4E583138
+NX18_CART_SEAL_DOMAIN = b'NX18-EXCLUSIVE-VIRTUAL-CART-V01!'
 
 _CRC32C_TABLES = None
+_AES_MOD = None
+
+
+def _nx18_ctr_crypt_offset(key, iv_prefix, byte_offset, data):
+    if not data:
+        return b''
+    native = sys.modules.get('_nx18_native')
+    if native is not None and hasattr(native, 'aes_ctr_crypt_offset'):
+        return native.aes_ctr_crypt_offset(key, iv_prefix, int(byte_offset), data)
+    global _AES_MOD
+    if _AES_MOD is None:
+        try:
+            import aes as _aes_mod
+            _AES_MOD = _aes_mod
+        except ImportError as err:
+            import importlib.util
+            aes_path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), 'aes.py')
+            spec = importlib.util.spec_from_file_location('aes', aes_path)
+            if spec is None or spec.loader is None:
+                raise RuntimeError('unable to load aes.py for N18C Virtual Cart unsealing') from err
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _AES_MOD = mod
+    return _AES_MOD.ctr_crypt_offset(key, iv_prefix, byte_offset, data)
 
 
 def _crc32c(data):
@@ -99,6 +130,8 @@ class Image:
         self.nx_verify_crc = False
         self.nx_generation = 0
         self.nx_data_end = 0
+        self._nx_seal = None
+        self._nx_seal_loaded = False
         with builtins.open(self.path, 'rb') as f:
             head = f.read(HEAD.size)
             if len(head) < HEAD.size: raise ValueError(f'invalid RomFS image header: {path}')
@@ -267,10 +300,53 @@ class Image:
             if not t and any(self.name(j - 1) >= self.name(j) for j in range(a + 1, a + b)):
                 raise ValueError(f'unsorted or duplicate RomFS image names: {path}')
 
+    def _nx_ensure_seal(self, fd):
+        if self._nx_seal_loaded:
+            return self._nx_seal
+        hdrs = _pread_exact(fd, NX_DATA_START, 0, self.nx_path)
+        pages = (hdrs[:NX_PAGE_SIZE], hdrs[NX_PAGE_SIZE:NX_DATA_START])
+        valid = [False, False]
+        gens = [0, 0]
+        seals: list[tuple[bytes, bytes] | None] = [None, None]
+        for s in range(2):
+            page = pages[s]
+            magic = page[:4]
+            is_n18c = magic == NX18_MAGIC
+            is_nxar = magic == NXAR_MAGIC
+            if not is_n18c and not is_nxar:
+                continue
+            expected_crc = _crc32c(page[:252]) ^ (NX18_SEAL_CRC_XOR if is_n18c else 0)
+            if expected_crc != struct.unpack_from('<I', page, 252)[0]:
+                continue
+            if any(page[256:]):
+                continue
+            if is_n18c:
+                if page[228:236] != NX18_SEAL_TAG or not any(page[236:252]):
+                    continue
+                dk = hashlib.sha256(NX18_CART_SEAL_DOMAIN + page[236:252]).digest()
+                seals[s] = (dk[:16], dk[16:24])
+            elif any(page[228:252]):
+                continue
+            gens[s] = struct.unpack_from('<Q', page, 216)[0]
+            valid[s] = True
+        if not valid[0] and not valid[1]:
+            raise ValueError(f'invalid NX header slots in {self.nx_path}')
+        if valid[0] and valid[1] and gens[0] == gens[1] and pages[0][:256] != pages[1][:256]:
+            raise ValueError(f'conflicting NX header slots in {self.nx_path}')
+        active_slot = (1 if gens[1] > gens[0] else 0) if (valid[0] and valid[1]) else (0 if valid[0] else 1)
+        if gens[active_slot] != self.nx_generation:
+            raise ValueError(f'NX header generation mismatch in {self.nx_path}: got {gens[active_slot]}, want {self.nx_generation}')
+        self._nx_seal = seals[active_slot]
+        self._nx_seal_loaded = True
+        return self._nx_seal
+
     def _nx_read_block(self, fd, bid):
         assert self.nx_blocks is not None
+        seal = self._nx_ensure_seal(fd)
         data_off, stored, logical, codec, _, _, first_check = self.nx_blocks[bid]  # pyright: ignore[reportAssignmentType]
         raw = _pread_exact(fd, stored, data_off, self.nx_path)
+        if seal is not None:
+            raw = _nx18_ctr_crypt_offset(seal[0], seal[1], data_off, raw)
         if codec == 0:
             dec = raw
         elif codec == 1:

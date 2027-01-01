@@ -398,6 +398,47 @@ PyObject *py_aes_decrypt(PyObject * /*self*/, PyObject *args) {
     return out_obj;
 }
 
+PyObject *py_aes_ctr_crypt_offset(PyObject * /*self*/, PyObject *args) {
+    Py_buffer key{};
+    Py_buffer iv_prefix{};
+    unsigned long long byte_offset = 0;
+    Py_buffer data{};
+    if (!PyArg_ParseTuple(args, "y*y*Ky*", &key, &iv_prefix, &byte_offset, &data)) return nullptr;
+    if (key.len != 16 || iv_prefix.len != 8) {
+        PyBuffer_Release(&key);
+        PyBuffer_Release(&iv_prefix);
+        PyBuffer_Release(&data);
+        PyErr_SetString(PyExc_ValueError, "invalid AES-128-CTR key or iv_prefix length");
+        return nullptr;
+    }
+    PyObject *out_obj = PyBytes_FromStringAndSize(nullptr, data.len);
+    if (!out_obj) {
+        PyBuffer_Release(&key);
+        PyBuffer_Release(&iv_prefix);
+        PyBuffer_Release(&data);
+        return nullptr;
+    }
+    char err_buf[256]; err_buf[0] = '\0';
+    int rc = nx18_aes128_ctr_crypt_offset(
+        static_cast<const uint8_t *>(key.buf),
+        static_cast<const uint8_t *>(iv_prefix.buf),
+        static_cast<uint64_t>(byte_offset),
+        static_cast<const uint8_t *>(data.buf),
+        static_cast<size_t>(data.len),
+        reinterpret_cast<uint8_t *>(PyBytes_AS_STRING(out_obj)),
+        err_buf, sizeof(err_buf)
+    );
+    PyBuffer_Release(&key);
+    PyBuffer_Release(&iv_prefix);
+    PyBuffer_Release(&data);
+    if (rc != 0) {
+        Py_DECREF(out_obj);
+        PyErr_SetString(PyExc_ValueError, err_buf[0] ? err_buf : "aes_ctr_crypt_offset failed");
+        return nullptr;
+    }
+    return out_obj;
+}
+
 PyObject *py_zstd_decompress(PyObject * /*self*/, PyObject *args) {
     Py_buffer src{};
     Py_buffer dict{};
@@ -578,6 +619,7 @@ PyMethodDef g_nx18_native_methods[] = {
     {"lzma_raw_decompress", py_lzma_raw_decompress, METH_VARARGS, "Decompress one raw LZMA1 stream."},
     {"lzo1x_decompress", py_lzo1x_decompress, METH_VARARGS, "Safe LZO1X-1 decompressor."},
     {"aes_decrypt", py_aes_decrypt, METH_VARARGS, "CommonCrypto AES ECB/CBC decrypt."},
+    {"aes_ctr_crypt_offset", py_aes_ctr_crypt_offset, METH_VARARGS, "CommonCrypto AES-128-CTR crypt at arbitrary byte offset."},
     {"zstd_decompress", py_zstd_decompress, METH_VARARGS, "Zstd decompress via linked libnx18_ios_host.a."},
     {"zstd_stream_new", py_zstd_stream_new, METH_VARARGS, "Create stateful single-frame Zstd stream decoder."},
     {"zstd_stream_decompress", py_zstd_stream_decompress, METH_VARARGS, "Decode bytes from a stateful Zstd stream."},

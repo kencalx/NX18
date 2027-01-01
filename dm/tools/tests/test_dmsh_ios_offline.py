@@ -805,6 +805,32 @@ class IosCanonicalAndPsoSeedTests(unittest.TestCase):
             self.assertEqual(res_b['front'], '0x800000')
             self.assertEqual(res_b['argv'], [str(script_b), 'fake_main', 'out_dir', 'main', str(out_b)])
 
+    def test_romfs_n18c_unseal_uses_native_bridge_without_ctypes(self):
+        sys.path.insert(0, str(ROOT / 'dm/tools'))
+        import romfs
+        import types
+
+        calls = []
+
+        def fake_ctr(key, iv_prefix, byte_offset, data):
+            calls.append((key, iv_prefix, byte_offset, data))
+            return bytes(b ^ 0x5A for b in data)
+
+        fake_native = types.ModuleType('_nx18_native')
+        fake_native.aes_ctr_crypt_offset = fake_ctr  # type: ignore[attr-defined]
+        prev = sys.modules.get('_nx18_native')
+        sys.modules['_nx18_native'] = fake_native
+        try:
+            out = romfs._nx18_ctr_crypt_offset(b'K' * 16, b'I' * 8, 8192 + 5, b'\x00\x5A\xFF')
+            self.assertEqual(out, b'\x5A\x00\xA5')
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][2], 8197)
+        finally:
+            if prev is None:
+                sys.modules.pop('_nx18_native', None)
+            else:
+                sys.modules['_nx18_native'] = prev
+
 
 if __name__ == '__main__':
     unittest.main()

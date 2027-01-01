@@ -1832,6 +1832,82 @@ class VirtualRomFS(Base):
         with self.assertRaisesRegex(ValueError, 'CRC-32C'):
             (rfs.Path(bad_img) / 'dir/big_raw.bin').read_bytes()
 
+    def test_dmromfsn_reads_sealed_n18c_raw_and_zstd_blocks_with_crc(self):
+        import hashlib
+        import aes
+        import romfs as rfs
+
+        big_zstd = (b'NX18-N18C-ZSTD-BLOCK-' * 4000)[:72000]
+        big_raw = hashlib.shake_256(b'nx18-n18c-incompressible-raw').digest(70000)
+        romfs_tree = {
+            'dir/big_zstd.bin': big_zstd,
+            'dir/big_raw.bin': big_raw,
+            'dir/marker': b'sealed-n18c-ok',
+        }
+        self.write(game({'type': 0, 'version': 0, 'tree': {'exefs': version()['exefs'], 'romfs': romfs_tree}, 'meta': META}),
+                   generation=3, chunk_log2=16)
+
+        # Upgrade self.path into a sealed N18C archive matching nx_format.rs & romfs_image.h.
+        plain = bytearray(self.path.read_bytes())
+        nonce = bytes.fromhex('0102030405060708090a0b0c0d0e0f10')
+        dk = hashlib.sha256(pack_nx.NX18_CART_SEAL_DOMAIN + nonce).digest()
+        key, iv_prefix = dk[:16], dk[16:24]
+        sealed = bytearray(plain)
+        sealed[pack_nx.DATA_START:] = aes.ctr_crypt_offset(key, iv_prefix, pack_nx.DATA_START, bytes(plain[pack_nx.DATA_START:]))
+        for slot_off in (0, pack_nx.PAGE):
+            hdr = bytearray(sealed[slot_off:slot_off + 256])
+            hdr[0:4] = pack_nx.NX18_MAGIC
+            hdr[228:236] = pack_nx.NX18_SEAL_TAG
+            hdr[236:252] = nonce
+            crc = pack_nx.crc32c(bytes(hdr[:252])) ^ pack_nx.NX18_SEAL_CRC_XOR
+            struct.pack_into('<I', hdr, 252, crc)
+            sealed[slot_off:slot_off + 256] = hdr
+        sealed_nx = self.dir / 'sealed_game.nx'
+        sealed_nx.write_bytes(sealed)
+
+        # Open sealed cart via pack_nx and emit a DMROMFSN index pointing to sealed_game.nx.
+        n = pack_nx.Nx(sealed_nx)
+        try:
+            _, base, _, _ = pack_nx.scan(n)
+            img = self.dir / 'sealed_reader/RomFS.img'
+            self.assertEqual(pack_nx.pack_virtual(n, base.romfs, base, img, say=lambda s: None), 'packed')
+        finally:
+            n.close()
+
+        root = rfs.Path(img)
+        self.assertEqual((root / 'dir/marker').read_bytes(), b'sealed-n18c-ok')
+        self.assertEqual((root / 'dir/big_zstd.bin').read_bytes(), big_zstd)
+        self.assertEqual((root / 'dir/big_raw.bin').read_bytes(), big_raw)
+        with (root / 'dir/big_raw.bin').open('rb') as f:
+            f.seek(65530)
+            self.assertEqual(f.read(20), big_raw[65530:65550])
+        with (root / 'dir/big_zstd.bin').open('rb') as f:
+            f.seek(65530)
+            self.assertEqual(f.read(20), big_zstd[65530:65550])
+        with (root / 'dir/big_raw.bin').open('rb') as f:
+            with rfs.mmap.mmap(f.fileno(), 0, access=rfs.mmap.ACCESS_READ) as mm:
+                self.assertEqual(mm[:32], big_raw[:32])
+
+        # Verify both raw and zstd blocks exist and flipping 1 byte triggers CRC-32C mismatch.
+        parsed = rfs.Image(img)
+        raw_bid = next(i for i, b in enumerate(parsed.nx_blocks) if b[3] == 0 and b[2] >= 16384)
+        self.assertTrue(any(b[3] == 1 for b in parsed.nx_blocks))
+        bad_nx = self.dir / 'bad_sealed.nx'
+        corrupted = bytearray(sealed)
+        corrupted[parsed.nx_blocks[raw_bid][0] + 10] ^= 0x01
+        bad_nx.write_bytes(corrupted)
+        bad_img = self.dir / 'bad_sealed_reader/RomFS.img'
+        bad_img.parent.mkdir(parents=True, exist_ok=True)
+        n = pack_nx.Nx(sealed_nx)
+        try:
+            _, base, _, _ = pack_nx.scan(n)
+            pack_nx.write_virtual(n, base.romfs, base, str(bad_img), nx_path=str(bad_nx).encode('utf-8'))
+        finally:
+            n.close()
+        Path(str(bad_img) + '.part').rename(bad_img)
+        with self.assertRaisesRegex(ValueError, 'CRC-32C'):
+            (rfs.Path(bad_img) / 'dir/big_raw.bin').read_bytes()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -46,6 +46,17 @@ int nx18_aes_decrypt(const uint8_t *key, size_t key_len,
                      uint8_t *dst,
                      char *err_buf, size_t err_cap);
 
+// AES-128-CTR (big-endian 128-bit counter: [iv_prefix(8), (byte_offset >> 4) BE(8)])
+// at an arbitrary byte_offset via Apple CommonCrypto. Supports in-place or out-of-place dst.
+int nx18_aes128_ctr_crypt_offset(const uint8_t *key,
+                                 const uint8_t *iv_prefix,
+                                 uint64_t byte_offset,
+                                 const uint8_t *data,
+                                 size_t data_len,
+                                 uint8_t *dst,
+                                 char *err_buf,
+                                 size_t err_cap);
+
 // Zstd single-shot or streaming decompression using libnx18_ios_host.a's linked ZSTD_* symbols.
 // Caller frees *out_buf with free().
 int nx18_zstd_decompress_alloc(const uint8_t *src, size_t src_len,

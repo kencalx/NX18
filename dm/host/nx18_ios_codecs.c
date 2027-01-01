@@ -738,6 +738,65 @@ int nx18_aes_decrypt(const uint8_t *key, size_t key_len,
     return 0;
 }
 
+int nx18_aes128_ctr_crypt_offset(const uint8_t *key,
+                                 const uint8_t *iv_prefix,
+                                 uint64_t byte_offset,
+                                 const uint8_t *data,
+                                 size_t data_len,
+                                 uint8_t *dst,
+                                 char *err_buf,
+                                 size_t err_cap) {
+    if (data_len == 0) return 0;
+    if (!key || !iv_prefix || !data || !dst) {
+        set_err(err_buf, err_cap, "aes_ctr: null buffer");
+        return -1;
+    }
+    size_t rem = (size_t)(byte_offset & 15u);
+    uint64_t blk = byte_offset >> 4;
+    if (rem != 0) {
+        uint8_t ctr_blk[16];
+        memcpy(ctr_blk, iv_prefix, 8);
+        for (int i = 0; i < 8; i++) ctr_blk[8 + i] = (uint8_t)(blk >> (56 - 8 * i));
+        uint8_t ks[16];
+        size_t moved = 0;
+        CCCryptorStatus st = CCCrypt(
+            kCCEncrypt, kCCAlgorithmAES, kCCOptionECBMode,
+            key, 16, NULL, ctr_blk, 16, ks, 16, &moved);
+        if (st != kCCSuccess || moved != 16) {
+            set_err(err_buf, err_cap, "aes_ctr: CCCrypt AES-ECB failed");
+            return -1;
+        }
+        size_t first = 16u - rem;
+        if (first > data_len) first = data_len;
+        for (size_t i = 0; i < first; i++) dst[i] = (uint8_t)(data[i] ^ ks[rem + i]);
+        data += first;
+        dst += first;
+        data_len -= first;
+        blk++;
+    }
+    if (data_len > 0) {
+        uint8_t iv[16];
+        memcpy(iv, iv_prefix, 8);
+        for (int i = 0; i < 8; i++) iv[8 + i] = (uint8_t)(blk >> (56 - 8 * i));
+        CCCryptorRef cref = NULL;
+        CCCryptorStatus st = CCCryptorCreateWithMode(
+            kCCEncrypt, kCCModeCTR, kCCAlgorithmAES, ccNoPadding,
+            iv, key, 16, NULL, 0, 0, kCCModeOptionCTR_BE, &cref);
+        if (st != kCCSuccess || !cref) {
+            set_err(err_buf, err_cap, "aes_ctr: CCCryptorCreateWithMode failed");
+            return -1;
+        }
+        size_t moved = 0;
+        CCCryptorStatus ust = CCCryptorUpdate(cref, data, data_len, dst, data_len, &moved);
+        CCCryptorRelease(cref);
+        if (ust != kCCSuccess || moved != data_len) {
+            set_err(err_buf, err_cap, "aes_ctr: CCCryptorUpdate failed");
+            return -1;
+        }
+    }
+    return 0;
+}
+
 // ---- Zstd decompression reusing libnx18_ios_host.a's linked ZSTD_* symbols ----
 int nx18_zstd_decompress_alloc(const uint8_t *src, size_t src_len,
                                const uint8_t *dict, size_t dict_len,

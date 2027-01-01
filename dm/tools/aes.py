@@ -58,6 +58,10 @@ def ctr_crypt_offset(key, iv_prefix, byte_offset, data):
         raise ValueError('invalid AES-128-CTR key or iv_prefix length')
     if not data:
         return b''
+    if '_nx18_native' in sys.modules:
+        native = sys.modules['_nx18_native']
+        if hasattr(native, 'aes_ctr_crypt_offset'):
+            return native.aes_ctr_crypt_offset(bytes(key), bytes(iv_prefix), int(byte_offset), bytes(data))
     _ensure_cc()
     assert _cc is not None and _cc_create_mode is not None and _cc_update is not None and _cc_release is not None
     rem = byte_offset & 15
