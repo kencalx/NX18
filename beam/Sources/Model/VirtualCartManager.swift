@@ -1346,28 +1346,74 @@ enum VirtualCartUpgradeClassifier {
                     return
                 }
 
+                var finalResult = result
+
+                // Embed configured Mac Beam artwork/icons (or fallback icon for raw dumps/NUPs without Control NCA)
+                // into nx18/media/ so Data-Only .nx exports also carry game art & icon metadata.
+                if let currentGame = library.games.first(where: { $0.id == gameID }),
+                   let py = library.settings.checkout.python(),
+                   let toolScript = self.virtualCartToolURL(checkout: library.settings.checkout) {
+                    var tempManualCopy: URL?
+                    defer { if let tempManualCopy { try? FileManager.default.removeItem(at: tempManualCopy) } }
+                    let mediaArgs = Self.mediaArguments(for: currentGame, library: library, tempManualCopy: &tempManualCopy)
+                    if !mediaArgs.isEmpty || !needsKeys {
+                        let workDir = Self.workDir(for: currentGame, inspection: self.inspections[gameID], buildSpace: library.settings.buildSpace)
+                        var enrichArgs = [
+                            toolScript.path,
+                            "enrich-cart",
+                            finalResult.outputURL.path,
+                            "--work-dir", workDir.path,
+                            "--progress", "json",
+                        ]
+                        if !compressZstd { enrichArgs.append("--no-zstd") }
+                        enrichArgs += mediaArgs
+                        let enrichEnv = library.buildEnvironment(checkout: library.settings.checkout)
+                        if case .packing(_, let frac, _) = self.jobs[gameID] {
+                            let snap = tracker.snapshot(subStep: "Embedding game icon & artwork…")
+                            self.jobs[gameID] = .packing(step: "Embedding game icon & artwork…", fraction: max(frac, 0.96), telemetry: snap)
+                        }
+                        if let (eCode, _) = try? await Self.runToolStream(py, enrichArgs, environment: enrichEnv, directory: library.settings.checkout.folder, onLine: { _ in }),
+                           eCode == 0,
+                           let updatedSize = (try? finalResult.outputURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(UInt64.init),
+                           updatedSize > 0 {
+                            finalResult = VirtualCartPackResult(
+                                titleId: finalResult.titleId,
+                                name: finalResult.name,
+                                outNxPath: finalResult.outNxPath,
+                                archiveSize: updatedSize,
+                                logicalTotalBytes: finalResult.logicalTotalBytes,
+                                versionCount: finalResult.versionCount,
+                                dlcCount: finalResult.dlcCount,
+                                uniqueBlocks: finalResult.uniqueBlocks,
+                                dedupSavedBytes: finalResult.dedupSavedBytes,
+                                zstdCompressed: finalResult.zstdCompressed,
+                                cleanedBuildBytes: finalResult.cleanedBuildBytes
+                            )
+                        }
+                    }
+                }
+
                 var switched = false
                 if switchSourceWhenDone {
-                    let switchErr = await library.switchGameSource(gameID, to: result.outputURL)
+                    let switchErr = await library.switchGameSource(gameID, to: finalResult.outputURL)
                     switched = (switchErr == nil)
                     if let updatedGame = library.games.first(where: { $0.id == gameID }) {
                         _ = await self.inspect(game: updatedGame, checkout: library.settings.checkout, verifyIntegrity: false, force: true)
                     }
                 }
-                var finalResult = result
                 let shouldClean = cleanBuildFilesAfter ?? library.settings.cleanAfterCartConversion
                 if shouldClean {
                     let freed = await self.cleanOldBuildFiles(
                         gameID: gameID,
                         library: library,
-                        extraKeepOutputs: [result.outputURL]
+                        extraKeepOutputs: [finalResult.outputURL]
                     )
                     finalResult.cleanedBuildBytes = UInt64(max(freed, 0))
                 } else {
                     _ = await self.refreshReclaimableBuildBytes(
                         gameID: gameID,
                         library: library,
-                        extraKeepOutputs: [result.outputURL]
+                        extraKeepOutputs: [finalResult.outputURL]
                     )
                     library.noteJobFinished()
                 }

@@ -1472,7 +1472,10 @@ final class CartridgeLibrary {
         let fm = FileManager.default
         for n in names {
             let u = dir.appending(path: n)
-            if fm.fileExists(atPath: u.path) { return u }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: u.path, isDirectory: &isDir), !isDir.boolValue else { continue }
+            let size = (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if size > 0 { return u }
         }
         return nil
     }

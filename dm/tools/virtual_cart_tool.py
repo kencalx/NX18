@@ -82,11 +82,16 @@ PATCHED_PATTERNS = (
 
 MEDIA_SETTLED_FILES = (
     "art.jpg",
+    "art.png",
+    "hero.jpg",
+    "hero.png",
     "art_video.mp4",
     "art_video.mov",
     "art_focus.json",
     "logo.png",
     "icon.png",
+    "icon.jpg",
+    "icon.jpeg",
     "about.json",
     "facts.json",
     "manual.pdf",
@@ -1132,22 +1137,36 @@ def _collect_media_sources(
     cart_label: Path | None = None,
     cart_banner: Path | None = None,
     extract_dir: Path | None = None,
+    title_id: str | None = None,
+    allow_icon_fallback: bool = True,
 ) -> dict[str, Path]:
     sources: dict[str, Path] = {}
     settled = work_dir / "art"
     if settled.is_dir():
         for fname in MEDIA_SETTLED_FILES:
             cand = settled / fname
-            if cand.is_file():
+            if not (cand.is_file() and cand.stat().st_size > 0):
+                continue
+            if fname in ("art.jpg", "hero.jpg"):
+                sources.setdefault("art.jpg", cand)
+            elif fname in ("art.png", "hero.png"):
+                if "art.jpg" not in sources:
+                    sources.setdefault("art.png", cand)
+            elif fname in ("icon.jpg", "icon.jpeg"):
+                if "icon.png" not in sources:
+                    sources.setdefault("icon.jpg", cand)
+            else:
                 sources[fname] = cand
     if extract_dir is not None:
-        for fname in ("icon.edited.jpg", "icon.jpg"):
+        for fname in ("icon.edited.jpg", "icon.jpg", "icon.png"):
             cand = extract_dir / fname
-            if cand.is_file():
-                sources.setdefault("icon.png" if fname.endswith(".png") else fname, cand)
+            if cand.is_file() and cand.stat().st_size > 0:
+                if "icon.png" not in sources and "icon.jpg" not in sources:
+                    sources["icon.png" if fname.endswith(".png") else "icon.jpg"] = cand
                 break
     if art is not None:
-        sources["art.jpg"] = art
+        sources.pop("art.png", None)
+        sources["art.jpg" if art.suffix.lower() != ".png" else "art.png"] = art
     if art_video is not None:
         suffix = art_video.suffix.lower()
         target = "art_video.mov" if suffix == ".mov" else "art_video.mp4"
@@ -1158,7 +1177,17 @@ def _collect_media_sources(
     if logo is not None:
         sources["logo.png"] = logo
     if icon is not None:
+        sources.pop("icon.png", None)
+        sources.pop("icon.jpg", None)
         sources["icon.png" if icon.suffix.lower() == ".png" else "icon.jpg"] = icon
+    if allow_icon_fallback and "icon.png" not in sources and "icon.jpg" not in sources:
+        tid = (title_id or "").strip().upper()
+        nxplay_icon = (REPO / "docs" / "images" / "icons" / f"{tid}.png") if tid else None
+        fallback_icon = REPO / "docs" / "images" / "nx18" / "nx18-icon-square-1024.png"
+        if nxplay_icon is not None and nxplay_icon.is_file() and nxplay_icon.stat().st_size > 0:
+            sources["icon.png"] = nxplay_icon
+        elif fallback_icon.is_file() and fallback_icon.stat().st_size > 0:
+            sources["icon.png"] = fallback_icon
     if manual is not None:
         sources["manual.pdf"] = manual
     if cart_design is not None and cart_design.is_file():
@@ -1471,6 +1500,7 @@ def _cmd_build_playable_cart_impl(args: argparse.Namespace, source: Path, out_nx
         cart_label=args.cart_label.resolve() if getattr(args, "cart_label", None) else None,
         cart_banner=args.cart_banner.resolve() if getattr(args, "cart_banner", None) else None,
         extract_dir=extract_dir if extract_dir.is_dir() else None,
+        title_id=title_id,
     )
     build_id = _main_build_id(extract_dir / "ExeFS")
 
@@ -1648,6 +1678,17 @@ def cmd_enrich_cart(args: argparse.Namespace) -> int:
 
         media_out = nx18_dir / "media"
         media_out.mkdir(parents=True, exist_ok=True)
+        enrich_title_id: str | None = None
+        has_existing_media_icon = any(
+            (media_out / n).is_file() and (media_out / n).stat().st_size > 0
+            for n in ("icon.png", "icon.jpg", "icon.jpeg")
+        )
+        try:
+            _insp = _inspect_nx(nx18_fast, nx_file)
+            _app = _pick_inspect_app(_insp)
+            enrich_title_id = str(_app.get("title_id") or "").upper() or None
+        except Exception:
+            enrich_title_id = None
         media_sources = _collect_media_sources(
             work_dir,
             art=args.art.resolve() if args.art else None,
@@ -1659,6 +1700,8 @@ def cmd_enrich_cart(args: argparse.Namespace) -> int:
             cart_design=args.cart_design.resolve() if getattr(args, "cart_design", None) else None,
             cart_label=args.cart_label.resolve() if getattr(args, "cart_label", None) else None,
             cart_banner=args.cart_banner.resolve() if getattr(args, "cart_banner", None) else None,
+            title_id=enrich_title_id,
+            allow_icon_fallback=not has_existing_media_icon,
         )
         for rel_name, src_path in sorted(media_sources.items()):
             if src_path.is_file() and not is_detritus(src_path.name):

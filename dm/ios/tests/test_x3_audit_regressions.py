@@ -253,6 +253,84 @@ class X3AuditRegressions(unittest.TestCase):
         stream_view = read('beam/ios/Sources/Console/BeamStreamView.swift')
         self.assertIn('client.connectFraction', stream_view)
 
+    def test_missing_icon_hardening_launch_loop_guard_and_nx_media_export(self):
+        # 1. Unified Beam Console Deck disables AppIcon fallback on LauncherArtwork.load;
+        #    LauncherArtwork validates ImageIO decodes and normalizes appIcon().
+        art = read('dm/ios/Sources/LauncherArt.swift')
+        self.assertIn('useAppIconFallback: Bool = true', art)
+        self.assertIn('private static func decodeImageFile(', art)
+        self.assertIn('let locations: [CGFloat] = [0, 1]', art)
+        self.assertIn('if let cg = image?.cgImage, cg.width > 0, cg.height > 0', art)
+
+        deck = read('beam/ios/Sources/Console/BeamGamePageView.swift')
+        self.assertIn('LauncherArtwork.load(content, focusDefaults: ctx.userDefaults, useAppIconFallback: false)', deck)
+
+        # 2. WidgetKit asset sync must reject undecodable files rather than copying raw bytes.
+        widget_shared = read('beam/ios/Shared/IOSWidgetShared.swift')
+        downscale = body(widget_shared, 'private static func writeDownscaledAsset(from src: URL, to dst: URL, maxPixelSize: Int) -> Bool')
+        self.assertIn('cgImage.width > 0, cgImage.height > 0', downscale)
+        self.assertNotIn('fm.copyItem(at: src, to: dst)', downscale)
+
+        # 3. PendingNXFastLoadRecord circuit breaker prevents startup crash loops.
+        link_client = read('beam/ios/Sources/Console/BeamLinkClient.swift')
+        self.assertIn('case attemptCount = "attempt_count"', link_client)
+        self.assertIn('if isAutomaticStartup && record.attemptCount >= 1 {', link_client)
+        self.assertIn('record.attemptCount += 1', link_client)
+        root_view = read('beam/ios/Sources/Console/BeamIOSConsoleRootView.swift')
+        self.assertIn('isAutomaticStartup: true', root_view)
+
+        # 4. Finder File Sharing Documents/ inbox surfaces .nx and gives clear .ipa guidance.
+        import_view = read('beam/ios/Sources/Console/ConsoleBuildImportView.swift')
+        self.assertIn('Shared via Finder / Files (Documents)', import_view)
+        self.assertIn('if ext == "ipa" {', import_view)
+        self.assertIn('FlareStore, SideStore, or Feather', import_view)
+
+        # 5. Weak stubs for Simulator/standalone builds match save_sync.h signatures.
+        weak_c = read('beam/ios/Sources/Boot/HostBridgeWeak.c')
+        self.assertIn('#include "save_sync.h"', weak_c)
+        self.assertIn('const char *dm_save_title(void)', weak_c)
+        self.assertIn('int save_sync_move(const char *save, const char *from, const char *to, const char *title, ss_move how, int wait_ms, char *out, size_t n)', weak_c)
+
+        # 6. iOS exportPlayableVirtualCart stages dm/ user-imported media & cart designs.
+        odb = read('beam/ios/Sources/Console/OnDeviceBuilder.swift')
+        self.assertIn('gameDirURL.appending(path: "dm/\\(name)")', odb)
+        self.assertIn('"art.jpg", "art.png"', odb)
+        self.assertIn('"cart_design.json", "cart_label.jpg", "cart_banner.png"', odb)
+
+        # 7. Mac VirtualCartManager.startPacking enriches Data-Only .nx exports with media/fallback icon.
+        vcm = read('beam/Sources/Model/VirtualCartManager.swift')
+        start_pack = body(vcm, 'func startPacking(')
+        self.assertIn('"enrich-cart"', start_pack)
+        self.assertIn('Self.mediaArguments(for: currentGame', start_pack)
+
+    def test_virtual_cart_tool_collect_media_preserves_settled_icon_and_fallback(self):
+        import importlib.util
+        import tempfile
+
+        spec = importlib.util.spec_from_file_location('virtual_cart_tool_under_test', REPO / 'dm/tools/virtual_cart_tool.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            work_dir = Path(td) / 'work'
+            art_dir = work_dir / 'art'
+            art_dir.mkdir(parents=True)
+            icon_jpg = art_dir / 'icon.jpg'
+            icon_jpg.write_bytes(b'\xff\xd8\xff\xe0FAKEICON')
+            art_png = art_dir / 'art.png'
+            art_png.write_bytes(b'\x89PNG\r\n\x1a\nFAKEART')
+
+            got = mod._collect_media_sources(work_dir, extract_dir=None, title_id='04007EF01F8AE000')
+            self.assertEqual(got.get('icon.jpg'), icon_jpg)
+            self.assertEqual(got.get('art.png'), art_png)
+
+        with tempfile.TemporaryDirectory() as td2:
+            work_dir2 = Path(td2) / 'work'
+            work_dir2.mkdir(parents=True)
+            got2 = mod._collect_media_sources(work_dir2, extract_dir=None, title_id='04007EF01F8AE000')
+            self.assertIn('icon.png', got2)
+            self.assertTrue(got2['icon.png'].is_file())
+
 
 if __name__ == '__main__':
     unittest.main()

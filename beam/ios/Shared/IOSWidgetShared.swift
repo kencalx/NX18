@@ -335,14 +335,16 @@ enum IOSWidgetStore {
     /// Writes a downscaled thumbnail using ImageIO without caching the full bitmap immediately.
     private static func writeDownscaledAsset(from src: URL, to dst: URL, maxPixelSize: Int) -> Bool {
         let fm = FileManager.default
-        if let imageSource = CGImageSourceCreateWithURL(src as CFURL, nil) {
+        if let imageSource = CGImageSourceCreateWithURL(src as CFURL, nil),
+           CGImageSourceGetCount(imageSource) > 0 {
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceShouldCacheImmediately: false,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
             ]
-            if let cgImage = CGImageSourceCreateThumbnailAtIndex(imageSource, 0, options as CFDictionary) {
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(imageSource, 0, options as CFDictionary),
+               cgImage.width > 0, cgImage.height > 0 {
                 let ext = dst.pathExtension.lowercased()
                 let uti: CFString = (ext == "png" ? UTType.png.identifier : UTType.jpeg.identifier) as CFString
                 let tmp = dst.deletingLastPathComponent().appending(path: ".\(dst.lastPathComponent).\(UUID().uuidString).tmp")
@@ -359,9 +361,9 @@ enum IOSWidgetStore {
                 }
             }
         }
-        // Fallback if ImageIO cannot decode/encode the format.
+        // Reject undecodable/corrupt files rather than copying invalid bytes into the WidgetKit container.
         try? fm.removeItem(at: dst)
-        return (try? fm.copyItem(at: src, to: dst)) != nil
+        return false
     }
 
     /// Bounded ImageIO downsampled loader for WidgetKit so large assets never trigger jetsam.

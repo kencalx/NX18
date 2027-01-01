@@ -10,8 +10,9 @@ struct BeamTransferProgressCard: View {
     let statsText: String?
     let startedAt: Date
     var compact: Bool = false
+    var floating: Bool = false
 
-    init(telemetry: BeamTransferTelemetry, compact: Bool = false) {
+    init(telemetry: BeamTransferTelemetry, compact: Bool = false, floating: Bool = false) {
         self.title = telemetry.title
         self.stage = telemetry.stage
         self.badgeText = telemetry.stepCount > 1 ? "Step \(telemetry.stepIndex)/\(telemetry.stepCount)" : nil
@@ -20,9 +21,10 @@ struct BeamTransferProgressCard: View {
         self.statsText = parts.isEmpty ? nil : parts.joined(separator: " · ")
         self.startedAt = telemetry.startedAt
         self.compact = compact
+        self.floating = floating
     }
 
-    init(outgoing: BeamLinkServer.OutgoingBeamTransfer, compact: Bool = false) {
+    init(outgoing: BeamLinkServer.OutgoingBeamTransfer, compact: Bool = false, floating: Bool = false) {
         self.title = "\(outgoing.kindLabel): \(outgoing.gameTitle)"
         self.stage = "Sending to \(outgoing.peerLabel)"
         self.badgeText = "Wireless"
@@ -41,6 +43,7 @@ struct BeamTransferProgressCard: View {
         self.statsText = parts.joined(separator: " · ")
         self.startedAt = outgoing.startedAt
         self.compact = compact
+        self.floating = floating
     }
 
     var body: some View {
@@ -79,21 +82,29 @@ struct BeamTransferProgressCard: View {
                 HStack(spacing: 8) {
                     Text(stage)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.primary.opacity(0.78))
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 6)
                     Text(statsText.map { "\($0) · \(elapsedStr)" } ?? elapsedStr)
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.primary.opacity(0.78))
                         .lineLimit(1)
                 }
             }
             .padding(compact ? 10 : 12)
-            .background(NX18Palette.cyan.opacity(0.08), in: RoundedRectangle(cornerRadius: compact ? 12 : 14, style: .continuous))
+            .background {
+                RoundedRectangle(cornerRadius: compact ? 12 : 14, style: .continuous)
+                    .fill(Color(nsColor: .windowBackgroundColor).opacity(0.96))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: compact ? 12 : 14, style: .continuous)
+                            .fill(NX18Palette.cyan.opacity(0.10))
+                    }
+                    .shadow(color: .black.opacity(floating ? 0.34 : 0.14), radius: floating ? 12 : 4, y: floating ? 4 : 1)
+            }
             .overlay(
                 RoundedRectangle(cornerRadius: compact ? 12 : 14, style: .continuous)
-                    .strokeBorder(NX18Palette.cyan.opacity(0.28), lineWidth: 1)
+                    .strokeBorder(NX18Palette.cyan.opacity(0.38), lineWidth: 1)
             )
         }
     }
@@ -108,14 +119,15 @@ struct BeamGlobalTransferBanner: View {
         if mgr.activeTelemetry != nil || !outgoing.isEmpty {
             VStack(spacing: 6) {
                 if let telemetry = mgr.activeTelemetry {
-                    BeamTransferProgressCard(telemetry: telemetry, compact: true)
+                    BeamTransferProgressCard(telemetry: telemetry, compact: true, floating: true)
                 }
                 ForEach(outgoing) { transfer in
-                    BeamTransferProgressCard(outgoing: transfer, compact: true)
+                    BeamTransferProgressCard(outgoing: transfer, compact: true, floating: true)
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.top, 4)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
         }
     }
 }

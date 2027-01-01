@@ -286,20 +286,26 @@ enum VirtualCartDesignStore {
         dmDir(in: gameDir).appending(path: "cart_banner.png")
     }
 
+    nonisolated private static func isNonEmptyRegularFile(_ url: URL) -> Bool {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+            return false
+        }
+        return ((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 0
+    }
+
     nonisolated static func resolvedCustomLabelURL(in gameDir: URL) -> URL? {
-        let fm = FileManager.default
         let primary = customLabelURL(in: gameDir)
-        if fm.fileExists(atPath: primary.path) { return primary }
+        if isNonEmptyRegularFile(primary) { return primary }
         let fallback = artDir(in: gameDir).appending(path: "cart_label.jpg")
-        return fm.fileExists(atPath: fallback.path) ? fallback : nil
+        return isNonEmptyRegularFile(fallback) ? fallback : nil
     }
 
     nonisolated static func resolvedCustomBannerURL(in gameDir: URL) -> URL? {
-        let fm = FileManager.default
         let primary = customBannerURL(in: gameDir)
-        if fm.fileExists(atPath: primary.path) { return primary }
+        if isNonEmptyRegularFile(primary) { return primary }
         let fallback = artDir(in: gameDir).appending(path: "cart_banner.png")
-        return fm.fileExists(atPath: fallback.path) ? fallback : nil
+        return isNonEmptyRegularFile(fallback) ? fallback : nil
     }
 
     nonisolated static func load(gameDir: URL?, titleID: String, isSwitch2: Bool) -> VirtualCartDesign {
@@ -340,22 +346,21 @@ enum VirtualCartDesignStore {
     // MARK: - Media Importers (Security-Scoped Safe & Atomic)
 
     nonisolated static func hasCustomFile(_ kind: BeamCartMediaKind, in gameDir: URL) -> Bool {
-        let fm = FileManager.default
         let dm = dmDir(in: gameDir)
         switch kind {
         case .heroArt:
-            return fm.fileExists(atPath: dm.appending(path: "art.jpg").path)
-                || fm.fileExists(atPath: dm.appending(path: "art.png").path)
+            return isNonEmptyRegularFile(dm.appending(path: "art.jpg"))
+                || isNonEmptyRegularFile(dm.appending(path: "art.png"))
         case .heroVideo:
-            return fm.fileExists(atPath: dm.appending(path: "art_video.mp4").path)
-                || fm.fileExists(atPath: dm.appending(path: "art_video.mov").path)
-                || fm.fileExists(atPath: dm.appending(path: "art.mp4").path)
+            return isNonEmptyRegularFile(dm.appending(path: "art_video.mp4"))
+                || isNonEmptyRegularFile(dm.appending(path: "art_video.mov"))
+                || isNonEmptyRegularFile(dm.appending(path: "art.mp4"))
         case .logo:
-            return fm.fileExists(atPath: dm.appending(path: "logo.png").path)
+            return isNonEmptyRegularFile(dm.appending(path: "logo.png"))
         case .gameIcon:
-            return fm.fileExists(atPath: dm.appending(path: "icon.jpg").path)
-                || fm.fileExists(atPath: dm.appending(path: "icon.png").path)
-                || fm.fileExists(atPath: dm.appending(path: "icon.jpeg").path)
+            return isNonEmptyRegularFile(dm.appending(path: "icon.jpg"))
+                || isNonEmptyRegularFile(dm.appending(path: "icon.png"))
+                || isNonEmptyRegularFile(dm.appending(path: "icon.jpeg"))
         }
     }
 
@@ -582,36 +587,33 @@ enum VirtualCartExportStyle: String, Identifiable {
 extension VirtualCartDesignStore {
     nonisolated static func resolvedLogoURL(for game: ConsoleGameItem) -> URL? {
         if let dir = game.directoryURL {
-            let fm = FileManager.default
             for sub in ["dm", "art"] {
                 let u = dir.appending(path: "\(sub)/logo.png")
-                if fm.fileExists(atPath: u.path) { return u }
+                if isNonEmptyRegularFile(u) { return u }
             }
         }
-        return game.logoURL
+        return game.logoURL.flatMap { isNonEmptyRegularFile($0) ? $0 : nil }
     }
 
     nonisolated static func resolvedFallbackLabelArtURL(for game: ConsoleGameItem) -> URL? {
         if let dir = game.directoryURL {
-            let fm = FileManager.default
             for sub in ["dm", "art"] {
                 for name in ["art.jpg", "art.png", "hero.jpg", "hero.png"] {
                     let u = dir.appending(path: "\(sub)/\(name)")
-                    if fm.fileExists(atPath: u.path) { return u }
+                    if isNonEmptyRegularFile(u) { return u }
                 }
             }
         }
-        if let hero = game.heroArtURL { return hero }
+        if let hero = game.heroArtURL, isNonEmptyRegularFile(hero) { return hero }
         if let dir = game.directoryURL {
-            let fm = FileManager.default
             for sub in ["dm", "art"] {
                 for name in ["icon.jpg", "icon.png", "icon.jpeg"] {
                     let u = dir.appending(path: "\(sub)/\(name)")
-                    if fm.fileExists(atPath: u.path) { return u }
+                    if isNonEmptyRegularFile(u) { return u }
                 }
             }
         }
-        return game.iconURL
+        return game.iconURL.flatMap { isNonEmptyRegularFile($0) ? $0 : nil }
     }
 
     @MainActor
@@ -629,6 +631,7 @@ extension VirtualCartDesignStore {
 
     @MainActor
     private static func cachedImage(at url: URL) -> UIImage? {
+        guard isNonEmptyRegularFile(url) else { return nil }
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
         let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
@@ -637,6 +640,11 @@ extension VirtualCartDesignStore {
             return hit
         }
         guard let img = UIImage(contentsOfFile: url.path) else { return nil }
+        if let cg = img.cgImage {
+            guard cg.width > 0, cg.height > 0 else { return nil }
+        } else {
+            guard img.size.width > 0, img.size.height > 0 else { return nil }
+        }
         let cost = img.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
         decodedImageCache.setObject(img, forKey: key, cost: cost)
         return img

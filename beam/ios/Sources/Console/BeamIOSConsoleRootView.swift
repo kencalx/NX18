@@ -361,7 +361,8 @@ struct BeamIOSConsoleRootView: View {
             )
             await beamLink.completePendingNXFastLoads(
                 library: library,
-                packaging: packaging
+                packaging: packaging,
+                isAutomaticStartup: true
             )
             processPendingDeepLink()
             Task {

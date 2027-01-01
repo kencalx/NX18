@@ -292,7 +292,7 @@ final class BeamDeckStore {
 
         let lang = model.values["DM_LANG"] ?? "en-US"
         let content = LauncherContent.find(dir: dmDir, lang: lang)
-        let artwork = LauncherArtwork.load(content, focusDefaults: ctx.userDefaults)
+        let artwork = LauncherArtwork.load(content, focusDefaults: ctx.userDefaults, useAppIconFallback: false)
         let shared = existingShared ?? LauncherShared(artFocus: artwork.focus)
 
         return BeamGamePageState(

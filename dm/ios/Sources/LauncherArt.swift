@@ -6,6 +6,7 @@
 // device or a Core Image context here, which would come before the game's first device (Launcher.swift metalDeviceMade)
 import AVFoundation
 import Foundation
+import ImageIO
 import UIKit
 
 // about.json: the game's eShop page text, from a public title database (scripts/game_art.py). Every field may be missing or of another type; such a field is nil
@@ -217,16 +218,16 @@ struct LauncherArtwork {
     var focus = ArtFocus.centre     // the part of the art the Gate shows (ArtFocus.swift): the player's own framing, else the build's, else the centre
     var packedFocus: ArtFocus?      // the build's (dm/art_focus.json): with one, a framing set back to the centre is kept as the player's choice (LauncherView.endFraming)
 
-    @MainActor static func load(_ content: LauncherContent, focusDefaults: UserDefaults = .standard) -> LauncherArtwork {
+    @MainActor static func load(_ content: LauncherContent, focusDefaults: UserDefaults = .standard, useAppIconFallback: Bool = true) -> LauncherArtwork {
         var w = LauncherArtwork()
-        if let u = content.art, let img = UIImage(contentsOfFile: u.path) { w.art = img.preparingForDisplay() ?? img }
+        if let u = content.art, let img = decodeImageFile(u) { w.art = img.preparingForDisplay() ?? img }
         else if content.art != nil { fputs("[RED] launcher: dm/art.jpg cannot be decoded; showing the icon\n", stderr) }
         if let u = content.logo {
             if let cg = NX18Logo.decode(u) { w.logo = UIImage(cgImage: cg); w.logoDark = NX18Logo.isDark(cg) } else { fputs("[RED] launcher: dm/logo.png cannot be decoded; showing the name\n", stderr) }
         }
-        if let iconURL = content.icon, let img = UIImage(contentsOfFile: iconURL.path) {
+        if let iconURL = content.icon, let img = decodeImageFile(iconURL, maxPixels: 1024) {
             w.icon = img.preparingForDisplay() ?? img
-        } else {
+        } else if useAppIconFallback {
             w.icon = appIcon()
         }
         w.packedFocus = ArtFocus.packed(at: content.artFocus)
@@ -237,6 +238,32 @@ struct LauncherArtwork {
         w.tint = colorSource?.cgImage.flatMap(NX18Palette.average)
         w.wash = wash(colorSource)
         return w
+    }
+
+    /// Decodes a still image file safely on the CPU via ImageIO (never Metal/CoreImage), rejecting
+    /// 0-byte, truncated, or corrupt files before UIKit or SwiftUI touches them.
+    private static func decodeImageFile(_ url: URL, maxPixels: Int = 2048) -> UIImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              CGImageSourceGetCount(src) > 0 else { return nil }
+        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        let pw = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let ph = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        let orientation = (props?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        let cg: CGImage?
+        if pw > 0, ph > 0, max(pw, ph) <= maxPixels, orientation == 1 {
+            cg = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+        } else {
+            let target = max(1, min(maxPixels, max(pw, ph) > 0 ? max(pw, ph) : maxPixels))
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: target,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+        }
+        guard let cg, cg.width > 0, cg.height > 0 else { return nil }
+        return UIImage(cgImage: cg)
     }
 
     /// Samples a single small frame from a hero video clip once for Immersive backdrop color & wash when no still art is present.
@@ -255,12 +282,13 @@ struct LauncherArtwork {
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         ctx.interpolationQuality = .high
-        if let cg = image?.cgImage {
+        if let cg = image?.cgImage, cg.width > 0, cg.height > 0 {
             ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
         } else {
             let c = NX18RGB(hex: NX18Palette.cyanHex), k = NX18RGB(hex: NX18Palette.coralHex)
             let colours = [CGColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: 1), CGColor(srgbRed: k.r, green: k.g, blue: k.b, alpha: 1)] as CFArray
-            if let g = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: colours, locations: [0, 1]) {
+            let locations: [CGFloat] = [0, 1]
+            if let g = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: colours, locations: locations) {
                 ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: h), end: CGPoint(x: w, y: 0), options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
             }
         }
@@ -268,11 +296,31 @@ struct LauncherArtwork {
         return ctx.makeImage().map { UIImage(cgImage: $0) }
     }
 
-    // The app icon: the asset catalog's (build_ipa.sh's AppIcon), else the largest the Info.plist names
+    // The app icon: the asset catalog's (build_ipa.sh's AppIcon), else the largest the Info.plist names.
+    // Normalizes non-CGImage-backed CoreUI/layered icon renditions into a plain sRGB CGImage-backed bitmap
+    // so re-signed asset catalogs never hand an unsafe rendition to CoreGraphics or SwiftUI.
     @MainActor static func appIcon() -> UIImage? {
-        if let i = UIImage(named: "AppIcon") { return i }
+        func normalized(_ img: UIImage?) -> UIImage? {
+            guard let img else { return nil }
+            if let cg = img.cgImage, cg.width > 0, cg.height > 0 {
+                return img
+            }
+            let sz = img.size
+            guard sz.width > 0, sz.height > 0, sz.width.isFinite, sz.height.isFinite else { return nil }
+            let scale = min(1.0, 256.0 / max(sz.width, sz.height))
+            let target = CGSize(width: max(1, (sz.width * scale).rounded()), height: max(1, (sz.height * scale).rounded()))
+            let fmt = UIGraphicsImageRendererFormat()
+            fmt.scale = 1.0
+            fmt.opaque = false
+            let rendered = UIGraphicsImageRenderer(size: target, format: fmt).image { _ in
+                img.draw(in: CGRect(origin: .zero, size: target))
+            }
+            guard let cg = rendered.cgImage, cg.width > 0, cg.height > 0 else { return nil }
+            return rendered
+        }
+        if let i = normalized(UIImage(named: "AppIcon")) { return i }
         guard let icons = Bundle.main.object(forInfoDictionaryKey: "CFBundleIcons") as? [String: Any], let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
               let files = primary["CFBundleIconFiles"] as? [String], let last = files.last else { return nil }
-        return UIImage(named: last)
+        return normalized(UIImage(named: last))
     }
 }

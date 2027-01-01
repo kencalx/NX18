@@ -157,6 +157,11 @@ struct LibraryView: View {
                                 .background { if settings.theme.showsArtBackdrop { NX18Glow().ignoresSafeArea() } }
                         }
                     }
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        if !library.showingHome && library.playing == nil {
+                            BeamGlobalTransferBanner()
+                        }
+                    }
                     .toolbar {
                         ToolbarItem(placement: .navigation) {
                             Button { library.showingHome = true } label: {
@@ -273,9 +278,6 @@ struct LibraryView: View {
         .modifier(LibraryCartSheetsModifier())
         .safeAreaInset(edge: .top) {
             VStack(spacing: 6) {
-                if !library.showingHome && library.playing == nil {
-                    BeamGlobalTransferBanner()
-                }
                 if settings.welcomed && !settings.checkout.isValid && !library.showingHome {
                     HStack(spacing: 10) {
                         Image(systemName: "wrench.and.screwdriver")

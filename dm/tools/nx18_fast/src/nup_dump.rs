@@ -1525,13 +1525,54 @@ pub fn scan_dump_folder(folder: &Path) -> Result<DumpScan> {
 }
 
 pub fn read_dump_optional_control(ver_dir: &Path) -> Option<ControlNacp> {
-    let nacp_bytes = fs::read(ver_dir.join("control.nacp"))
-        .ok()
-        .filter(|b| is_nacp_like(b));
-    let icon_bytes = fs::read(ver_dir.join("icon.jpg"))
-        .ok()
-        .or_else(|| fs::read(ver_dir.join("icon.png")).ok())
-        .filter(|b| is_image_bytes(b));
+    let nacp_bytes = [ver_dir.join("control.nacp"), ver_dir.join("control").join("control.nacp")]
+        .into_iter()
+        .find_map(|p| fs::read(p).ok().filter(|b| is_nacp_like(b)));
+
+    let icon_candidates = [
+        ver_dir.join("icon.jpg"),
+        ver_dir.join("icon.jpeg"),
+        ver_dir.join("icon.png"),
+        ver_dir.join("icon_AmericanEnglish.dat"),
+        ver_dir.join("control").join("icon.jpg"),
+        ver_dir.join("control").join("icon.jpeg"),
+        ver_dir.join("control").join("icon.png"),
+        ver_dir.join("control").join("icon_AmericanEnglish.dat"),
+        ver_dir.join("art").join("icon.jpg"),
+        ver_dir.join("art").join("icon.jpeg"),
+        ver_dir.join("art").join("icon.png"),
+    ];
+    let mut icon_bytes = icon_candidates
+        .into_iter()
+        .find_map(|p| fs::read(p).ok().filter(|b| is_image_bytes(b)));
+
+    if icon_bytes.is_none() {
+        for dir in [ver_dir.to_path_buf(), ver_dir.join("control")] {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut dat_paths: Vec<PathBuf> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_str()?.to_string();
+                    if name.starts_with("icon_") && name.ends_with(".dat") {
+                        Some(e.path())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            dat_paths.sort();
+            if let Some(bytes) = dat_paths
+                .into_iter()
+                .find_map(|p| fs::read(p).ok().filter(|b| is_image_bytes(b)))
+            {
+                icon_bytes = Some(bytes);
+                break;
+            }
+        }
+    }
+
     if nacp_bytes.is_none() && icon_bytes.is_none() {
         return None;
     }
@@ -1632,4 +1673,52 @@ pub fn collect_host_dir_files(
     }
     walk(root, prefix, skip_dotfiles, &mut out)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("nx18_nup_dump_{tag}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fake_nacp(title: &str) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x4000];
+        let b = title.as_bytes();
+        buf[..b.len()].copy_from_slice(b);
+        buf
+    }
+
+    #[test]
+    fn test_read_dump_optional_control_nested_control_and_art_icons() {
+        let root = make_temp_dir("control_nested");
+        let ctrl_dir = root.join("control");
+        fs::create_dir_all(&ctrl_dir).unwrap();
+        fs::write(ctrl_dir.join("control.nacp"), fake_nacp("Fire Emblem")).unwrap();
+        let fake_jpg = b"\xFF\xD8\xFF\xE0\x00\x10JFIF";
+        fs::write(ctrl_dir.join("icon_AmericanEnglish.dat"), fake_jpg).unwrap();
+
+        let parsed = read_dump_optional_control(&root).expect("should read control/ nacp and icon");
+        assert_eq!(parsed.title, "Fire Emblem");
+        assert_eq!(parsed.icon_jpg.as_deref(), Some(&fake_jpg[..]));
+        let _ = fs::remove_dir_all(&root);
+
+        let root2 = make_temp_dir("art_icon");
+        let art_dir = root2.join("art");
+        fs::create_dir_all(&art_dir).unwrap();
+        let fake_png = b"\x89PNG\r\n\x1a\nFAKEPNG";
+        fs::write(art_dir.join("icon.png"), fake_png).unwrap();
+
+        let parsed2 = read_dump_optional_control(&root2).expect("should read art/icon.png");
+        assert_eq!(parsed2.icon_jpg.as_deref(), Some(&fake_png[..]));
+        let _ = fs::remove_dir_all(&root2);
+    }
 }

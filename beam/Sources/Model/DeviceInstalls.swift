@@ -292,7 +292,7 @@ extension Library {
                 var req = BuildRequest(source: g.source, target: target, keys: ident.needsKeys ? settings.keys : nil, package: nil, titleId: nil, workDir: work)
                 dress(&req, g, ident)
                 if req.languages != nil && !checkout.knows("--languages") { req.languages = nil }
-                req.romfsSeparate = effectiveSeparateGameFiles(for: g, identity: ident, checkout: checkout)
+                req.romfsSeparate = false
                 let isCert: Bool
                 if case .certificate = signer { isCert = true } else { isCert = false }
                 let knowsOutApp = checkout.knows("--out-app")

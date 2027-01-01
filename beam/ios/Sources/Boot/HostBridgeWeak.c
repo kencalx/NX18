@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "save_sync.h"
 
 static void write_err(char *buf, size_t cap, const char *msg) {
     if (!buf || cap == 0) return;
@@ -74,6 +75,23 @@ int dm_apply_saved_game_settings(const char *title_id, const char *dm_dir) {
     (void)title_id;
     (void)dm_dir;
     return 0;
+}
+
+__attribute__((weak))
+const char *dm_save_title(void) {
+    return NULL;
+}
+
+__attribute__((weak))
+int save_sync_move(const char *save, const char *from, const char *to, const char *title, ss_move how, int wait_ms, char *out, size_t n) {
+    (void)save;
+    (void)from;
+    (void)to;
+    (void)title;
+    (void)how;
+    (void)wait_ms;
+    if (out && n > 0) out[0] = '\0';
+    return SS_MOVE_FAIL;
 }
 
 __attribute__((weak))

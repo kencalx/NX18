@@ -9,13 +9,7 @@ struct DevicesSection: View {
     let gameID: UUID
     @State private var deviceID: String?
     @State private var guideFor: URL?
-    @State private var supportsSeparateRomFS = false
     @State private var teams: [XcodeTeam] = []
-
-    private struct SeparateKey: Equatable {
-        let folder: URL
-        let rev: UInt64
-    }
 
     private var chosen: DeviceInfo? {
         library.devices.first { $0.id == deviceID } ?? library.devices.first
@@ -69,10 +63,6 @@ struct DevicesSection: View {
             let loaded = await Task.detached(priority: .userInitiated) { XcodeTeam.inXcode() }.value
             if !Task.isCancelled { teams = loaded }
         }
-        .task(id: SeparateKey(folder: settings.nx18Folder, rev: supportsSeparateRomFS ? 0 : library.statusRevision)) {
-            let checkout = settings.checkout
-            supportsSeparateRomFS = await Task.detached(priority: .userInitiated) { checkout.knows("--romfs") }.value
-        }
         .sheet(isPresented: Binding(get: { guideFor != nil }, set: { if !$0 { guideFor = nil } })) {
             if let u = guideFor { SideloadGuide(ipa: u) }
         }
@@ -115,24 +105,6 @@ struct DevicesSection: View {
             }
             if chosen?.developerMode == false {
                 Text("Developer Mode is off on this device: Settings > Privacy & Security > Developer Mode.").font(.callout).foregroundStyle(NX18Palette.coral)
-            }
-            if let idx = library.games.firstIndex(where: { $0.id == gameID }),
-               (library.games[idx].identity?.programs.count ?? 2) <= 1,
-               supportsSeparateRomFS {
-                Picker("Game files", selection: Binding<Bool?>(
-                    get: { library.games.first(where: { $0.id == gameID })?.separateGameFiles },
-                    set: { val in
-                        if let i = library.games.firstIndex(where: { $0.id == gameID }) {
-                            library.games[i].separateGameFiles = val
-                            library.save()
-                        }
-                    }
-                )) {
-                    Text("Follow Default (\(settings.separateGameFiles ? "Separate on device" : "In the app"))").tag(Optional<Bool>.none)
-                    Text("In the app").tag(Optional(false))
-                    Text("Separate on device (faster rebuilds)").tag(Optional(true))
-                }
-                .frame(maxWidth: 320)
             }
         }
     }

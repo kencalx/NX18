@@ -1871,15 +1871,27 @@ final class OnDeviceBuilder {
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             }
 
-            // Stage media artwork.
+            // Stage media artwork (check dm/ first where VirtualCartDesignStore stores user-imported photos & icons).
             var mediaFiles = Set(existingManifest?.mediaFiles ?? [])
-            for name in ["icon.png", "icon.jpg", "hero.jpg", "hero.png", "logo.png"] {
+            let isNonEmptyRegularFile: (URL) -> Bool = { url in
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { return false }
+                return ((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 0
+            }
+            let exportMediaNames = [
+                "icon.png", "icon.jpg", "icon.jpeg",
+                "art.jpg", "art.png", "hero.jpg", "hero.png",
+                "logo.png", "art_video.mp4", "art_video.mov",
+                "cart_design.json", "cart_label.jpg", "cart_banner.png",
+            ]
+            for name in exportMediaNames {
                 let candidates = [
-                    gameDirURL.appending(path: name),
+                    gameDirURL.appending(path: "dm/\(name)"),
                     gameDirURL.appending(path: "art/\(name)"),
                     gameDirURL.appending(path: "media/\(name)"),
+                    gameDirURL.appending(path: name),
                 ]
-                if let src = candidates.first(where: { fm.fileExists(atPath: $0.path) }) {
+                if let src = candidates.first(where: isNonEmptyRegularFile) {
                     let dst = mediaOut.appending(path: name)
                     try? fm.removeItem(at: dst)
                     try fm.copyItem(at: src, to: dst)

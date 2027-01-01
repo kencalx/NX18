@@ -624,7 +624,6 @@ struct SettingsView: View {
                         Button("Add Profile…") { pickProfile = true }
                     }
                 }
-                Toggle("Keep game files separate on device", isOn: Binding(get: { settings.separateGameFiles }, set: { settings.separateGameFiles = $0 }))
             } header: {
                 Text("Signing for iPhone and iPad")
             } footer: {

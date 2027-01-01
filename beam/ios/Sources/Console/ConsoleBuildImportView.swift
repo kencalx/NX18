@@ -65,8 +65,16 @@ struct ConsoleBuildImportView: View {
     @State private var isScanningFolders: Bool = false
     @State private var folderStatusMessage: String?
     @State private var showBeamLinkQRScanner: Bool = false
+    @State private var sharedDocumentsNXFiles: [URL] = []
+    @State private var sharedDocumentsIPAFiles: [URL] = []
+    @State private var sharedFileToExport: SharedDocumentFileItem?
     @Environment(\.dismiss) private var dismiss
     @State private var padToken: UUID?
+
+    private struct SharedDocumentFileItem: Identifiable {
+        let url: URL
+        var id: String { url.path }
+    }
 
     private enum BuildImportFilePickerKind: String, Identifiable {
         case importCartFile
@@ -152,6 +160,7 @@ struct ConsoleBuildImportView: View {
                 }
             }
             scanExternalCartFolders()
+            scanSharedDocumentsInbox()
             padToken = BeamConsoleGamepad.shared.pushHandler { action in
                 handlePad(action)
             }
@@ -168,12 +177,16 @@ struct ConsoleBuildImportView: View {
                     beamLink.startDiscovery()
                 }
                 scanExternalCartFolders()
+                scanSharedDocumentsInbox()
             }
         }
         .sheet(isPresented: $showShareSheet) {
             if let url = packaging.shareItemURL {
                 BeamActivityShareSheet(items: [url])
             }
+        }
+        .sheet(item: $sharedFileToExport) { item in
+            BeamActivityShareSheet(items: [item.url])
         }
         .sheet(isPresented: $showBeamLinkQRScanner) {
             ConsoleQRScannerView(
@@ -1212,6 +1225,10 @@ struct ConsoleBuildImportView: View {
 
     private func handleImportedArchiveFile(_ url: URL, inPlaceExternal: Bool) {
         let ext = url.pathExtension.lowercased()
+        if ext == "ipa" {
+            importFeedback = ".ipa files are standalone iOS apps — install them with FlareStore, SideStore, or Feather. To add games inside NX 18 Beam, export or beam an .nx Virtual Cart from Mac Beam."
+            return
+        }
         let supportedArchives: Set<String> = ["nx", "nsp", "xci", "nsz", "xcz"]
         guard supportedArchives.contains(ext) else {
             importFeedback = "Select a .nx, .nsp, .xci, or .nsz file — or tap \"Import Cartridge Folder…\" for an unpacked cartridge directory."
@@ -1549,6 +1566,106 @@ struct ConsoleBuildImportView: View {
                 .buttonStyle(.plain)
             }
 
+            if !sharedDocumentsNXFiles.isEmpty || !sharedDocumentsIPAFiles.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(IOSWidgetTheme.cyan)
+                        Text("Shared via Finder / Files (Documents)")
+                            .font(IOSWidgetFont.font(12, weight: .bold))
+                            .foregroundStyle(.white)
+                        Spacer()
+                        Button {
+                            scanSharedDocumentsInbox()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(IOSWidgetTheme.cyan)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    ForEach(sharedDocumentsNXFiles, id: \.self) { fileURL in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(fileURL.lastPathComponent)
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text(Self.formattedFileSize(fileURL))
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.55))
+                            }
+                            Spacer(minLength: 6)
+                            Button("Load Cart") {
+                                handleImportedArchiveFile(fileURL, inPlaceExternal: false)
+                            }
+                            .font(IOSWidgetFont.font(11.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.36)))
+                            Button {
+                                try? FileManager.default.removeItem(at: fileURL)
+                                scanSharedDocumentsInbox()
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.55))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(9)
+                        .background(RoundedRectangle(cornerRadius: 11).fill(Color.black.opacity(0.24)))
+                    }
+
+                    ForEach(sharedDocumentsIPAFiles, id: \.self) { ipaURL in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(ipaURL.lastPathComponent)
+                                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Text("\(Self.formattedFileSize(ipaURL)) · Standalone iOS App (.ipa)")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.orange.opacity(0.9))
+                                }
+                                Spacer(minLength: 6)
+                                Button("Share") {
+                                    sharedFileToExport = SharedDocumentFileItem(url: ipaURL)
+                                }
+                                .font(IOSWidgetFont.font(11, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(Color.white.opacity(0.14)))
+                                Button {
+                                    try? FileManager.default.removeItem(at: ipaURL)
+                                    scanSharedDocumentsInbox()
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(IOSWidgetTheme.coral)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            Text(".ipa files are standalone iOS apps — install them with FlareStore, SideStore, or Feather. To add games inside NX 18 Beam, export or beam an .nx Virtual Cart from Mac Beam.")
+                                .font(IOSWidgetFont.font(10.5))
+                                .foregroundStyle(.white.opacity(0.70))
+                        }
+                        .padding(9)
+                        .background(RoundedRectangle(cornerRadius: 11).fill(Color.orange.opacity(0.10)))
+                        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.9))
+                    }
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 13).fill(Color.white.opacity(0.05)))
+            }
+
             if let fb = importFeedback {
                 Text(fb)
                     .font(IOSWidgetFont.font(12))
@@ -1558,6 +1675,36 @@ struct ConsoleBuildImportView: View {
         .padding(16)
         .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.ultraThinMaterial.opacity(0.75)))
         .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+    }
+
+    private func scanSharedDocumentsInbox() {
+        let fm = FileManager.default
+        let docs = library.documentsURL
+        let entries = (try? fm.contentsOfDirectory(
+            at: docs,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        var nxList: [URL] = []
+        var ipaList: [URL] = []
+        for url in entries {
+            let name = url.lastPathComponent
+            if name.hasPrefix(".") || name.hasPrefix("._") { continue }
+            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            let ext = url.pathExtension.lowercased()
+            if ext == "nx" {
+                nxList.append(url)
+            } else if ext == "ipa" {
+                ipaList.append(url)
+            }
+        }
+        sharedDocumentsNXFiles = nxList.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        sharedDocumentsIPAFiles = ipaList.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
+    private static func formattedFileSize(_ url: URL) -> String {
+        let bytes = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     // MARK: - SideStore Self-Refresh & Standalone IPA Export

@@ -214,6 +214,7 @@ struct PendingNXFastLoadRecord: Codable, Sendable, Equatable {
     let tempDownloadPath: String
     var downloadCompleted: Bool
     let createdAt: TimeInterval
+    var attemptCount: Int
 
     enum CodingKeys: String, CodingKey {
         case titleID = "title_id"
@@ -225,6 +226,45 @@ struct PendingNXFastLoadRecord: Codable, Sendable, Equatable {
         case tempDownloadPath = "temp_download_path"
         case downloadCompleted = "download_completed"
         case createdAt = "created_at"
+        case attemptCount = "attempt_count"
+    }
+
+    init(
+        titleID: String,
+        gameTitle: String,
+        version: String,
+        isSwitch2: Bool,
+        packagingMode: String,
+        archivePath: String,
+        tempDownloadPath: String,
+        downloadCompleted: Bool,
+        createdAt: TimeInterval,
+        attemptCount: Int = 0
+    ) {
+        self.titleID = titleID
+        self.gameTitle = gameTitle
+        self.version = version
+        self.isSwitch2 = isSwitch2
+        self.packagingMode = packagingMode
+        self.archivePath = archivePath
+        self.tempDownloadPath = tempDownloadPath
+        self.downloadCompleted = downloadCompleted
+        self.createdAt = createdAt
+        self.attemptCount = attemptCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        titleID = try c.decode(String.self, forKey: .titleID)
+        gameTitle = try c.decode(String.self, forKey: .gameTitle)
+        version = try c.decode(String.self, forKey: .version)
+        isSwitch2 = try c.decode(Bool.self, forKey: .isSwitch2)
+        packagingMode = try c.decode(String.self, forKey: .packagingMode)
+        archivePath = try c.decode(String.self, forKey: .archivePath)
+        tempDownloadPath = try c.decode(String.self, forKey: .tempDownloadPath)
+        downloadCompleted = try c.decode(Bool.self, forKey: .downloadCompleted)
+        createdAt = try c.decode(TimeInterval.self, forKey: .createdAt)
+        attemptCount = try c.decodeIfPresent(Int.self, forKey: .attemptCount) ?? 0
     }
 
     static func fileURL(gamesRootURL: URL, titleID: String) -> URL {
@@ -2917,7 +2957,8 @@ final class BeamLinkClient {
     /// app launch, and foreground wake so background transfers finishing while locked auto-install cleanly.
     func completePendingNXFastLoads(
         library: CartridgeLibrary,
-        packaging: PackagingManager
+        packaging: PackagingManager,
+        isAutomaticStartup: Bool = false
     ) async {
         guard !isCompletingPendingFastLoads else { return }
         isCompletingPendingFastLoads = true
@@ -2983,6 +3024,23 @@ final class BeamLinkClient {
                 }
                 continue
             }
+
+            // Launch-crash-loop circuit breaker: if a prior launch crashed or was jetsam'd mid-fast-load,
+            // never auto-run fastLoadVirtualCart on cold startup again; keep the validated .nx intact on disk.
+            if isAutomaticStartup && record.attemptCount >= 1 {
+                PendingNXFastLoadRecord.remove(gamesRootURL: library.gamesRootURL, titleID: tid)
+                finishActivity(
+                    stage: "Previous install interrupted",
+                    speedText: "Retry in Build & Import",
+                    etaText: "Paused",
+                    failed: true
+                )
+                lastError = "Previous install of \(record.gameTitle) was interrupted. Open Build & Import to retry mounting \(tid).nx."
+                continue
+            }
+
+            record.attemptCount += 1
+            PendingNXFastLoadRecord.save(record, gamesRootURL: library.gamesRootURL)
 
             startOrUpdateActivity(
                 titleID: tid,
