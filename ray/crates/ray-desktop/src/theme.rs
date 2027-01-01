@@ -285,6 +285,7 @@ pub fn sidebar_group_label(ui: &mut egui::Ui, label: &str) {
     ui.add_space(2.0);
 }
 
+#[allow(dead_code)]
 pub fn sidebar_nav_item(
     ui: &mut egui::Ui,
     selected: bool,
@@ -294,8 +295,22 @@ pub fn sidebar_nav_item(
     subtitle: &str,
     badge: Option<&str>,
 ) -> Response {
+    sidebar_nav_item_sized(ui, selected, accent, icon, title, subtitle, badge, 48.0)
+}
+
+pub fn sidebar_nav_item_sized(
+    ui: &mut egui::Ui,
+    selected: bool,
+    accent: Color32,
+    icon: NavIcon,
+    title: &str,
+    subtitle: &str,
+    badge: Option<&str>,
+    row_height: f32,
+) -> Response {
     let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 48.0), Sense::click());
+    let h = row_height.max(36.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if selected {
@@ -311,35 +326,41 @@ pub fn sidebar_nav_item(
         }
 
         // Circular icon badge
-        let icon_center = Pos2::new(rect.left() + 22.0, rect.center().y);
+        let badge_r = if h < 44.0 { 11.5 } else { 13.0 };
+        let icon_center = Pos2::new(rect.left() + 20.0, rect.center().y);
         let badge_fill = if selected { accent } else { accent.gamma_multiply(0.16) };
         let icon_fg = if selected {
             if accent == RAY_CYAN { INK_ON_CYAN } else { Color32::WHITE }
         } else {
             accent
         };
-        p.circle_filled(icon_center, 13.0, badge_fill);
-        paint_icon(p, Rect::from_center_size(icon_center, Vec2::splat(15.0)), icon, icon_fg);
+        p.circle_filled(icon_center, badge_r, badge_fill);
+        paint_icon(
+            p,
+            Rect::from_center_size(icon_center, Vec2::splat(if h < 44.0 { 13.5 } else { 15.0 })),
+            icon,
+            icon_fg,
+        );
 
-        let text_x = rect.left() + 44.0;
-        let max_text_right = if badge.is_some() { rect.right() - 48.0 } else { rect.right() - 10.0 };
+        let text_x = rect.left() + 40.0;
+        let max_text_right = if badge.is_some() { rect.right() - 46.0 } else { rect.right() - 8.0 };
         let clip_rect = Rect::from_min_max(
             Pos2::new(text_x, rect.top()),
             Pos2::new(max_text_right.max(text_x + 20.0), rect.bottom()),
         );
         let cp = p.with_clip_rect(clip_rect);
         cp.text(
-            Pos2::new(text_x, rect.top() + 15.5),
+            Pos2::new(text_x, rect.top() + h * 0.33),
             Align2::LEFT_CENTER,
             title,
-            FontId::new(13.0, FontFamily::Proportional),
+            FontId::new(if h < 44.0 { 12.5 } else { 13.0 }, FontFamily::Proportional),
             if selected { Color32::WHITE } else { TEXT_PRIMARY },
         );
         cp.text(
-            Pos2::new(text_x, rect.top() + 33.0),
+            Pos2::new(text_x, rect.top() + h * 0.69),
             Align2::LEFT_CENTER,
             subtitle,
-            FontId::new(11.0, FontFamily::Proportional),
+            FontId::new(if h < 44.0 { 10.2 } else { 11.0 }, FontFamily::Proportional),
             TEXT_MUTED,
         );
 
@@ -379,24 +400,69 @@ pub fn detail_header(
     subtitle: &str,
     right_add: impl FnOnce(&mut egui::Ui),
 ) {
-    ui.horizontal(|ui| {
-        let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
-        ui.painter().circle_filled(badge_rect.center(), 16.0, accent.gamma_multiply(0.16));
-        paint_icon(
-            ui.painter(),
-            Rect::from_center_size(badge_rect.center(), Vec2::splat(17.0)),
-            icon,
-            accent,
-        );
+    let avail = ui.available_width();
+    if avail < 740.0 {
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(egui::RichText::new(title).size(15.5).strong().color(TEXT_PRIMARY));
-            ui.label(egui::RichText::new(subtitle).size(11.5).color(TEXT_MUTED));
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal(|ui| {
+                let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                ui.painter().circle_filled(badge_rect.center(), 15.0, accent.gamma_multiply(0.16));
+                paint_icon(
+                    ui.painter(),
+                    Rect::from_center_size(badge_rect.center(), Vec2::splat(16.0)),
+                    icon,
+                    accent,
+                );
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.set_max_width((avail - 44.0).max(120.0));
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(title).size(15.0).strong().color(TEXT_PRIMARY),
+                        )
+                        .truncate(),
+                    );
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(subtitle).size(11.0).color(TEXT_MUTED))
+                            .truncate(),
+                    );
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                right_add(ui);
+            });
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            right_add(ui);
+    } else {
+        let left_max = (avail - 340.0).max(200.0);
+        ui.horizontal(|ui| {
+            let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+            ui.painter().circle_filled(badge_rect.center(), 16.0, accent.gamma_multiply(0.16));
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(badge_rect.center(), Vec2::splat(17.0)),
+                icon,
+                accent,
+            );
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.set_max_width(left_max);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(title).size(15.5).strong().color(TEXT_PRIMARY),
+                    )
+                    .truncate(),
+                );
+                ui.add(
+                    egui::Label::new(egui::RichText::new(subtitle).size(11.5).color(TEXT_MUTED))
+                        .truncate(),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                right_add(ui);
+            });
         });
-    });
+    }
 }
 
 pub fn section_card(ui: &mut egui::Ui, heading: Option<&str>, add: impl FnOnce(&mut egui::Ui)) {
@@ -428,17 +494,100 @@ pub fn setting_row(
     subtitle: &str,
     right_add: impl FnOnce(&mut egui::Ui),
 ) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(egui::RichText::new(title).size(13.5).strong().color(TEXT_PRIMARY));
-            if !subtitle.is_empty() {
-                ui.label(egui::RichText::new(subtitle).size(11.5).color(TEXT_MUTED));
-            }
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            right_add(ui);
-        });
+    let _ = setting_row_focused(ui, false, title, subtitle, right_add);
+}
+
+pub fn setting_row_focused(
+    ui: &mut egui::Ui,
+    focused: bool,
+    title: &str,
+    subtitle: &str,
+    right_add: impl FnOnce(&mut egui::Ui),
+) -> Rect {
+    let frame = if focused {
+        egui::Frame::NONE
+            .fill(RAY_CYAN.gamma_multiply(0.10))
+            .corner_radius(CornerRadius::same(10))
+            .stroke(Stroke::new(1.5_f32, RAY_CYAN))
+            .inner_margin(Margin::symmetric(8, 6))
+    } else {
+        egui::Frame::NONE.inner_margin(Margin::symmetric(4, 2))
+    };
+    let inner = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let avail = ui.available_width();
+        if avail < 620.0 {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.label(egui::RichText::new(title).size(13.5).strong().color(TEXT_PRIMARY));
+                if !subtitle.is_empty() {
+                    ui.label(egui::RichText::new(subtitle).size(11.5).color(TEXT_MUTED));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    right_add(ui);
+                });
+            });
+        } else {
+            let left_max = (avail - 260.0).max(180.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_max_width(left_max);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(egui::RichText::new(title).size(13.5).strong().color(TEXT_PRIMARY));
+                    if !subtitle.is_empty() {
+                        ui.label(egui::RichText::new(subtitle).size(11.5).color(TEXT_MUTED));
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    right_add(ui);
+                });
+            });
+        }
+    });
+    inner.response.rect
+}
+
+/// Paints a crisp cyan controller focus glow around a card or button.
+pub fn paint_focus_ring(painter: &egui::Painter, rect: Rect, corner_radius: u8) {
+    painter.rect_stroke(
+        rect.expand(2.0),
+        CornerRadius::same(corner_radius.saturating_add(2)),
+        Stroke::new(3.0_f32, RAY_CYAN.gamma_multiply(0.24)),
+        StrokeKind::Outside,
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(corner_radius),
+        Stroke::new(2.0_f32, RAY_CYAN),
+        StrokeKind::Inside,
+    );
+}
+
+/// Renders compact controller keycap prompts (e.g. `A Play · B Back · LB/RB Tabs`).
+pub fn controller_hint_bar(ui: &mut egui::Ui, hints: &[(&str, &str)]) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(10.0, 4.0);
+        for &(key, label) in hints {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                egui::Frame::NONE
+                    .fill(BG_ELEVATED)
+                    .corner_radius(CornerRadius::same(5))
+                    .stroke(Stroke::new(1.0_f32, RAY_CYAN.gamma_multiply(0.55)))
+                    .inner_margin(Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(key)
+                                .size(10.5)
+                                .strong()
+                                .monospace()
+                                .color(RAY_CYAN),
+                        );
+                    });
+                ui.label(egui::RichText::new(label).size(11.0).color(TEXT_MUTED));
+            });
+        }
     });
 }
 

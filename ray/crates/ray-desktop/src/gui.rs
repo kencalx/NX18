@@ -102,6 +102,219 @@ enum WorkerMsg {
     StreamFailed(String),
 }
 
+const UI_SCALE_PRESETS: &[(f32, &str)] = &[
+    (0.0, "Auto"),
+    (0.70, "70%"),
+    (0.80, "80%"),
+    (0.90, "90%"),
+    (1.00, "100%"),
+    (1.15, "115%"),
+    (1.25, "125%"),
+];
+
+const NAV_BTN_A: u16 = 1 << 0;
+const NAV_BTN_B: u16 = 1 << 1;
+const NAV_BTN_X: u16 = 1 << 2;
+const NAV_BTN_Y: u16 = 1 << 3;
+const NAV_BTN_LB: u16 = 1 << 4;
+const NAV_BTN_RB: u16 = 1 << 5;
+const NAV_BTN_LT: u16 = 1 << 6;
+const NAV_BTN_RT: u16 = 1 << 7;
+
+const NAV_INITIAL_REPEAT: Duration = Duration::from_millis(360);
+const NAV_REPEAT_INTERVAL: Duration = Duration::from_millis(135);
+const STICK_DEADZONE: f32 = 0.50;
+
+const SETTINGS_NAV_ROW_COUNT: usize = 7;
+
+#[derive(Default, Clone, Copy, Debug)]
+struct MenuNavActions {
+    dx: i8,
+    dy: i8,
+    confirm: bool,
+    back: bool,
+    action_x: bool,
+    action_y: bool,
+    prev_tab: bool,
+    next_tab: bool,
+    prev_sub: bool,
+    next_sub: bool,
+}
+
+struct MenuNavState {
+    gamepad_connected: bool,
+    keyboard_nav_active: bool,
+    selected_stream_idx: usize,
+    selected_settings_row: usize,
+    scroll_to_focused: bool,
+    last_dir: (i8, i8),
+    dir_held_since: Option<Instant>,
+    last_repeat: Instant,
+    prev_buttons: u16,
+    suppress_until_release: bool,
+}
+
+impl Default for MenuNavState {
+    fn default() -> Self {
+        Self {
+            gamepad_connected: false,
+            keyboard_nav_active: false,
+            selected_stream_idx: 0,
+            selected_settings_row: 0,
+            scroll_to_focused: false,
+            last_dir: (0, 0),
+            dir_held_since: None,
+            last_repeat: Instant::now(),
+            prev_buttons: 0,
+            suppress_until_release: false,
+        }
+    }
+}
+
+impl MenuNavState {
+    fn focus_visible(&self) -> bool {
+        self.gamepad_connected || self.keyboard_nav_active
+    }
+}
+
+fn compute_target_zoom(base_w: f32, base_h: f32, user_scale: f32) -> f32 {
+    if user_scale > 0.1 {
+        return user_scale.clamp(0.55, 1.50);
+    }
+    if base_w < 200.0 || base_h < 150.0 {
+        return 1.0;
+    }
+    const TARGET_W: f32 = 1080.0;
+    const TARGET_H: f32 = 675.0;
+    if base_w < TARGET_W || base_h < TARGET_H {
+        (base_w / TARGET_W).min(base_h / TARGET_H).clamp(0.50, 1.0)
+    } else {
+        1.0
+    }
+}
+
+fn step_tab(tab: ActiveTab, delta: i8) -> ActiveTab {
+    const ORDER: [ActiveTab; 5] = [
+        ActiveTab::Stream,
+        ActiveTab::Carts,
+        ActiveTab::Server,
+        ActiveTab::Social,
+        ActiveTab::Settings,
+    ];
+    let cur = ORDER.iter().position(|t| *t == tab).unwrap_or(0) as isize;
+    let next = (cur + delta as isize).rem_euclid(ORDER.len() as isize) as usize;
+    ORDER[next]
+}
+
+fn step_cart_subtab(tab: CartSubTab, delta: i8) -> CartSubTab {
+    const ORDER: [CartSubTab; 4] = [
+        CartSubTab::Build,
+        CartSubTab::Batch,
+        CartSubTab::Inspect,
+        CartSubTab::Tools,
+    ];
+    let cur = ORDER.iter().position(|t| *t == tab).unwrap_or(0) as isize;
+    let next = (cur + delta as isize).rem_euclid(ORDER.len() as isize) as usize;
+    ORDER[next]
+}
+
+fn step_grid_index(cur: usize, len: usize, cols: usize, dx: i8, dy: i8) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let cols = cols.max(1);
+    let mut idx = cur.min(len - 1) as isize;
+    if dx != 0 {
+        idx = (idx + dx as isize).clamp(0, (len - 1) as isize);
+    }
+    if dy != 0 {
+        let target = idx + (dy as isize) * (cols as isize);
+        if dy > 0 {
+            idx = if target < len as isize {
+                target
+            } else {
+                (len - 1) as isize
+            };
+        } else {
+            idx = target.max(0);
+        }
+    }
+    idx as usize
+}
+
+fn read_gamepad_nav_raw(gilrs: &mut Option<Gilrs>) -> (bool, (i8, i8), u16) {
+    let Some(g) = gilrs.as_mut() else {
+        return (false, (0, 0), 0);
+    };
+    while g.next_event().is_some() {}
+    let mut any_connected = false;
+    let mut dx: i8 = 0;
+    let mut dy: i8 = 0;
+    let mut buttons: u16 = 0;
+    for (_, pad) in g.gamepads() {
+        if !pad.is_connected() {
+            continue;
+        }
+        any_connected = true;
+        if pad.is_pressed(GilButton::DPadLeft) { dx = -1; }
+        if pad.is_pressed(GilButton::DPadRight) { dx = 1; }
+        if pad.is_pressed(GilButton::DPadUp) { dy = -1; }
+        if pad.is_pressed(GilButton::DPadDown) { dy = 1; }
+        let lx = pad.value(Axis::LeftStickX);
+        let ly = pad.value(Axis::LeftStickY);
+        if lx < -STICK_DEADZONE { dx = -1; }
+        if lx > STICK_DEADZONE { dx = 1; }
+        // In gilrs, LeftStickY > 0 is UP and LeftStickY < 0 is DOWN.
+        if ly > STICK_DEADZONE { dy = -1; }
+        if ly < -STICK_DEADZONE { dy = 1; }
+        if pad.is_pressed(GilButton::South) { buttons |= NAV_BTN_A; }
+        if pad.is_pressed(GilButton::East) { buttons |= NAV_BTN_B; }
+        if pad.is_pressed(GilButton::West) { buttons |= NAV_BTN_X; }
+        if pad.is_pressed(GilButton::North) { buttons |= NAV_BTN_Y; }
+        if pad.is_pressed(GilButton::LeftTrigger) { buttons |= NAV_BTN_LB; }
+        if pad.is_pressed(GilButton::RightTrigger) { buttons |= NAV_BTN_RB; }
+        if pad.is_pressed(GilButton::LeftTrigger2)
+            || pad.button_data(GilButton::LeftTrigger2).map(|d| d.value() > 0.5).unwrap_or(false)
+        {
+            buttons |= NAV_BTN_LT;
+        }
+        if pad.is_pressed(GilButton::RightTrigger2)
+            || pad.button_data(GilButton::RightTrigger2).map(|d| d.value() > 0.5).unwrap_or(false)
+        {
+            buttons |= NAV_BTN_RT;
+        }
+    }
+    (any_connected, (dx, dy), buttons)
+}
+
+fn step_dir_repeat(
+    raw_dir: (i8, i8),
+    last_dir: &mut (i8, i8),
+    held_since: &mut Option<Instant>,
+    last_repeat: &mut Instant,
+    now: Instant,
+) -> (i8, i8) {
+    if raw_dir == (0, 0) {
+        *last_dir = (0, 0);
+        *held_since = None;
+        return (0, 0);
+    }
+    if raw_dir != *last_dir {
+        *last_dir = raw_dir;
+        *held_since = Some(now);
+        *last_repeat = now;
+        return raw_dir;
+    }
+    let initial_elapsed = held_since.map(|t| now.saturating_duration_since(t)).unwrap_or_default();
+    let repeat_elapsed = now.saturating_duration_since(*last_repeat);
+    if initial_elapsed >= NAV_INITIAL_REPEAT && repeat_elapsed >= NAV_REPEAT_INTERVAL {
+        *last_repeat = now;
+        raw_dir
+    } else {
+        (0, 0)
+    }
+}
+
 struct ActiveStream {
     title: String,
     worker: StreamWorker,
@@ -119,10 +332,14 @@ struct ActiveStream {
     touch_mode: bool,
     is_fullscreen: bool,
     hud_combo_latched: bool,
+    hud_focus_idx: usize,
+    hud_prev_buttons: u16,
+    hud_last_dir: (i8, i8),
+    hud_dir_held_since: Option<Instant>,
+    hud_last_repeat: Instant,
     last_hud_rect: Option<egui::Rect>,
     error: Option<String>,
     _audio: AudioOutput,
-    gilrs: Option<Gilrs>,
 }
 
 pub struct RayApp {
@@ -131,6 +348,8 @@ pub struct RayApp {
     tab: ActiveTab,
     cart_tab: CartSubTab,
     has_ffmpeg: bool,
+    gilrs: Option<Gilrs>,
+    menu_nav: MenuNavState,
 
     emblem_tex: Option<egui::TextureHandle>,
     title_logo_tex: Option<egui::TextureHandle>,
@@ -236,6 +455,8 @@ impl RayApp {
             tab: ActiveTab::Stream,
             cart_tab: CartSubTab::Build,
             has_ffmpeg,
+            gilrs: Gilrs::new().ok(),
+            menu_nav: MenuNavState::default(),
             emblem_tex,
             title_logo_tex,
             wordmark_tex,
@@ -702,6 +923,7 @@ impl RayApp {
                 self.social.presence = FriendPresence::InGame;
                 self.social.active_title_id = Some(resp.title_id.clone());
                 self.social.active_game_name = Some(title.clone());
+                self.menu_nav.suppress_until_release = true;
                 self.active_stream = Some(ActiveStream {
                     title,
                     worker,
@@ -726,10 +948,14 @@ impl RayApp {
                     touch_mode: false,
                     is_fullscreen: false,
                     hud_combo_latched: false,
+                    hud_focus_idx: 0,
+                    hud_prev_buttons: 0,
+                    hud_last_dir: (0, 0),
+                    hud_dir_held_since: None,
+                    hud_last_repeat: Instant::now(),
                     last_hud_rect: None,
                     error: None,
                     _audio: audio,
-                    gilrs: Gilrs::new().ok(),
                 });
             }
             Err(e) => {
@@ -766,6 +992,114 @@ impl RayApp {
         self.social.presence = FriendPresence::Online;
         self.social.active_title_id = None;
         self.social.active_game_name = None;
+        self.menu_nav.suppress_until_release = true;
+    }
+
+    fn poll_menu_nav(&mut self, ctx: &egui::Context) -> MenuNavActions {
+        let now = Instant::now();
+        let (connected, raw_dir, cur_buttons) = read_gamepad_nav_raw(&mut self.gilrs);
+        self.menu_nav.gamepad_connected = connected;
+
+        let mut actions = MenuNavActions::default();
+        if self.menu_nav.suppress_until_release {
+            if cur_buttons == 0 && raw_dir == (0, 0) {
+                self.menu_nav.suppress_until_release = false;
+                self.menu_nav.prev_buttons = 0;
+                self.menu_nav.last_dir = (0, 0);
+                self.menu_nav.dir_held_since = None;
+            }
+        } else {
+            let (dx, dy) = step_dir_repeat(
+                raw_dir,
+                &mut self.menu_nav.last_dir,
+                &mut self.menu_nav.dir_held_since,
+                &mut self.menu_nav.last_repeat,
+                now,
+            );
+            actions.dx = dx;
+            actions.dy = dy;
+
+            let pressed = cur_buttons & !self.menu_nav.prev_buttons;
+            self.menu_nav.prev_buttons = cur_buttons;
+            if pressed & NAV_BTN_A != 0 { actions.confirm = true; }
+            if pressed & NAV_BTN_B != 0 { actions.back = true; }
+            if pressed & NAV_BTN_X != 0 { actions.action_x = true; }
+            if pressed & NAV_BTN_Y != 0 { actions.action_y = true; }
+            if pressed & NAV_BTN_LB != 0 { actions.prev_tab = true; }
+            if pressed & NAV_BTN_RB != 0 { actions.next_tab = true; }
+            if pressed & NAV_BTN_LT != 0 { actions.prev_sub = true; }
+            if pressed & NAV_BTN_RT != 0 { actions.next_sub = true; }
+        }
+
+        // Keyboard arrow/Enter/Escape fallback for Steam Input keyboard templates.
+        let wants_kb = ctx.wants_keyboard_input();
+        if !wants_kb {
+            ctx.input(|i| {
+                if i.key_pressed(egui::Key::ArrowLeft) {
+                    actions.dx = -1;
+                    self.menu_nav.keyboard_nav_active = true;
+                }
+                if i.key_pressed(egui::Key::ArrowRight) {
+                    actions.dx = 1;
+                    self.menu_nav.keyboard_nav_active = true;
+                }
+                if i.key_pressed(egui::Key::ArrowUp) {
+                    actions.dy = -1;
+                    self.menu_nav.keyboard_nav_active = true;
+                }
+                if i.key_pressed(egui::Key::ArrowDown) {
+                    actions.dy = 1;
+                    self.menu_nav.keyboard_nav_active = true;
+                }
+                if i.key_pressed(egui::Key::PageUp) {
+                    actions.prev_tab = true;
+                    self.menu_nav.keyboard_nav_active = true;
+                }
+                if i.key_pressed(egui::Key::PageDown) {
+                    actions.next_tab = true;
+                    self.menu_nav.keyboard_nav_active = true;
+                }
+                if i.key_pressed(egui::Key::Enter) && self.menu_nav.keyboard_nav_active {
+                    actions.confirm = true;
+                }
+                if i.key_pressed(egui::Key::Escape) {
+                    actions.back = true;
+                }
+                if i.pointer.any_click() && !connected {
+                    self.menu_nav.keyboard_nav_active = false;
+                }
+            });
+        }
+
+        if actions.dx != 0 || actions.dy != 0 || actions.prev_tab || actions.next_tab {
+            self.menu_nav.scroll_to_focused = true;
+        }
+        actions
+    }
+
+    fn apply_responsive_zoom(&self, ctx: &egui::Context) {
+        let cur_zoom = ctx.zoom_factor().max(0.25);
+        let sr = ctx.screen_rect();
+        let base_w = sr.width() * cur_zoom;
+        let base_h = sr.height() * cur_zoom;
+        let target = compute_target_zoom(base_w, base_h, self.settings.ui_scale);
+        if (target - cur_zoom).abs() > 0.015 {
+            ctx.set_zoom_factor(target);
+        }
+    }
+
+    fn ui_scale_preset_index(&self) -> usize {
+        UI_SCALE_PRESETS
+            .iter()
+            .position(|(v, _)| (self.settings.ui_scale - *v).abs() < 0.01)
+            .unwrap_or(0)
+    }
+
+    fn cycle_ui_scale(&mut self, delta: i8) {
+        let cur = self.ui_scale_preset_index() as isize;
+        let next = (cur + delta as isize).rem_euclid(UI_SCALE_PRESETS.len() as isize) as usize;
+        self.settings.ui_scale = UI_SCALE_PRESETS[next].0;
+        self.settings.save();
     }
 
     fn select_game(&mut self, idx: usize) {
@@ -830,19 +1164,27 @@ impl RayApp {
             .frame(egui::Frame::NONE.fill(Color32::BLACK))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
-                if let Some(st) = self.active_stream.as_mut() {
+                let RayApp {
+                    active_stream,
+                    gilrs,
+                    settings,
+                    gpu_postfx,
+                    menu_nav,
+                    ..
+                } = self;
+                if let Some(st) = active_stream.as_mut() {
                     st.stats = st.worker.stats();
                     st.frame_queue.update_network_jitter(st.stats.jitter_ms, st.stats.fps);
                     let (maybe_frame, next_delay) =
                         st.frame_queue.pop_for_display(Instant::now(), st.stats.fps);
-                    let pfx_mode = RayPostFxMode::from_id(&self.settings.stream_post_fx);
+                    let pfx_mode = RayPostFxMode::from_id(&settings.stream_post_fx);
                     let pfx_available = pfx_mode != RayPostFxMode::Off
-                        && self.gpu_postfx.lock().map(|g| g.is_available()).unwrap_or(false);
+                        && gpu_postfx.lock().map(|g| g.is_available()).unwrap_or(false);
                     if let Some(decoded) = maybe_frame {
                         st.decode_ms = decoded.decode_us as f32 / 1000.0;
                         st.last_frame_size = Some(decoded.image.size);
                         if pfx_available {
-                            if let Ok(mut pfx) = self.gpu_postfx.lock() {
+                            if let Ok(mut pfx) = gpu_postfx.lock() {
                                 pfx.stage_color_image(&decoded.image);
                             }
                             // Seed st.texture once so toggling post-FX back to Off never flashes "Connecting...".
@@ -866,18 +1208,19 @@ impl RayApp {
 
                     // Aspect-fit video frame (Rust-GPU GL shader when a visual filter is active) or connecting overlay
                     let use_gpu_pfx = pfx_available
-                        && self.gpu_postfx.lock().map(|g| g.has_frame()).unwrap_or(false);
+                        && gpu_postfx.lock().map(|g| g.has_frame()).unwrap_or(false);
                     let frame_size_vec = st
                         .last_frame_size
                         .map(|[w, h]| Vec2::new(w as f32, h as f32))
                         .or_else(|| st.texture.as_ref().map(|t| t.size_vec2()));
+                    let is_connecting = frame_size_vec.is_none();
                     if let Some(ts) = frame_size_vec {
                         let scale = (rect.width() / ts.x.max(1.0)).min(rect.height() / ts.y.max(1.0));
                         let draw_size = ts * scale;
                         let draw_rect = egui::Rect::from_center_size(rect.center(), draw_size);
                         if use_gpu_pfx {
                             ui.painter().add(gpu_postfx::make_paint_callback(
-                                Arc::clone(&self.gpu_postfx),
+                                Arc::clone(gpu_postfx),
                                 draw_rect,
                                 pfx_mode,
                             ));
@@ -929,6 +1272,8 @@ impl RayApp {
                     // Top-edge double-click/tap + Esc + controller shortcut HUD toggling
                     let mut toggle_fullscreen = false;
                     let mut suppress_touch_this_frame = false;
+                    let mut kb_hud_dx: i8 = 0;
+                    let mut kb_hud_confirm = false;
                     let mut inp = InputPacket {
                         player_idx: st.assigned_player,
                         ..Default::default()
@@ -953,31 +1298,42 @@ impl RayApp {
                         {
                             toggle_fullscreen = true;
                         }
-                        if i.key_down(egui::Key::Z) { inp.buttons |= 1 << 0; }
-                        if i.key_down(egui::Key::X) { inp.buttons |= 1 << 1; }
-                        if i.key_down(egui::Key::A) { inp.buttons |= 1 << 2; }
-                        if i.key_down(egui::Key::S) { inp.buttons |= 1 << 3; }
-                        if i.key_down(egui::Key::Q) { inp.buttons |= 1 << 6; }
-                        if i.key_down(egui::Key::E) { inp.buttons |= 1 << 7; }
-                        if i.key_down(egui::Key::Enter) && !i.modifiers.alt { inp.buttons |= 1 << 10; }
-                        if i.key_down(egui::Key::ArrowLeft) { inp.buttons |= 1 << 12; }
-                        if i.key_down(egui::Key::ArrowUp) { inp.buttons |= 1 << 13; }
-                        if i.key_down(egui::Key::ArrowRight) { inp.buttons |= 1 << 14; }
-                        if i.key_down(egui::Key::ArrowDown) { inp.buttons |= 1 << 15; }
-                        if st.touch_mode && !suppress_touch_this_frame && i.pointer.primary_down() {
-                            if let Some(p) = i.pointer.interact_pos() {
-                                inp.touches.push(TouchPoint {
-                                    id: 0,
-                                    x: ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0),
-                                    y: ((p.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0),
-                                });
+                        if st.show_hud {
+                            if i.key_pressed(egui::Key::ArrowLeft) { kb_hud_dx = -1; }
+                            if i.key_pressed(egui::Key::ArrowRight) { kb_hud_dx = 1; }
+                            if i.key_pressed(egui::Key::Enter) && !i.modifiers.alt { kb_hud_confirm = true; }
+                        } else {
+                            if i.key_down(egui::Key::Z) { inp.buttons |= 1 << 0; }
+                            if i.key_down(egui::Key::X) { inp.buttons |= 1 << 1; }
+                            if i.key_down(egui::Key::A) { inp.buttons |= 1 << 2; }
+                            if i.key_down(egui::Key::S) { inp.buttons |= 1 << 3; }
+                            if i.key_down(egui::Key::Q) { inp.buttons |= 1 << 6; }
+                            if i.key_down(egui::Key::E) { inp.buttons |= 1 << 7; }
+                            if i.key_down(egui::Key::Enter) && !i.modifiers.alt { inp.buttons |= 1 << 10; }
+                            if i.key_down(egui::Key::ArrowLeft) { inp.buttons |= 1 << 12; }
+                            if i.key_down(egui::Key::ArrowUp) { inp.buttons |= 1 << 13; }
+                            if i.key_down(egui::Key::ArrowRight) { inp.buttons |= 1 << 14; }
+                            if i.key_down(egui::Key::ArrowDown) { inp.buttons |= 1 << 15; }
+                            if st.touch_mode && !suppress_touch_this_frame && i.pointer.primary_down() {
+                                if let Some(p) = i.pointer.interact_pos() {
+                                    inp.touches.push(TouchPoint {
+                                        id: 0,
+                                        x: ((p.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0),
+                                        y: ((p.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0),
+                                    });
+                                }
                             }
                         }
                     });
-                    if let Some(g) = st.gilrs.as_mut() {
+                    let mut hud_activate: Option<usize> = None;
+                    let mut pad_connected = false;
+                    if let Some(g) = gilrs.as_mut() {
                         while g.next_event().is_some() {}
                         let any_connected = g.gamepads().any(|(_, p)| p.is_connected());
+                        pad_connected = any_connected;
                         let mut any_hud_combo = false;
+                        let mut nav_raw_dx: i8 = 0;
+                        let mut nav_cur_btns: u16 = 0;
                         for (_, pad) in g.gamepads() {
                             if any_connected && !pad.is_connected() {
                                 continue;
@@ -990,39 +1346,62 @@ impl RayApp {
                             if l3_r3 || sel_start || mode_btn {
                                 any_hud_combo = true;
                             }
-                            if pad.is_pressed(GilButton::East) { inp.buttons |= 1 << 0; }
-                            if pad.is_pressed(GilButton::South) { inp.buttons |= 1 << 1; }
-                            if pad.is_pressed(GilButton::North) { inp.buttons |= 1 << 2; }
-                            if pad.is_pressed(GilButton::West) { inp.buttons |= 1 << 3; }
-                            if pad.is_pressed(GilButton::LeftThumb) { inp.buttons |= 1 << 4; }
-                            if pad.is_pressed(GilButton::RightThumb) { inp.buttons |= 1 << 5; }
-                            if pad.is_pressed(GilButton::LeftTrigger) { inp.buttons |= 1 << 6; }
-                            if pad.is_pressed(GilButton::RightTrigger) { inp.buttons |= 1 << 7; }
-                            if pad.is_pressed(GilButton::LeftTrigger2)
-                                || pad.button_data(GilButton::LeftTrigger2).map(|d| d.value() > 0.35).unwrap_or(false)
+                            if pad.is_pressed(GilButton::DPadLeft)
+                                || pad.value(Axis::LeftStickX) < -STICK_DEADZONE
                             {
-                                inp.buttons |= 1 << 8;
+                                nav_raw_dx = -1;
                             }
-                            if pad.is_pressed(GilButton::RightTrigger2)
-                                || pad.button_data(GilButton::RightTrigger2).map(|d| d.value() > 0.35).unwrap_or(false)
+                            if pad.is_pressed(GilButton::DPadRight)
+                                || pad.value(Axis::LeftStickX) > STICK_DEADZONE
                             {
-                                inp.buttons |= 1 << 9;
+                                nav_raw_dx = 1;
                             }
-                            if pad.is_pressed(GilButton::Start) { inp.buttons |= 1 << 10; }
-                            if pad.is_pressed(GilButton::Select) { inp.buttons |= 1 << 11; }
-                            if pad.is_pressed(GilButton::DPadLeft) { inp.buttons |= 1 << 12; }
-                            if pad.is_pressed(GilButton::DPadUp) { inp.buttons |= 1 << 13; }
-                            if pad.is_pressed(GilButton::DPadRight) { inp.buttons |= 1 << 14; }
-                            if pad.is_pressed(GilButton::DPadDown) { inp.buttons |= 1 << 15; }
-                            let lx = (pad.value(Axis::LeftStickX).clamp(-1.0, 1.0) * 32767.0) as i32;
-                            let ly = (pad.value(Axis::LeftStickY).clamp(-1.0, 1.0) * 32767.0) as i32;
-                            let rx = (pad.value(Axis::RightStickX).clamp(-1.0, 1.0) * 32767.0) as i32;
-                            let ry = (pad.value(Axis::RightStickY).clamp(-1.0, 1.0) * 32767.0) as i32;
-                            if lx.abs() > inp.lx.abs() { inp.lx = lx; }
-                            if ly.abs() > inp.ly.abs() { inp.ly = ly; }
-                            if rx.abs() > inp.rx.abs() { inp.rx = rx; }
-                            if ry.abs() > inp.ry.abs() { inp.ry = ry; }
+                            if pad.is_pressed(GilButton::South) { nav_cur_btns |= NAV_BTN_A; }
+                            if pad.is_pressed(GilButton::East) { nav_cur_btns |= NAV_BTN_B; }
+                            if !st.show_hud && !is_connecting {
+                                if pad.is_pressed(GilButton::East) { inp.buttons |= 1 << 0; }
+                                if pad.is_pressed(GilButton::South) { inp.buttons |= 1 << 1; }
+                                if pad.is_pressed(GilButton::North) { inp.buttons |= 1 << 2; }
+                                if pad.is_pressed(GilButton::West) { inp.buttons |= 1 << 3; }
+                                if pad.is_pressed(GilButton::LeftThumb) { inp.buttons |= 1 << 4; }
+                                if pad.is_pressed(GilButton::RightThumb) { inp.buttons |= 1 << 5; }
+                                if pad.is_pressed(GilButton::LeftTrigger) { inp.buttons |= 1 << 6; }
+                                if pad.is_pressed(GilButton::RightTrigger) { inp.buttons |= 1 << 7; }
+                                if pad.is_pressed(GilButton::LeftTrigger2)
+                                    || pad.button_data(GilButton::LeftTrigger2).map(|d| d.value() > 0.35).unwrap_or(false)
+                                {
+                                    inp.buttons |= 1 << 8;
+                                }
+                                if pad.is_pressed(GilButton::RightTrigger2)
+                                    || pad.button_data(GilButton::RightTrigger2).map(|d| d.value() > 0.35).unwrap_or(false)
+                                {
+                                    inp.buttons |= 1 << 9;
+                                }
+                                if pad.is_pressed(GilButton::Start) { inp.buttons |= 1 << 10; }
+                                if pad.is_pressed(GilButton::Select) { inp.buttons |= 1 << 11; }
+                                if pad.is_pressed(GilButton::DPadLeft) { inp.buttons |= 1 << 12; }
+                                if pad.is_pressed(GilButton::DPadUp) { inp.buttons |= 1 << 13; }
+                                if pad.is_pressed(GilButton::DPadRight) { inp.buttons |= 1 << 14; }
+                                if pad.is_pressed(GilButton::DPadDown) { inp.buttons |= 1 << 15; }
+                                let lx = (pad.value(Axis::LeftStickX).clamp(-1.0, 1.0) * 32767.0) as i32;
+                                let ly = (pad.value(Axis::LeftStickY).clamp(-1.0, 1.0) * 32767.0) as i32;
+                                let rx = (pad.value(Axis::RightStickX).clamp(-1.0, 1.0) * 32767.0) as i32;
+                                let ry = (pad.value(Axis::RightStickY).clamp(-1.0, 1.0) * 32767.0) as i32;
+                                if lx.abs() > inp.lx.abs() { inp.lx = lx; }
+                                if ly.abs() > inp.ly.abs() { inp.ly = ly; }
+                                if rx.abs() > inp.rx.abs() { inp.rx = rx; }
+                                if ry.abs() > inp.ry.abs() { inp.ry = ry; }
+                            }
                         }
+                        let hud_pressed = nav_cur_btns & !st.hud_prev_buttons;
+                        st.hud_prev_buttons = nav_cur_btns;
+                        let (step_dx, _) = step_dir_repeat(
+                            (nav_raw_dx, 0),
+                            &mut st.hud_last_dir,
+                            &mut st.hud_dir_held_since,
+                            &mut st.hud_last_repeat,
+                            Instant::now(),
+                        );
                         if any_hud_combo {
                             inp.buttons &= !((1 << 4) | (1 << 5) | (1 << 10) | (1 << 11));
                             if !st.hud_combo_latched {
@@ -1032,10 +1411,57 @@ impl RayApp {
                         } else {
                             st.hud_combo_latched = false;
                         }
+                        if st.show_hud {
+                            let move_dx = if step_dx != 0 { step_dx } else { kb_hud_dx };
+                            if move_dx != 0 {
+                                st.hud_focus_idx = (st.hud_focus_idx as isize + move_dx as isize)
+                                    .rem_euclid(6) as usize;
+                            }
+                            if hud_pressed & NAV_BTN_A != 0 || kb_hud_confirm {
+                                hud_activate = Some(st.hud_focus_idx);
+                            } else if hud_pressed & NAV_BTN_B != 0 {
+                                st.show_hud = false;
+                            }
+                        } else if is_connecting && hud_pressed & NAV_BTN_B != 0 {
+                            should_close = true;
+                        }
+                    } else if st.show_hud {
+                        if kb_hud_dx != 0 {
+                            st.hud_focus_idx = (st.hud_focus_idx as isize + kb_hud_dx as isize)
+                                .rem_euclid(6) as usize;
+                        }
+                        if kb_hud_confirm {
+                            hud_activate = Some(st.hud_focus_idx);
+                        }
+                    }
+                    menu_nav.gamepad_connected = pad_connected;
+                    if st.show_hud || is_connecting {
+                        inp.buttons = 0;
+                        inp.lx = 0;
+                        inp.ly = 0;
+                        inp.rx = 0;
+                        inp.ry = 0;
+                        inp.touches.clear();
                     }
                     st.worker.update_input(inp);
 
+                    if let Some(idx) = hud_activate {
+                        match idx {
+                            0 => should_close = true,
+                            1 => st.show_stats = !st.show_stats,
+                            2 => {
+                                let cur_pfx = RayPostFxMode::from_id(&settings.stream_post_fx);
+                                settings.stream_post_fx = cur_pfx.next().id().to_string();
+                                settings.save();
+                            }
+                            3 => st.touch_mode = !st.touch_mode,
+                            4 => toggle_fullscreen = true,
+                            _ => st.show_hud = false,
+                        }
+                    }
+
                     let hud_visible = st.show_hud;
+                    let hud_focus_visible = pad_connected || menu_nav.keyboard_nav_active;
 
                     if hud_visible {
                         let area_resp = egui::Area::new(egui::Id::new("ray_stream_hud"))
@@ -1047,79 +1473,113 @@ impl RayApp {
                                     .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
                                     .inner_margin(Margin::symmetric(14, 7))
                                     .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 8.0;
-                                            let end_btn = egui::Button::new(
-                                                egui::RichText::new("End Stream").strong().size(12.0).color(Color32::WHITE),
-                                            )
-                                            .fill(RAY_CORAL)
-                                            .corner_radius(CornerRadius::same(14))
-                                            .min_size(Vec2::new(0.0, 26.0));
-                                            if ui.add(end_btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                                should_close = true;
-                                            }
-                                            ui.label(
-                                                egui::RichText::new(format!("P{}", st.assigned_player + 1))
-                                                    .strong()
-                                                    .monospace()
-                                                    .size(12.0)
-                                                    .color(if st.assigned_player == 0 { RAY_CYAN } else { RAY_CORAL }),
-                                            );
-                                            if let Some(code) = &st.join_code {
+                                        ui.vertical_centered(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                let end_btn = egui::Button::new(
+                                                    egui::RichText::new("End Stream").strong().size(12.0).color(Color32::WHITE),
+                                                )
+                                                .fill(RAY_CORAL)
+                                                .corner_radius(CornerRadius::same(14))
+                                                .min_size(Vec2::new(0.0, 26.0));
+                                                let end_resp = ui.add(end_btn).on_hover_cursor(egui::CursorIcon::PointingHand);
+                                                if hud_focus_visible && st.hud_focus_idx == 0 {
+                                                    theme::paint_focus_ring(ui.painter(), end_resp.rect, 14);
+                                                }
+                                                if end_resp.clicked() {
+                                                    should_close = true;
+                                                }
                                                 ui.label(
-                                                    egui::RichText::new(format!("Party {code}"))
-                                                        .small()
+                                                    egui::RichText::new(format!("P{}", st.assigned_player + 1))
+                                                        .strong()
                                                         .monospace()
-                                                        .color(TEXT_MUTED),
+                                                        .size(12.0)
+                                                        .color(if st.assigned_player == 0 { RAY_CYAN } else { RAY_CORAL }),
                                                 );
-                                            }
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "{}×{} · {} · {} fps · {}",
-                                                    st.stats.width,
-                                                    st.stats.height,
-                                                    st.stats.codec_label,
-                                                    st.stats.fps,
-                                                    if st.stats.is_tunnel { "WAN" } else { "LAN" }
-                                                ))
-                                                .monospace()
-                                                .size(12.0)
-                                                .color(TEXT_PRIMARY),
-                                            );
-                                            if st.show_stats {
-                                                let (q_depth, q_target) = st.frame_queue.snapshot_depths();
+                                                if let Some(code) = &st.join_code {
+                                                    ui.label(
+                                                        egui::RichText::new(format!("Party {code}"))
+                                                            .small()
+                                                            .monospace()
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                }
                                                 ui.label(
                                                     egui::RichText::new(format!(
-                                                        "RTT {:.1}ms · Jit {:.0}ms · Q {q_depth}/{q_target} · Dec {:.1}ms · Loss {:.1}% · FEC {}",
-                                                        st.stats.rtt_ms,
-                                                        st.stats.jitter_ms,
-                                                        st.decode_ms,
-                                                        st.stats.loss_pct,
-                                                        st.stats.fec_recovered
+                                                        "{}×{} · {} · {} fps · {}",
+                                                        st.stats.width,
+                                                        st.stats.height,
+                                                        st.stats.codec_label,
+                                                        st.stats.fps,
+                                                        if st.stats.is_tunnel { "WAN" } else { "LAN" }
                                                     ))
                                                     .monospace()
-                                                    .size(11.5)
-                                                    .color(RAY_CYAN),
+                                                    .size(12.0)
+                                                    .color(TEXT_PRIMARY),
                                                 );
-                                            }
-                                            if ui.selectable_label(st.show_stats, "Stats").clicked() {
-                                                st.show_stats = !st.show_stats;
-                                            }
-                                            let cur_pfx = RayPostFxMode::from_id(&self.settings.stream_post_fx);
-                                            let pfx_btn_label = format!("FX: {}", cur_pfx.label());
-                                            if ui.selectable_label(cur_pfx != RayPostFxMode::Off, pfx_btn_label).clicked() {
-                                                self.settings.stream_post_fx = cur_pfx.next().id().to_string();
-                                                self.settings.save();
-                                            }
-                                            if ui.selectable_label(st.touch_mode, "Touch").clicked() {
-                                                st.touch_mode = !st.touch_mode;
-                                            }
-                                            let fs_label = if st.is_fullscreen { "Windowed" } else { "Fullscreen" };
-                                            if ui.selectable_label(st.is_fullscreen, fs_label).clicked() {
-                                                toggle_fullscreen = true;
-                                            }
-                                            if ui.button("Hide (Esc)").clicked() {
-                                                st.show_hud = false;
+                                                if st.show_stats {
+                                                    let (q_depth, q_target) = st.frame_queue.snapshot_depths();
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "RTT {:.1}ms · Jit {:.0}ms · Q {q_depth}/{q_target} · Dec {:.1}ms · Loss {:.1}% · FEC {}",
+                                                            st.stats.rtt_ms,
+                                                            st.stats.jitter_ms,
+                                                            st.decode_ms,
+                                                            st.stats.loss_pct,
+                                                            st.stats.fec_recovered
+                                                        ))
+                                                        .monospace()
+                                                        .size(11.5)
+                                                        .color(RAY_CYAN),
+                                                    );
+                                                }
+                                                let stats_resp = ui.selectable_label(st.show_stats, "Stats");
+                                                if hud_focus_visible && st.hud_focus_idx == 1 {
+                                                    theme::paint_focus_ring(ui.painter(), stats_resp.rect, 6);
+                                                }
+                                                if stats_resp.clicked() {
+                                                    st.show_stats = !st.show_stats;
+                                                }
+                                                let cur_pfx = RayPostFxMode::from_id(&settings.stream_post_fx);
+                                                let pfx_btn_label = format!("FX: {}", cur_pfx.label());
+                                                let fx_resp = ui.selectable_label(cur_pfx != RayPostFxMode::Off, pfx_btn_label);
+                                                if hud_focus_visible && st.hud_focus_idx == 2 {
+                                                    theme::paint_focus_ring(ui.painter(), fx_resp.rect, 6);
+                                                }
+                                                if fx_resp.clicked() {
+                                                    settings.stream_post_fx = cur_pfx.next().id().to_string();
+                                                    settings.save();
+                                                }
+                                                let touch_resp = ui.selectable_label(st.touch_mode, "Touch");
+                                                if hud_focus_visible && st.hud_focus_idx == 3 {
+                                                    theme::paint_focus_ring(ui.painter(), touch_resp.rect, 6);
+                                                }
+                                                if touch_resp.clicked() {
+                                                    st.touch_mode = !st.touch_mode;
+                                                }
+                                                let fs_label = if st.is_fullscreen { "Windowed" } else { "Fullscreen" };
+                                                let fs_resp = ui.selectable_label(st.is_fullscreen, fs_label);
+                                                if hud_focus_visible && st.hud_focus_idx == 4 {
+                                                    theme::paint_focus_ring(ui.painter(), fs_resp.rect, 6);
+                                                }
+                                                if fs_resp.clicked() {
+                                                    toggle_fullscreen = true;
+                                                }
+                                                let hide_resp = ui.button("Hide (Esc)");
+                                                if hud_focus_visible && st.hud_focus_idx == 5 {
+                                                    theme::paint_focus_ring(ui.painter(), hide_resp.rect, 6);
+                                                }
+                                                if hide_resp.clicked() {
+                                                    st.show_hud = false;
+                                                }
+                                            });
+                                            if hud_focus_visible {
+                                                ui.add_space(2.0);
+                                                ui.label(
+                                                    egui::RichText::new("D-Pad / Stick Select  ·  A Activate  ·  B Resume Game")
+                                                        .size(10.5)
+                                                        .color(TEXT_MUTED),
+                                                );
                                             }
                                         });
                                     });
@@ -1200,7 +1660,7 @@ impl RayApp {
         });
     }
 
-    fn render_stream_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn render_stream_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, nav: MenuNavActions) {
         if self.mac_client.is_none() {
             theme::section_card(ui, Some("PAIR WITH MAC NX 18 BEAM"), |ui| {
                 ui.horizontal(|ui| {
@@ -1258,6 +1718,15 @@ impl RayApp {
             return;
         }
 
+        if self.mac_client.is_some() && nav.action_y {
+            if let Some(cli) = self.mac_client.clone() {
+                self.refresh_mac_games(cli, ctx.clone());
+            }
+        }
+        if self.mac_client.is_some() && nav.action_x {
+            self.show_gameshare_drawer = !self.show_gameshare_drawer;
+        }
+
         if self.show_gameshare_drawer {
             self.render_gameshare_join_card(ui, ctx);
             ui.add_space(12.0);
@@ -1267,6 +1736,7 @@ impl RayApp {
         theme::section_card(ui, None, |ui| {
             let mut settings_changed = false;
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                 // Search field with painted magnifying glass
                 egui::Frame::NONE
                     .fill(BG_INPUT)
@@ -1282,32 +1752,35 @@ impl RayApp {
                                 egui::TextEdit::singleline(&mut self.library_search)
                                     .frame(false)
                                     .hint_text("Filter library…")
-                                    .desired_width(148.0),
+                                    .desired_width(136.0),
                             );
                         });
                     });
 
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new("Codec").small().color(TEXT_MUTED));
-                let prev_codec = self.settings.preferred_stream_codec.clone();
-                egui::ComboBox::from_id_salt("ray_codec")
-                    .selected_text(match self.settings.preferred_stream_codec.as_str() {
-                        "av1" => "AV1",
-                        "hevc10" => "HEVC 10-bit",
-                        "hevc" => "HEVC",
-                        "h264" => "H.264",
-                        _ => "Auto (HEVC 10-bit)",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.settings.preferred_stream_codec, "auto".to_string(), "Auto (HEVC 10-bit)");
-                        ui.selectable_value(&mut self.settings.preferred_stream_codec, "hevc10".to_string(), "HEVC 10-bit");
-                        ui.selectable_value(&mut self.settings.preferred_stream_codec, "hevc".to_string(), "HEVC");
-                        ui.selectable_value(&mut self.settings.preferred_stream_codec, "av1".to_string(), "AV1");
-                        ui.selectable_value(&mut self.settings.preferred_stream_codec, "h264".to_string(), "H.264");
-                    });
-                if self.settings.preferred_stream_codec != prev_codec {
-                    settings_changed = true;
-                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(egui::RichText::new("Codec").small().color(TEXT_MUTED));
+                    let prev_codec = self.settings.preferred_stream_codec.clone();
+                    egui::ComboBox::from_id_salt("ray_codec")
+                        .width(134.0)
+                        .selected_text(match self.settings.preferred_stream_codec.as_str() {
+                            "av1" => "AV1",
+                            "hevc10" => "HEVC 10-bit",
+                            "hevc" => "HEVC",
+                            "h264" => "H.264",
+                            _ => "Auto (HEVC 10-bit)",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.settings.preferred_stream_codec, "auto".to_string(), "Auto (HEVC 10-bit)");
+                            ui.selectable_value(&mut self.settings.preferred_stream_codec, "hevc10".to_string(), "HEVC 10-bit");
+                            ui.selectable_value(&mut self.settings.preferred_stream_codec, "hevc".to_string(), "HEVC");
+                            ui.selectable_value(&mut self.settings.preferred_stream_codec, "av1".to_string(), "AV1");
+                            ui.selectable_value(&mut self.settings.preferred_stream_codec, "h264".to_string(), "H.264");
+                        });
+                    if self.settings.preferred_stream_codec != prev_codec {
+                        settings_changed = true;
+                    }
+                });
 
                 if theme::segmented_pills(
                     ui,
@@ -1335,34 +1808,43 @@ impl RayApp {
                     settings_changed = true;
                 }
 
-                ui.label(egui::RichText::new("HDR").small().color(TEXT_MUTED));
-                if theme::ios_toggle(ui, &mut self.settings.stream_hdr).changed() {
-                    settings_changed = true;
-                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(egui::RichText::new("HDR").small().color(TEXT_MUTED));
+                    if theme::ios_toggle(ui, &mut self.settings.stream_hdr).changed() {
+                        settings_changed = true;
+                    }
+                });
 
-                ui.label(egui::RichText::new("Mute Mac").small().color(TEXT_MUTED));
-                if theme::ios_toggle(ui, &mut self.settings.stream_mute_mac_audio).changed() {
-                    settings_changed = true;
-                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(egui::RichText::new("Mute Mac").small().color(TEXT_MUTED));
+                    if theme::ios_toggle(ui, &mut self.settings.stream_mute_mac_audio).changed() {
+                        settings_changed = true;
+                    }
+                });
 
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new("Filter (Rust-GPU)").small().color(TEXT_MUTED));
-                let prev_pfx = self.settings.stream_post_fx.clone();
-                let cur_pfx = RayPostFxMode::from_id(&self.settings.stream_post_fx);
-                egui::ComboBox::from_id_salt("ray_post_fx")
-                    .selected_text(cur_pfx.label())
-                    .show_ui(ui, |ui| {
-                        for mode in RayPostFxMode::ALL {
-                            ui.selectable_value(
-                                &mut self.settings.stream_post_fx,
-                                mode.id().to_string(),
-                                mode.label(),
-                            );
-                        }
-                    });
-                if self.settings.stream_post_fx != prev_pfx {
-                    settings_changed = true;
-                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(egui::RichText::new("Filter (Rust-GPU)").small().color(TEXT_MUTED));
+                    let prev_pfx = self.settings.stream_post_fx.clone();
+                    let cur_pfx = RayPostFxMode::from_id(&self.settings.stream_post_fx);
+                    egui::ComboBox::from_id_salt("ray_post_fx")
+                        .width(96.0)
+                        .selected_text(cur_pfx.label())
+                        .show_ui(ui, |ui| {
+                            for mode in RayPostFxMode::ALL {
+                                ui.selectable_value(
+                                    &mut self.settings.stream_post_fx,
+                                    mode.id().to_string(),
+                                    mode.label(),
+                                );
+                            }
+                        });
+                    if self.settings.stream_post_fx != prev_pfx {
+                        settings_changed = true;
+                    }
+                });
             });
             if settings_changed {
                 self.settings.save();
@@ -1404,9 +1886,10 @@ impl RayApp {
         }
 
         // Deterministic uniform multi-column poster grid (exact fixed card dimensions per cell).
-        let avail_w = ui.available_width().max(240.0);
+        let avail_w = ui.available_width().max(220.0);
+        let min_card_w = if avail_w < 860.0 { 220.0 } else { 252.0 };
         let gap = 16.0_f32;
-        let cols = (((avail_w + gap) / (252.0 + gap)).floor() as usize).clamp(1, 5);
+        let cols = (((avail_w + gap) / (min_card_w + gap)).floor() as usize).clamp(1, 5);
         let card_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).floor();
         let pad = 12.0_f32;
         let inner_w = (card_w - pad * 2.0).max(120.0);
@@ -1416,14 +1899,40 @@ impl RayApp {
         let btn_h = 34.0_f32;
         let card_h = pad + art_h + 10.0 + logo_h + 4.0 + meta_h + 10.0 + btn_h + pad;
 
-        let mut launch_game: Option<RemoteGame> = None;
+        if self.menu_nav.selected_stream_idx >= streamable.len() {
+            self.menu_nav.selected_stream_idx = streamable.len() - 1;
+        }
+        if nav.dx != 0 || nav.dy != 0 {
+            self.menu_nav.selected_stream_idx = step_grid_index(
+                self.menu_nav.selected_stream_idx,
+                streamable.len(),
+                cols,
+                nav.dx,
+                nav.dy,
+            );
+        }
+        let focus_visible = self.menu_nav.focus_visible();
+        let focused_idx = self.menu_nav.selected_stream_idx;
+        let should_scroll = self.menu_nav.scroll_to_focused;
 
-        for row in streamable.chunks(cols) {
+        let mut launch_game: Option<RemoteGame> = if nav.confirm && !self.show_gameshare_drawer {
+            streamable.get(focused_idx).cloned()
+        } else {
+            None
+        };
+
+        for (row_idx, row) in streamable.chunks(cols).enumerate() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                for g in row {
+                for (col_idx, g) in row.iter().enumerate() {
+                    let card_idx = row_idx * cols + col_idx;
+                    let is_focused = focus_visible && card_idx == focused_idx;
                     let (card_rect, card_resp) =
                         ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::hover());
+                    if is_focused && should_scroll {
+                        ui.scroll_to_rect(card_rect.expand(24.0), Some(egui::Align::Center));
+                        self.menu_nav.scroll_to_focused = false;
+                    }
                     let pointer_in_card = ui.rect_contains_pointer(card_rect);
                     let border_col = if pointer_in_card {
                         RAY_CYAN.gamma_multiply(0.65)
@@ -1438,6 +1947,9 @@ impl RayApp {
                         Stroke::new(1.0_f32, border_col),
                         StrokeKind::Inside,
                     );
+                    if is_focused {
+                        theme::paint_focus_ring(p, card_rect, 14);
+                    }
 
                     // 1. Fixed 16:9 cover artwork (aspect-fill center-crop UVs so every banner fills cleanly)
                     let art_rect = egui::Rect::from_min_size(
@@ -1571,6 +2083,7 @@ impl RayApp {
 
         if let Some(g) = launch_game {
             if let Some(cli) = self.mac_client.clone() {
+                self.menu_nav.suppress_until_release = true;
                 self.settings.save();
                 let codec = video_dec::negotiate_codec(
                     &self.settings.preferred_stream_codec,
@@ -1600,7 +2113,19 @@ impl RayApp {
         }
     }
 
-    fn render_carts_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn render_carts_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, nav: MenuNavActions) {
+        if nav.prev_sub {
+            self.cart_tab = step_cart_subtab(self.cart_tab, -1);
+        } else if nav.next_sub {
+            self.cart_tab = step_cart_subtab(self.cart_tab, 1);
+        }
+        if self.cart_tab == CartSubTab::Build && nav.dy != 0 && !self.detected_games.is_empty() {
+            let len = self.detected_games.len();
+            let next = (self.selected_game_idx as isize + nav.dy as isize).clamp(0, len as isize - 1) as usize;
+            if next != self.selected_game_idx {
+                self.select_game(next);
+            }
+        }
         // Support drag-and-drop onto Virtual Carts window
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -2272,7 +2797,14 @@ impl RayApp {
         }
     }
 
-    fn render_server_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn render_server_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, nav: MenuNavActions) {
+        let mut toggle_server_nav = nav.confirm;
+        if nav.action_y {
+            if let Some(srv) = self.server_handle.as_mut() {
+                srv.refresh_catalog();
+                self.status_info = Some("Rescanned Virtual Carts folder.".to_string());
+            }
+        }
         theme::section_card(ui, Some("BEAM LINK LAN SERVER CONFIGURATION"), |ui| {
             theme::setting_row(
                 ui,
@@ -2294,15 +2826,16 @@ impl RayApp {
 
             if self.server_handle.is_none() {
                 ui.add_space(10.0);
-                if theme::primary_button(
+                let start_clicked = theme::primary_button(
                     ui,
                     "Start Beam Link Server",
                     RAY_CYAN,
                     Some(NavIcon::Server),
                     Vec2::new(196.0, 34.0),
                 )
-                .clicked()
-                {
+                .clicked();
+                if start_clicked || toggle_server_nav {
+                    toggle_server_nav = false;
                     let dir = PathBuf::from(self.server_dir.trim());
                     let port = self.server_port.parse::<u16>().unwrap_or(4818);
                     match beam_server::start_server(dir, port) {
@@ -2313,7 +2846,7 @@ impl RayApp {
             }
         });
 
-        let mut stop_srv = false;
+        let mut stop_srv = toggle_server_nav && self.server_handle.is_some();
         let mut copied_msg: Option<&'static str> = None;
         if let Some(srv) = self.server_handle.as_mut() {
             ui.add_space(14.0);
@@ -2381,7 +2914,52 @@ impl RayApp {
         }
     }
 
-    fn render_social_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn render_social_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, nav: MenuNavActions) {
+        if nav.dy != 0 && !self.social.state.friends.is_empty() {
+            let friends = &self.social.state.friends;
+            let cur = self
+                .selected_friend_code
+                .as_deref()
+                .and_then(|c| friends.iter().position(|f| f.friend_code.eq_ignore_ascii_case(c)))
+                .unwrap_or(0) as isize;
+            let next = (cur + nav.dy as isize).clamp(0, friends.len() as isize - 1) as usize;
+            self.selected_friend_code = Some(friends[next].friend_code.clone());
+        }
+        if nav.action_y {
+            let mut soc = self.social.clone();
+            let name = self.profile.name.clone();
+            let tx = self.tx.clone();
+            let ctx_c = ctx.clone();
+            self.social_op_gen = self.social_op_gen.wrapping_add(1);
+            let gen = self.social_op_gen;
+            self.busy_label = Some("Syncing with relay…".to_string());
+            self.busy_frac = 0.0;
+            thread::spawn(move || {
+                let res = soc
+                    .refresh_from_relay(&name)
+                    .map(|m| (soc.state, Some(m), false, false))
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(WorkerMsg::SocialOpDone(gen, res));
+                ctx_c.request_repaint();
+            });
+        }
+        if nav.action_x {
+            if let Some(cli) = self.mac_client.clone() {
+                let mac_name = cli.config.mac_name.clone();
+                let tx = self.tx.clone();
+                let ctx_c = ctx.clone();
+                self.busy_label = Some("Syncing profile from paired Mac…".to_string());
+                self.busy_frac = 0.0;
+                thread::spawn(move || {
+                    let res = cli
+                        .pull_social_sync()
+                        .map(|sync| (mac_name, sync))
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(WorkerMsg::MacSocialSyncDone(res));
+                    ctx_c.request_repaint();
+                });
+            }
+        }
         let my_id = self.social.identity(&self.profile.name).ok();
 
         theme::section_card(ui, Some("NX18 PLAYER IDENTITY"), |ui| {
@@ -2669,29 +3247,137 @@ impl RayApp {
         });
     }
 
-    fn render_settings_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        theme::section_card(ui, Some("KEYS & VIRTUAL CART DEFAULTS"), |ui| {
-            theme::setting_row(
-                ui,
-                "prod.keys File",
-                "Used locally to decrypt NSP/XCI packages (key contents are never logged or sent)",
-                |ui| {
-                    if theme::secondary_button(ui, "Choose prod.keys…").clicked() {
-                        if let Some(p) = rfd::FileDialog::new().add_filter("Keys", &["keys"]).pick_file() {
-                            self.settings.prod_keys_path = Some(p.to_string_lossy().into_owned());
-                            self.settings.save();
-                        }
-                    }
-                    if self.settings.valid_keys_path().is_some() {
-                        theme::status_pill(ui, "Configured", STATUS_GREEN, true);
+    fn render_settings_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, nav: MenuNavActions) {
+        if nav.dy != 0 {
+            let cur = self.menu_nav.selected_settings_row as isize;
+            let next = (cur + nav.dy as isize).clamp(0, (SETTINGS_NAV_ROW_COUNT - 1) as isize) as usize;
+            self.menu_nav.selected_settings_row = next;
+        }
+        let focus_visible = self.menu_nav.focus_visible();
+        let frow = self.menu_nav.selected_settings_row;
+        let should_scroll = self.menu_nav.scroll_to_focused;
+        let mut copy_report_now = false;
+        let mut pick_keys_now = false;
+
+        if nav.confirm || nav.dx != 0 {
+            match frow {
+                0 => {
+                    let delta = if nav.dx != 0 { nav.dx } else { 1 };
+                    self.cycle_ui_scale(delta);
+                }
+                1 => {
+                    self.settings.stream_hdr = !self.settings.stream_hdr;
+                    self.settings.save();
+                }
+                2 => {
+                    self.settings.stream_mute_mac_audio = !self.settings.stream_mute_mac_audio;
+                    self.settings.save();
+                }
+                3 => {
+                    self.settings.default_playable_mode = !self.settings.default_playable_mode;
+                    self.build_mode = if self.settings.default_playable_mode {
+                        BuildMode::PlayableCodeAndData
                     } else {
-                        theme::status_pill(ui, "Not Set", STATUS_AMBER, true);
+                        BuildMode::DataOnly
+                    };
+                    self.settings.save();
+                }
+                4 => {
+                    self.settings.default_compress_zstd = !self.settings.default_compress_zstd;
+                    self.compress_zstd = self.settings.default_compress_zstd;
+                    self.settings.save();
+                }
+                5 if nav.confirm => pick_keys_now = true,
+                6 if nav.confirm => copy_report_now = true,
+                _ => {}
+            }
+        }
+
+        theme::section_card(ui, Some("DISPLAY & UI SCALE"), |ui| {
+            let mut preset_idx = self.ui_scale_preset_index();
+            let preset_labels: Vec<(usize, &str)> = UI_SCALE_PRESETS
+                .iter()
+                .enumerate()
+                .map(|(i, (_, lbl))| (i, *lbl))
+                .collect();
+            let r = theme::setting_row_focused(
+                ui,
+                focus_visible && frow == 0,
+                "UI Scale",
+                "Auto fits SteamOS / handheld screens (Gamescope HiDPI) without clipping or overlap.",
+                |ui| {
+                    if theme::segmented_pills(ui, "ray_ui_scale_pills", &mut preset_idx, &preset_labels) {
+                        self.settings.ui_scale = UI_SCALE_PRESETS[preset_idx].0;
+                        self.settings.save();
                     }
                 },
             );
+            if focus_visible && frow == 0 && should_scroll {
+                ui.scroll_to_rect(r.expand(20.0), Some(egui::Align::Center));
+                self.menu_nav.scroll_to_focused = false;
+            }
+        });
+
+        ui.add_space(14.0);
+        theme::section_card(ui, Some("BEAM STREAM & VIDEO DECODER"), |ui| {
+            let dec_sub = if let Some(p) = video_dec::resolve_ffmpeg_path() {
+                format!("Resolved: {}", p.display())
+            } else {
+                "Install FFmpeg (e.g. via WinGet) to unlock HEVC 10-bit & AV1".to_string()
+            };
+            theme::setting_row(ui, "Video Decoder Backend", &dec_sub, |ui| {
+                if self.has_ffmpeg {
+                    theme::status_pill(ui, "FFmpeg · HEVC 10-bit / AV1", RAY_CYAN, true);
+                } else {
+                    theme::status_pill(ui, "Built-in OpenH264", STATUS_AMBER, true);
+                }
+            });
+            theme::card_divider(ui);
+            let r1 = theme::setting_row_focused(
+                ui,
+                focus_visible && frow == 1,
+                "HDR10 Streaming",
+                "Stream in 10-bit HDR10 (BT.2020 PQ) when using HEVC/AV1. Leave off for SDR displays.",
+                |ui| {
+                    if theme::ios_toggle(ui, &mut self.settings.stream_hdr).changed() {
+                        self.settings.save();
+                    }
+                },
+            );
+            if focus_visible && frow == 1 && should_scroll {
+                ui.scroll_to_rect(r1.expand(20.0), Some(egui::Align::Center));
+                self.menu_nav.scroll_to_focused = false;
+            }
+            theme::card_divider(ui);
+            let r2 = theme::setting_row_focused(
+                ui,
+                focus_visible && frow == 2,
+                "Mute Mac Speakers While Streaming",
+                "Routes stereo game audio exclusively to this desktop client",
+                |ui| {
+                    if theme::ios_toggle(ui, &mut self.settings.stream_mute_mac_audio).changed() {
+                        self.settings.save();
+                    }
+                },
+            );
+            if focus_visible && frow == 2 && should_scroll {
+                ui.scroll_to_rect(r2.expand(20.0), Some(egui::Align::Center));
+                self.menu_nav.scroll_to_focused = false;
+            }
             theme::card_divider(ui);
             theme::setting_row(
                 ui,
+                "In-Stream HUD Bar",
+                "Hidden during gameplay — double-click/tap the top edge, press Esc, or press L3 + R3 (or − and +) on your controller to show or hide.",
+                |_ui| {},
+            );
+        });
+
+        ui.add_space(14.0);
+        theme::section_card(ui, Some("KEYS & VIRTUAL CART DEFAULTS"), |ui| {
+            let r3 = theme::setting_row_focused(
+                ui,
+                focus_visible && frow == 3,
                 "Default Build Mode",
                 "Applied automatically when launching NX18 Ray",
                 |ui| {
@@ -2710,9 +3396,14 @@ impl RayApp {
                     }
                 },
             );
+            if focus_visible && frow == 3 && should_scroll {
+                ui.scroll_to_rect(r3.expand(20.0), Some(egui::Align::Center));
+                self.menu_nav.scroll_to_focused = false;
+            }
             theme::card_divider(ui);
-            theme::setting_row(
+            let r4 = theme::setting_row_focused(
                 ui,
+                focus_visible && frow == 4,
                 "Default Zstd Compression",
                 "Enable Zstd archive compression by default for new Virtual Cart builds",
                 |ui| {
@@ -2722,52 +3413,38 @@ impl RayApp {
                     }
                 },
             );
-        });
-
-        ui.add_space(14.0);
-        theme::section_card(ui, Some("BEAM STREAM & VIDEO DECODER"), |ui| {
-            let dec_sub = if let Some(p) = video_dec::resolve_ffmpeg_path() {
-                format!("Resolved: {}", p.display())
-            } else {
-                "Install FFmpeg (e.g. via WinGet) to unlock HEVC 10-bit & AV1".to_string()
-            };
-            theme::setting_row(ui, "Video Decoder Backend", &dec_sub, |ui| {
-                if self.has_ffmpeg {
-                    theme::status_pill(ui, "FFmpeg · HEVC 10-bit / AV1", RAY_CYAN, true);
-                } else {
-                    theme::status_pill(ui, "Built-in OpenH264", STATUS_AMBER, true);
-                }
-            });
+            if focus_visible && frow == 4 && should_scroll {
+                ui.scroll_to_rect(r4.expand(20.0), Some(egui::Align::Center));
+                self.menu_nav.scroll_to_focused = false;
+            }
             theme::card_divider(ui);
-            theme::setting_row(
+            let r5 = theme::setting_row_focused(
                 ui,
-                "HDR10 Streaming",
-                "Stream in 10-bit HDR10 (BT.2020 PQ) when using HEVC/AV1. Leave off for SDR displays.",
+                focus_visible && frow == 5,
+                "prod.keys File",
+                "Used locally to decrypt NSP/XCI packages (key contents are never logged or sent)",
                 |ui| {
-                    if theme::ios_toggle(ui, &mut self.settings.stream_hdr).changed() {
-                        self.settings.save();
+                    if theme::secondary_button(ui, "Choose prod.keys…").clicked() {
+                        pick_keys_now = true;
+                    }
+                    if self.settings.valid_keys_path().is_some() {
+                        theme::status_pill(ui, "Configured", STATUS_GREEN, true);
+                    } else {
+                        theme::status_pill(ui, "Not Set", STATUS_AMBER, true);
                     }
                 },
             );
-            theme::card_divider(ui);
-            theme::setting_row(
-                ui,
-                "Mute Mac Speakers While Streaming",
-                "Routes stereo game audio exclusively to this desktop client",
-                |ui| {
-                    if theme::ios_toggle(ui, &mut self.settings.stream_mute_mac_audio).changed() {
-                        self.settings.save();
-                    }
-                },
-            );
-            theme::card_divider(ui);
-            theme::setting_row(
-                ui,
-                "In-Stream HUD Bar",
-                "Hidden during gameplay — double-click/tap the top edge, press Esc, or press L3 + R3 (or − and +) on your controller to show or hide.",
-                |_ui| {},
-            );
+            if focus_visible && frow == 5 && should_scroll {
+                ui.scroll_to_rect(r5.expand(20.0), Some(egui::Align::Center));
+                self.menu_nav.scroll_to_focused = false;
+            }
         });
+        if pick_keys_now {
+            if let Some(p) = rfd::FileDialog::new().add_filter("Keys", &["keys"]).pick_file() {
+                self.settings.prod_keys_path = Some(p.to_string_lossy().into_owned());
+                self.settings.save();
+            }
+        }
 
         ui.add_space(14.0);
         theme::section_card(ui, Some("SOCIAL RELAY & DIAGNOSTICS"), |ui| {
@@ -2791,7 +3468,7 @@ impl RayApp {
                             }
                         }
                     }
-                    ui.add(egui::TextEdit::singleline(&mut self.settings.social_relay_url).desired_width(300.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.settings.social_relay_url).desired_width(260.0));
                 },
             );
             theme::card_divider(ui);
@@ -2803,40 +3480,48 @@ impl RayApp {
                 }
             });
             theme::card_divider(ui);
-            theme::setting_row(
+            let r6 = theme::setting_row_focused(
                 ui,
+                focus_visible && frow == 6,
                 "Discord Tester Report",
                 "Copies a sanitized environment & error summary (redacts paths, IPs, and tokens)",
                 |ui| {
                     if theme::primary_button(ui, "Copy Report", RAY_CYAN, None, Vec2::new(118.0, 30.0)).clicked() {
-                        let platform = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
-                        let codec_summary = format!(
-                            "{} (preferred: {})",
-                            if self.has_ffmpeg { "FFmpeg (HEVC 10-bit/AV1/H.264)" } else { "OpenH264 (H.264)" },
-                            self.settings.preferred_stream_codec
-                        );
-                        let mut notes = format!("chain={DMSH_CHAIN}");
-                        if let Some(cli) = &self.mac_client {
-                            notes.push_str(&format!(", paired={}", cli.config.mac_name));
-                        }
-                        let log_tail = self
-                            .status_error
-                            .as_deref()
-                            .or(self.status_info.as_deref())
-                            .unwrap_or("No recent errors.");
-                        let report = tester_report::build_discord_report(
-                            &platform,
-                            env!("CARGO_PKG_VERSION"),
-                            &codec_summary,
-                            &notes,
-                            log_tail,
-                        );
-                        ctx.copy_text(report);
-                        self.status_info = Some("Copied sanitized Discord tester report to clipboard.".to_string());
+                        copy_report_now = true;
                     }
                 },
             );
+            if focus_visible && frow == 6 && should_scroll {
+                ui.scroll_to_rect(r6.expand(20.0), Some(egui::Align::Center));
+                self.menu_nav.scroll_to_focused = false;
+            }
         });
+        if copy_report_now {
+            let platform = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+            let codec_summary = format!(
+                "{} (preferred: {})",
+                if self.has_ffmpeg { "FFmpeg (HEVC 10-bit/AV1/H.264)" } else { "OpenH264 (H.264)" },
+                self.settings.preferred_stream_codec
+            );
+            let mut notes = format!("chain={DMSH_CHAIN}");
+            if let Some(cli) = &self.mac_client {
+                notes.push_str(&format!(", paired={}", cli.config.mac_name));
+            }
+            let log_tail = self
+                .status_error
+                .as_deref()
+                .or(self.status_info.as_deref())
+                .unwrap_or("No recent errors.");
+            let report = tester_report::build_discord_report(
+                &platform,
+                env!("CARGO_PKG_VERSION"),
+                &codec_summary,
+                &notes,
+                log_tail,
+            );
+            ctx.copy_text(report);
+            self.status_info = Some("Copied sanitized Discord tester report to clipboard.".to_string());
+        }
 
         ui.add_space(10.0);
         ui.label(
@@ -2849,17 +3534,24 @@ impl RayApp {
     }
 
     fn render_sidebar(&mut self, ctx: &egui::Context) {
+        let sr = ctx.screen_rect();
+        let compact = sr.width() < 960.0 || sr.height() < 690.0;
+        let sb_width = if compact { 204.0 } else { 236.0 };
+        let sb_pad_x: i8 = if compact { 12 } else { 14 };
+        let sb_pad_y: i8 = if compact { 10 } else { 14 };
+        let nav_h = if compact { 41.0 } else { 48.0 };
+
         egui::SidePanel::left("ray_sidebar")
-            .exact_width(244.0)
+            .exact_width(sb_width)
             .resizable(false)
             .frame(
                 egui::Frame::NONE
                     .fill(BG_SIDEBAR)
-                    .inner_margin(Margin::symmetric(14, 14)),
+                    .inner_margin(Margin::symmetric(sb_pad_x, sb_pad_y)),
             )
             .show(ctx, |ui| {
                 // Draw subtle 1 px right divider along the sidebar edge
-                let panel_rect = ui.max_rect().expand2(Vec2::new(14.0, 14.0));
+                let panel_rect = ui.max_rect().expand2(Vec2::new(sb_pad_x as f32, sb_pad_y as f32));
                 ui.painter().line_segment(
                     [
                         egui::pos2(panel_rect.right(), panel_rect.top()),
@@ -2870,112 +3562,125 @@ impl RayApp {
 
                 // Brand header using the actual transparent Ray emblem + NX [18] / RAY logo graphic
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.spacing_mut().item_spacing.x = if compact { 8.0 } else { 10.0 };
                     if let Some(tex) = &self.emblem_tex {
-                        ui.image((tex.id(), Vec2::splat(44.0)));
+                        ui.image((tex.id(), Vec2::splat(if compact { 36.0 } else { 44.0 })));
                     }
                     if let Some(title_tex) = &self.title_logo_tex {
-                        ui.image((title_tex.id(), Vec2::new(116.0, 63.0)));
+                        let sz = if compact { Vec2::new(96.0, 52.0) } else { Vec2::new(116.0, 63.0) };
+                        ui.image((title_tex.id(), sz));
                     }
                 });
 
-                ui.add_space(10.0);
-                theme::sidebar_group_label(ui, "STREAMING");
-                let stream_sub = match &self.mac_client {
-                    Some(cli) => cli.config.mac_name.clone(),
-                    None => "Pair Mac or join party".to_string(),
-                };
-                let stream_badge = self.mac_client.as_ref().map(|cli| {
-                    if cli.using_remote.load(std::sync::atomic::Ordering::Relaxed) {
-                        "WAN"
-                    } else {
-                        "LAN"
-                    }
-                });
-                if theme::sidebar_nav_item(
-                    ui,
-                    self.tab == ActiveTab::Stream,
-                    RAY_CYAN,
-                    NavIcon::Stream,
-                    "Beam Stream",
-                    &stream_sub,
-                    stream_badge,
-                )
-                .clicked()
-                {
-                    self.tab = ActiveTab::Stream;
-                }
+                ui.add_space(if compact { 6.0 } else { 10.0 });
+                let nav_max_h = (ui.available_height() - 84.0).max(120.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("ray_sidebar_nav")
+                    .max_height(nav_max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        theme::sidebar_group_label(ui, "STREAMING");
+                        let stream_sub = match &self.mac_client {
+                            Some(cli) => cli.config.mac_name.clone(),
+                            None => "Pair Mac or join party".to_string(),
+                        };
+                        let stream_badge = self.mac_client.as_ref().map(|cli| {
+                            if cli.using_remote.load(std::sync::atomic::Ordering::Relaxed) {
+                                "WAN"
+                            } else {
+                                "LAN"
+                            }
+                        });
+                        if theme::sidebar_nav_item_sized(
+                            ui,
+                            self.tab == ActiveTab::Stream,
+                            RAY_CYAN,
+                            NavIcon::Stream,
+                            "Beam Stream",
+                            &stream_sub,
+                            stream_badge,
+                            nav_h,
+                        )
+                        .clicked()
+                        {
+                            self.tab = ActiveTab::Stream;
+                        }
 
-                theme::sidebar_group_label(ui, "VIRTUAL CARTS");
-                let queue_badge = (!self.queue.is_empty()).then(|| self.queue.len().to_string());
-                if theme::sidebar_nav_item(
-                    ui,
-                    self.tab == ActiveTab::Carts,
-                    RAY_CORAL,
-                    NavIcon::Carts,
-                    "Virtual Carts",
-                    "Build, enrich & verify .nx",
-                    queue_badge.as_deref(),
-                )
-                .clicked()
-                {
-                    self.tab = ActiveTab::Carts;
-                }
-                let srv_sub = if let Some(srv) = &self.server_handle {
-                    format!("Port {} · {} cart(s)", srv.port, srv.game_count())
-                } else {
-                    "LAN Beam Link host".to_string()
-                };
-                let srv_badge = self.server_handle.is_some().then_some("LIVE");
-                if theme::sidebar_nav_item(
-                    ui,
-                    self.tab == ActiveTab::Server,
-                    RAY_CYAN,
-                    NavIcon::Server,
-                    "Cart Server",
-                    &srv_sub,
-                    srv_badge,
-                )
-                .clicked()
-                {
-                    self.tab = ActiveTab::Server;
-                }
+                        theme::sidebar_group_label(ui, "VIRTUAL CARTS");
+                        let queue_badge = (!self.queue.is_empty()).then(|| self.queue.len().to_string());
+                        if theme::sidebar_nav_item_sized(
+                            ui,
+                            self.tab == ActiveTab::Carts,
+                            RAY_CORAL,
+                            NavIcon::Carts,
+                            "Virtual Carts",
+                            "Build, enrich & verify .nx",
+                            queue_badge.as_deref(),
+                            nav_h,
+                        )
+                        .clicked()
+                        {
+                            self.tab = ActiveTab::Carts;
+                        }
+                        let srv_sub = if let Some(srv) = &self.server_handle {
+                            format!("Port {} · {} cart(s)", srv.port, srv.game_count())
+                        } else {
+                            "LAN Beam Link host".to_string()
+                        };
+                        let srv_badge = self.server_handle.is_some().then_some("LIVE");
+                        if theme::sidebar_nav_item_sized(
+                            ui,
+                            self.tab == ActiveTab::Server,
+                            RAY_CYAN,
+                            NavIcon::Server,
+                            "Cart Server",
+                            &srv_sub,
+                            srv_badge,
+                            nav_h,
+                        )
+                        .clicked()
+                        {
+                            self.tab = ActiveTab::Server;
+                        }
 
-                theme::sidebar_group_label(ui, "COMMUNITY & SYSTEM");
-                let pending_reqs = self
-                    .social
-                    .state
-                    .friends
-                    .iter()
-                    .filter(|f| f.state == FriendState::PendingIncoming)
-                    .count();
-                let social_badge = (pending_reqs > 0).then(|| pending_reqs.to_string());
-                if theme::sidebar_nav_item(
-                    ui,
-                    self.tab == ActiveTab::Social,
-                    RAY_CYAN,
-                    NavIcon::Friends,
-                    "Friends & Profile",
-                    "Identity & E2EE chat",
-                    social_badge.as_deref(),
-                )
-                .clicked()
-                {
-                    self.tab = ActiveTab::Social;
-                }
-                if theme::sidebar_nav_item(
-                    ui,
-                    self.tab == ActiveTab::Settings,
-                    RAY_CORAL,
-                    NavIcon::Settings,
-                    "Settings",
-                    "Keys, decoder & relay",
-                    None,
-                )
-                .clicked()
-                {
-                    self.tab = ActiveTab::Settings;
-                }
+                        theme::sidebar_group_label(ui, "COMMUNITY & SYSTEM");
+                        let pending_reqs = self
+                            .social
+                            .state
+                            .friends
+                            .iter()
+                            .filter(|f| f.state == FriendState::PendingIncoming)
+                            .count();
+                        let social_badge = (pending_reqs > 0).then(|| pending_reqs.to_string());
+                        if theme::sidebar_nav_item_sized(
+                            ui,
+                            self.tab == ActiveTab::Social,
+                            RAY_CYAN,
+                            NavIcon::Friends,
+                            "Friends & Profile",
+                            "Identity & E2EE chat",
+                            social_badge.as_deref(),
+                            nav_h,
+                        )
+                        .clicked()
+                        {
+                            self.tab = ActiveTab::Social;
+                        }
+                        if theme::sidebar_nav_item_sized(
+                            ui,
+                            self.tab == ActiveTab::Settings,
+                            RAY_CORAL,
+                            NavIcon::Settings,
+                            "Settings",
+                            "Keys, decoder & relay",
+                            None,
+                            nav_h,
+                        )
+                        .clicked()
+                        {
+                            self.tab = ActiveTab::Settings;
+                        }
+                    });
 
                 // Bottom pinned profile & decoder status footer
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
@@ -3249,11 +3954,40 @@ impl eframe::App for RayApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.apply_responsive_zoom(ctx);
         self.poll_messages(ctx);
 
         if self.active_stream.is_some() {
             self.render_stream_player(ctx);
             return;
+        }
+
+        let nav = self.poll_menu_nav(ctx);
+        if nav.prev_tab {
+            self.tab = step_tab(self.tab, -1);
+            self.menu_nav.scroll_to_focused = true;
+        } else if nav.next_tab {
+            self.tab = step_tab(self.tab, 1);
+            self.menu_nav.scroll_to_focused = true;
+        }
+        if nav.back {
+            if self.status_error.is_some() {
+                self.status_error = None;
+            } else if self.status_info.is_some() {
+                self.status_info = None;
+            } else if self.tab == ActiveTab::Stream && self.show_gameshare_drawer {
+                self.show_gameshare_drawer = false;
+            } else if self.tab != ActiveTab::Stream {
+                self.tab = ActiveTab::Stream;
+                self.menu_nav.scroll_to_focused = true;
+            }
+        }
+
+        // Keep eframe awake so SteamOS / Linux handhelds continuously poll physical gamepads.
+        if self.menu_nav.gamepad_connected {
+            ctx.request_repaint_after(Duration::from_millis(24));
+        } else if self.gilrs.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
         // Paint continuous soft ambient twilight + cyan/coral gradient behind all frosted panels.
@@ -3262,6 +3996,76 @@ impl eframe::App for RayApp {
 
         self.render_sidebar(ctx);
         self.render_detail_header_bar(ctx);
+
+        if self.menu_nav.focus_visible() {
+            let tab = self.tab;
+            let has_mac = self.mac_client.is_some();
+            let srv_running = self.server_handle.is_some();
+            egui::TopBottomPanel::bottom("ray_controller_hints")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(BG_HEADER)
+                        .inner_margin(Margin::symmetric(16, 7)),
+                )
+                .show(ctx, |ui| {
+                    let rect = ui.max_rect().expand2(Vec2::new(16.0, 7.0));
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(rect.left(), rect.top()),
+                            egui::pos2(rect.right(), rect.top()),
+                        ],
+                        Stroke::new(1.0_f32, BORDER_SUBTLE),
+                    );
+                    let hints: &[(&str, &str)] = match tab {
+                        ActiveTab::Stream if has_mac => &[
+                            ("D-Pad / Stick", "Select"),
+                            ("A", "Play Stream"),
+                            ("Y", "Refresh"),
+                            ("X", "Party"),
+                            ("LB / RB", "Tabs"),
+                            ("B", "Back"),
+                        ],
+                        ActiveTab::Stream => &[("LB / RB", "Tabs"), ("B", "Back")],
+                        ActiveTab::Carts => &[
+                            ("D-Pad", "Game"),
+                            ("LT / RT", "Sub-Tab"),
+                            ("LB / RB", "Tabs"),
+                            ("B", "Stream"),
+                        ],
+                        ActiveTab::Server if srv_running => &[
+                            ("A", "Stop Server"),
+                            ("Y", "Rescan"),
+                            ("LB / RB", "Tabs"),
+                            ("B", "Stream"),
+                        ],
+                        ActiveTab::Server => &[
+                            ("A", "Start Server"),
+                            ("LB / RB", "Tabs"),
+                            ("B", "Stream"),
+                        ],
+                        ActiveTab::Social if has_mac => &[
+                            ("D-Pad", "Friends"),
+                            ("Y", "Refresh Relay"),
+                            ("X", "Sync Mac"),
+                            ("LB / RB", "Tabs"),
+                            ("B", "Stream"),
+                        ],
+                        ActiveTab::Social => &[
+                            ("D-Pad", "Friends"),
+                            ("Y", "Refresh Relay"),
+                            ("LB / RB", "Tabs"),
+                            ("B", "Stream"),
+                        ],
+                        ActiveTab::Settings => &[
+                            ("D-Pad", "Navigate"),
+                            ("A / ◀▶", "Toggle / Scale"),
+                            ("LB / RB", "Tabs"),
+                            ("B", "Stream"),
+                        ],
+                    };
+                    theme::controller_hint_bar(ui, hints);
+                });
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT).inner_margin(Margin::same(20)))
@@ -3385,11 +4189,11 @@ impl eframe::App for RayApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.tab {
-                        ActiveTab::Stream => self.render_stream_tab(ui, ctx),
-                        ActiveTab::Carts => self.render_carts_tab(ui, ctx),
-                        ActiveTab::Server => self.render_server_tab(ui, ctx),
-                        ActiveTab::Social => self.render_social_tab(ui, ctx),
-                        ActiveTab::Settings => self.render_settings_tab(ui, ctx),
+                        ActiveTab::Stream => self.render_stream_tab(ui, ctx, nav),
+                        ActiveTab::Carts => self.render_carts_tab(ui, ctx, nav),
+                        ActiveTab::Server => self.render_server_tab(ui, ctx, nav),
+                        ActiveTab::Social => self.render_social_tab(ui, ctx, nav),
+                        ActiveTab::Settings => self.render_settings_tab(ui, ctx, nav),
                     });
             });
     }
@@ -3481,7 +4285,7 @@ pub fn run_gui(initial_target: Option<String>) -> anyhow::Result<()> {
         .with_app_id("org.nx18.ray")
         .with_title("NX18 Ray")
         .with_inner_size([1180.0, 760.0])
-        .with_min_inner_size([900.0, 600.0]);
+        .with_min_inner_size([640.0, 400.0]);
     if let Some(icon) = load_window_icon() {
         vp = vp.with_icon(icon);
     }
@@ -3495,4 +4299,55 @@ pub fn run_gui(initial_target: Option<String>) -> anyhow::Result<()> {
         Box::new(move |cc| Ok(Box::new(RayApp::new(cc, initial_target)))),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_target_zoom_handheld_auto() {
+        // Legion Go S Gamescope 1920x1200 @ 3x => 640x400 logical
+        let z_go = compute_target_zoom(640.0, 400.0, 0.0);
+        assert!((z_go - (640.0 / 1080.0)).abs() < 0.01, "z_go={z_go}");
+        assert!((640.0 / z_go - 1080.0).abs() < 1.0);
+        assert!((400.0 / z_go - 675.0).abs() < 1.0);
+
+        // Steam Deck 1280x800 @ 1.5x => 853x533 logical
+        let z_deck = compute_target_zoom(853.0, 533.0, 0.0);
+        assert!((z_deck - (533.0 / 675.0)).abs() < 0.01, "z_deck={z_deck}");
+
+        // Steam Deck 1280x800 @ 1.0x and Desktop 1920x1080 => 1.0
+        assert_eq!(compute_target_zoom(1280.0, 800.0, 0.0), 1.0);
+        assert_eq!(compute_target_zoom(1920.0, 1080.0, 0.0), 1.0);
+
+        // Guard zero/transient startup frames
+        assert_eq!(compute_target_zoom(0.0, 0.0, 0.0), 1.0);
+    }
+
+    #[test]
+    fn compute_target_zoom_manual_override_clamped() {
+        assert!((compute_target_zoom(640.0, 400.0, 0.2) - 0.55).abs() < 0.001);
+        assert!((compute_target_zoom(640.0, 400.0, 0.85) - 0.85).abs() < 0.001);
+        assert!((compute_target_zoom(1920.0, 1080.0, 2.5) - 1.50).abs() < 0.001);
+    }
+
+    #[test]
+    fn step_grid_index_2d_and_bounds() {
+        assert_eq!(step_grid_index(0, 0, 3, 1, 0), 0);
+        assert_eq!(step_grid_index(0, 5, 3, 1, 0), 1);
+        assert_eq!(step_grid_index(0, 5, 3, -1, 0), 0);
+        assert_eq!(step_grid_index(0, 5, 3, 0, 1), 3);
+        assert_eq!(step_grid_index(2, 5, 3, 0, 1), 4); // clamps to last item on partial row
+        assert_eq!(step_grid_index(4, 5, 3, 0, -1), 1);
+        assert_eq!(step_grid_index(1, 5, 3, 0, -1), 0);
+    }
+
+    #[test]
+    fn step_tab_wraps_both_directions() {
+        assert_eq!(step_tab(ActiveTab::Stream, -1), ActiveTab::Settings);
+        assert_eq!(step_tab(ActiveTab::Settings, 1), ActiveTab::Stream);
+        assert_eq!(step_tab(ActiveTab::Stream, 1), ActiveTab::Carts);
+        assert_eq!(step_tab(ActiveTab::Carts, -1), ActiveTab::Stream);
+    }
 }

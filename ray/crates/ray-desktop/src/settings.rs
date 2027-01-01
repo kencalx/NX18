@@ -33,6 +33,8 @@ pub struct RaySettings {
     pub stream_mute_mac_audio: bool,
     #[serde(default = "default_post_fx")]
     pub stream_post_fx: String,
+    #[serde(default)]
+    pub ui_scale: f32,
 }
 
 fn default_true() -> bool { true }
@@ -57,6 +59,7 @@ impl Default for RaySettings {
             stream_hdr: false,
             stream_mute_mac_audio: true,
             stream_post_fx: default_post_fx(),
+            ui_scale: 0.0,
         }
     }
 }
