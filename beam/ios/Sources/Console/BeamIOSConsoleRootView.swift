@@ -177,7 +177,6 @@ struct BeamIOSConsoleRootView: View {
     @State private var showOverviewGrid: Bool = false
     @State private var pendingOverviewSheet: PendingModalPresentation?
     @State private var pendingQuickHubSheet: PendingModalPresentation?
-    @State private var pendingCartFolderOpenImport: Bool = false
     @State private var showBuildImportSheet: Bool = false
     @State private var showStreamSheet: Bool = false
     @State private var importInitialMode: ConsoleAddCartMode? = nil
@@ -195,8 +194,6 @@ struct BeamIOSConsoleRootView: View {
     @State private var appearance: NX18Appearance = NX18Appearance.current
     @State private var crashNotice: BeamDiagnosticsExporter.CrashNotice?
     @State private var crashDiagShareURL: URL?
-    @State private var showOnboardingCloudPicker: Bool = false
-    @State private var showOnboardingCartFolderPicker: Bool = false
     @State private var onboardingSkipSteps: Bool = false
     @State private var isTVConnected: Bool = false
     @State private var tvDisplaySummary: String = ""
@@ -712,33 +709,6 @@ struct BeamIOSConsoleRootView: View {
                 get: { crashDiagShareURL != nil },
                 set: { if !$0 { crashDiagShareURL = nil } }
             ), content: crashDiagShareSheetContent)
-        .sheet(isPresented: $showOnboardingCloudPicker) {
-            ConsoleFolderPicker { url in
-                showOnboardingCloudPicker = false
-                if dm_store_nx18_folder(url) {
-                    dm_set_nx18_cloud_shared(true)
-                    profile.lookAtFolder()
-                    profile.refreshFolderState()
-                }
-            } onCancel: {
-                showOnboardingCloudPicker = false
-            }
-        }
-        .sheet(isPresented: $showOnboardingCartFolderPicker, onDismiss: {
-            if pendingCartFolderOpenImport {
-                pendingCartFolderOpenImport = false
-                showBuildImportSheet = true
-            }
-        }) {
-            ConsoleFolderPicker { url in
-                _ = try? ExternalCartFolderStore.addFolder(url, gamesRoot: library.gamesRootURL)
-                pendingCartFolderOpenImport = true
-                showOnboardingCartFolderPicker = false
-            } onCancel: {
-                pendingCartFolderOpenImport = false
-                showOnboardingCartFolderPicker = false
-            }
-        }
         .confirmationDialog(
             router.pendingActivationGame.map { "Activate \($0.name) to Play" } ?? "Activate Game to Play",
             isPresented: Binding(
@@ -996,7 +966,7 @@ struct BeamIOSConsoleRootView: View {
         guard cartridgeGames.isEmpty
             && !showSettingsSheet && !showFriendsSheet && !showBuildImportSheet
             && !showStreamSheet && !showAlbumSheet && !showQuickHubSheet
-            && !showWelcomeCover && !showOnboardingCloudPicker && !showOnboardingCartFolderPicker
+            && !showWelcomeCover && !NX18IOSDocumentPicker.isPresenting
             && pendingPairPrompt == nil && router.alertMessage == nil else { return }
         let order = emptyFocusOrder
         let cur = order.firstIndex(of: emptyFocusID) ?? 0
@@ -1032,8 +1002,8 @@ struct BeamIOSConsoleRootView: View {
             case "tools.collapsed":
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { emptyToolsExpanded = true }
                 emptyFocusID = emptyToolItems[0].id
-            case "step.cloud": showOnboardingCloudPicker = true
-            case "step.external": showOnboardingCartFolderPicker = true
+            case "step.cloud": presentOnboardingCloudFolderPicker()
+            case "step.external": presentOnboardingCartFolderPicker()
             case "addCart":
                 importInitialMode = nil; importAutoOpenQR = false; showBuildImportSheet = true
             case "pairMac":
@@ -1167,7 +1137,7 @@ struct BeamIOSConsoleRootView: View {
                                 buttonTitle: cloudLinked ? "Connected" : "Connect…",
                                 focused: emptyPadActive && emptyFocusID == "step.cloud"
                             ) {
-                                showOnboardingCloudPicker = true
+                                presentOnboardingCloudFolderPicker()
                             }
 
                             onboardingStepCard(
@@ -1178,7 +1148,7 @@ struct BeamIOSConsoleRootView: View {
                                 buttonTitle: "Attach…",
                                 focused: emptyPadActive && emptyFocusID == "step.external"
                             ) {
-                                showOnboardingCartFolderPicker = true
+                                presentOnboardingCartFolderPicker()
                             }
                         }
                         .frame(maxWidth: 460)
@@ -1724,6 +1694,25 @@ struct BeamIOSConsoleRootView: View {
             OnDeviceBuilder.shared.stageIncomingVirtualCart(url)
         case .pairBeamLink(let host, let port, let code):
             pendingPairPrompt = (host: host, port: port, code: code)
+        }
+    }
+
+    private func presentOnboardingCloudFolderPicker() {
+        NX18IOSDocumentPicker.presentFolder { url in
+            if dm_store_nx18_folder(url) {
+                dm_set_nx18_cloud_shared(true)
+                profile.lookAtFolder()
+                profile.refreshFolderState()
+            }
+        }
+    }
+
+    private func presentOnboardingCartFolderPicker() {
+        NX18IOSDocumentPicker.presentFolder { url in
+            _ = try? ExternalCartFolderStore.addFolder(url, gamesRoot: library.gamesRootURL)
+            NX18IOSDocumentPicker.whenIdle {
+                showBuildImportSheet = true
+            }
         }
     }
 }

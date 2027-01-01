@@ -1327,6 +1327,36 @@ pub fn split_shaders_from_sources(
     out_pairs_path: &Path,
     key_skip: (usize, usize),
 ) -> Result<ShaderSplitResult> {
+    split_shaders_from_sources_with_progress(
+        primary_romfs_images,
+        sibling_romfs_images,
+        nvn2_only_in_siblings,
+        module_images,
+        out_pkg_dir,
+        out_map_path,
+        out_facts_path,
+        out_pairs_path,
+        key_skip,
+        |_, _| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn split_shaders_from_sources_with_progress<F>(
+    primary_romfs_images: &[PathBuf],
+    sibling_romfs_images: &[PathBuf],
+    nvn2_only_in_siblings: bool,
+    module_images: &[(&str, &[u8])],
+    out_pkg_dir: &Path,
+    out_map_path: &Path,
+    out_facts_path: &Path,
+    out_pairs_path: &Path,
+    key_skip: (usize, usize),
+    mut on_progress: F,
+) -> Result<ShaderSplitResult>
+where
+    F: FnMut(&str, f64),
+{
     let mut all_found: Vec<FoundShader> = Vec::new();
 
     // 0. Open RomfsImages and load Pack/ZsDic.pack.zs dictionaries (if present in any image)
@@ -1373,6 +1403,7 @@ pub fn split_shaders_from_sources(
 
     // 1. Scan decompressed ExeFS/main and collected NRO module images in parallel
     let threads = default_threads().min(4); // cap memory concurrency on iOS
+    on_progress("Scanning ExeFS & NRO modules for NVN shaders", 0.05);
     if module_images.len() > 1 {
         let per_mod: Vec<Vec<FoundShader>> = par_map(module_images, threads, |_, (mod_label, img_bytes)| {
             let mut local = Vec::new();
@@ -1388,81 +1419,129 @@ pub fn split_shaders_from_sources(
         }
     }
 
-    // 2. Scan primary RomfsImages (romfs.img + aoc/*.img) in parallel across CPU cores
-    for (tag, img) in &opened_primary {
-        let file_paths = img.file_paths();
+    let primary_lists: Vec<(String, &RomfsImage, Vec<(String, usize)>)> = opened_primary
+        .iter()
+        .map(|(tag, img)| (tag.clone(), img, img.file_paths()))
+        .collect();
+    let sibling_lists: Vec<(String, &RomfsImage, Vec<(String, usize)>)> = opened_sibling
+        .iter()
+        .map(|(tag, img)| (tag.clone(), img, img.file_paths()))
+        .collect();
+    let total_scan_files: usize = primary_lists
+        .iter()
+        .map(|(_, _, l)| l.len())
+        .chain(sibling_lists.iter().map(|(_, _, l)| l.len()))
+        .sum();
+    let mut scanned_files = 0usize;
+    let mut last_scan_emit = std::time::Instant::now();
+
+    // 2. Scan primary RomfsImages (romfs.img + aoc/*.img) in parallel batches across CPU cores
+    for (tag, img, file_paths) in &primary_lists {
         let prefix = if tag == "romfs.img" {
             String::new()
         } else {
             format!("aoc/{tag}:")
         };
-        let per_file: Vec<Vec<FoundShader>> = par_map(&file_paths, threads, |_, (rel, idx)| {
-            let ent = &img.entries[*idx];
-            if ent.size < 16 {
-                return Vec::new();
+        for batch in file_paths.chunks(64) {
+            let per_file: Vec<Vec<FoundShader>> = par_map(batch, threads, |_, (rel, idx)| {
+                let ent = &img.entries[*idx];
+                if ent.size < 16 {
+                    return Vec::new();
+                }
+                if ent.size > MAX_SINGLE_FILE_SCAN {
+                    eprintln!(
+                        "[RED] shader_split_rs: skipping {rel} ({} bytes > scan cap {MAX_SINGLE_FILE_SCAN})",
+                        ent.size
+                    );
+                    return Vec::new();
+                }
+                let Ok(head) = img.read_entry_slice(ent, 0, 16) else {
+                    return Vec::new();
+                };
+                if !may_contain_shaders(rel, &head) {
+                    return Vec::new();
+                }
+                let Ok(bytes) = img.read_entry(ent) else {
+                    return Vec::new();
+                };
+                let mut local = Vec::new();
+                let lbl = if prefix.is_empty() {
+                    format!("/{rel}")
+                } else {
+                    format!("/{prefix}{rel}")
+                };
+                scan_blob(&bytes, &lbl, 0, &zdicts, &mut local);
+                local
+            });
+            for chunk in per_file {
+                all_found.extend(chunk);
             }
-            if ent.size > MAX_SINGLE_FILE_SCAN {
-                eprintln!(
-                    "[RED] shader_split_rs: skipping {rel} ({} bytes > scan cap {MAX_SINGLE_FILE_SCAN})",
-                    ent.size
+            scanned_files += batch.len();
+            if total_scan_files > 0
+                && (last_scan_emit.elapsed() >= std::time::Duration::from_millis(250)
+                    || scanned_files >= total_scan_files)
+            {
+                last_scan_emit = std::time::Instant::now();
+                let f = 0.08 + 0.80 * (scanned_files as f64 / total_scan_files as f64);
+                on_progress(
+                    &format!(
+                        "Scanning RomFS for NVN shaders · {scanned_files} / {total_scan_files} files · {} found",
+                        all_found.len()
+                    ),
+                    f,
                 );
-                return Vec::new();
             }
-            let Ok(head) = img.read_entry_slice(ent, 0, 16) else {
-                return Vec::new();
-            };
-            if !may_contain_shaders(rel, &head) {
-                return Vec::new();
-            }
-            let Ok(bytes) = img.read_entry(ent) else {
-                return Vec::new();
-            };
-            let mut local = Vec::new();
-            let lbl = if prefix.is_empty() {
-                format!("/{rel}")
-            } else {
-                format!("/{prefix}{rel}")
-            };
-            scan_blob(&bytes, &lbl, 0, &zdicts, &mut local);
-            local
-        });
-        for chunk in per_file {
-            all_found.extend(chunk);
         }
     }
 
     // 2b. Scan sibling program RomfsImages (romfs_programs/*.img), optionally filtering to NVN2 only
-    for (tag, img) in &opened_sibling {
-        let file_paths = img.file_paths();
-        let per_file: Vec<Vec<FoundShader>> = par_map(&file_paths, threads, |_, (rel, idx)| {
-            let ent = &img.entries[*idx];
-            if ent.size < 16 || ent.size > MAX_SINGLE_FILE_SCAN {
-                return Vec::new();
+    for (tag, img, file_paths) in &sibling_lists {
+        for batch in file_paths.chunks(64) {
+            let per_file: Vec<Vec<FoundShader>> = par_map(batch, threads, |_, (rel, idx)| {
+                let ent = &img.entries[*idx];
+                if ent.size < 16 || ent.size > MAX_SINGLE_FILE_SCAN {
+                    return Vec::new();
+                }
+                let Ok(head) = img.read_entry_slice(ent, 0, 16) else {
+                    return Vec::new();
+                };
+                if !may_contain_shaders(rel, &head) {
+                    return Vec::new();
+                }
+                let Ok(bytes) = img.read_entry(ent) else {
+                    return Vec::new();
+                };
+                let mut local = Vec::new();
+                scan_blob(
+                    &bytes,
+                    &format!("/romfs_programs/{tag}:{rel}"),
+                    0,
+                    &zdicts,
+                    &mut local,
+                );
+                if nvn2_only_in_siblings {
+                    local.retain(|f| nvn2_ctl(&f.ctl));
+                }
+                local
+            });
+            for chunk in per_file {
+                all_found.extend(chunk);
             }
-            let Ok(head) = img.read_entry_slice(ent, 0, 16) else {
-                return Vec::new();
-            };
-            if !may_contain_shaders(rel, &head) {
-                return Vec::new();
+            scanned_files += batch.len();
+            if total_scan_files > 0
+                && (last_scan_emit.elapsed() >= std::time::Duration::from_millis(250)
+                    || scanned_files >= total_scan_files)
+            {
+                last_scan_emit = std::time::Instant::now();
+                let f = 0.08 + 0.80 * (scanned_files as f64 / total_scan_files as f64);
+                on_progress(
+                    &format!(
+                        "Scanning RomFS for NVN shaders · {scanned_files} / {total_scan_files} files · {} found",
+                        all_found.len()
+                    ),
+                    f,
+                );
             }
-            let Ok(bytes) = img.read_entry(ent) else {
-                return Vec::new();
-            };
-            let mut local = Vec::new();
-            scan_blob(
-                &bytes,
-                &format!("/romfs_programs/{tag}:{rel}"),
-                0,
-                &zdicts,
-                &mut local,
-            );
-            if nvn2_only_in_siblings {
-                local.retain(|f| nvn2_ctl(&f.ctl));
-            }
-            local
-        });
-        for chunk in per_file {
-            all_found.extend(chunk);
         }
     }
 

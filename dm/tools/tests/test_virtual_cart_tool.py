@@ -661,6 +661,70 @@ class TestVirtualCartTool(unittest.TestCase):
             (prof / "pso_manifest.tsv").write_text(sample, encoding="utf-8")
             self.assertIsNone(vct._resolve_pso_manifest_for_offline(prof, work))
 
+    def test_reporter_and_streaming_forward_rich_telemetry(self):
+        buf = io.StringIO()
+        rep = vct.Reporter(mode="json", stream=buf)
+        rep.progress(
+            2,
+            "Build Mac artifacts",
+            "Compiling Metal shaders",
+            0.5,
+            done=412,
+            total=1280,
+            unit="shaders",
+            eta=18.5,
+            elapsed=24.0,
+            rate_bps=125_000_000,
+            blocks=4096,
+            dedup_saved_bytes=67_108_864,
+        )
+        ev = json.loads(buf.getvalue().strip())
+        self.assertEqual(ev["done"], 412)
+        self.assertEqual(ev["total"], 1280)
+        self.assertEqual(ev["unit"], "shaders")
+        self.assertEqual(ev["eta"], 18.5)
+        self.assertEqual(ev["rate_bps"], 125_000_000)
+        self.assertEqual(ev["blocks"], 4096)
+        self.assertEqual(ev["dedup_saved_bytes"], 67_108_864)
+
+        # Verify _run_json_streaming maps child multi-stage progress monotonically,
+        # forwards telemetry fields, and renames literal "Complete" steps.
+        child_py = (
+            "import json, sys\n"
+            "lines = [\n"
+            "  {'ev': 'stage', 'k': 1, 'n': 2, 'name': 'Extract', 'step': 'v0'},\n"
+            "  {'ev': 'progress', 'k': 1, 'name': 'Extract', 'step': 'romfs', 'frac': 0.5, 'done': 500, 'total': 1000, 'unit': 'B', 'rate_bps': 250000000, 'blocks': 12},\n"
+            "  {'ev': 'stage_end', 'k': 1, 'name': 'Extract', 'ok': True, 'summary': 'extracted 1000 B'},\n"
+            "  {'ev': 'stage', 'k': 2, 'n': 2, 'name': 'Shaders', 'step': 'compile'},\n"
+            "  {'ev': 'progress', 'k': 2, 'name': 'Shaders', 'step': 'Complete', 'frac': 1.0, 'done': 100, 'total': 100, 'unit': 'shaders'},\n"
+            "]\n"
+            "for o in lines:\n"
+            "  print(json.dumps(o), flush=True)\n"
+        )
+        stream_buf = io.StringIO()
+        stream_rep = vct.Reporter(mode="json", stream=stream_buf)
+        vct._run_json_streaming(
+            [sys.executable, "-c", child_py],
+            stream_rep,
+            stage_k=3,
+            stage_name="Seal playable cart",
+            frac_range=(0.40, 0.90),
+        )
+        out_evs = [json.loads(line) for line in stream_buf.getvalue().splitlines()]
+        prog_evs = [e for e in out_evs if e["ev"] == "progress"]
+        fracs = [e["frac"] for e in prog_evs if e["frac"] is not None]
+        self.assertEqual(fracs, sorted(fracs), f"expected monotonic fractions, got {fracs}")
+        self.assertAlmostEqual(fracs[0], 0.40, places=3)
+        self.assertAlmostEqual(fracs[1], 0.525, places=3)
+        self.assertAlmostEqual(fracs[-1], 0.90, places=3)
+        self.assertEqual(prog_evs[1]["done"], 500)
+        self.assertEqual(prog_evs[1]["rate_bps"], 250000000)
+        self.assertEqual(prog_evs[1]["blocks"], 12)
+        self.assertNotIn("Complete", prog_evs[-1]["step"])
+        self.assertIn("Verifying sealed N18C archive", prog_evs[-1]["step"])
+        say_evs = [e for e in out_evs if e["ev"] == "say"]
+        self.assertTrue(any("extracted 1000 B" in e["msg"] for e in say_evs))
+
 
 if __name__ == "__main__":
     unittest.main()

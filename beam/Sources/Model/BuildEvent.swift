@@ -9,6 +9,7 @@ struct ProgressEvent: Decodable, Sendable, Equatable {
     var done: Double?; var total: Double?; var unit: String?; var est: Bool?; var note: String?
     var frac: Double?          // 0 to 0.99, nil when the work cannot be counted
     var eta: Double?; var elapsed: Double?
+    var rateBps: Double?; var blocks: UInt64?; var dedupSavedBytes: UInt64?
 }
 struct StageEndEvent: Decodable, Sendable, Equatable { var k: Int; var name: String; var ok: Bool; var summary: String?; var elapsed: Double?; var warn: Bool? }
 struct GameEvent: Decodable, Sendable, Equatable {

@@ -1049,12 +1049,15 @@ private struct RayIOSCartsView: View {
     @State private var building = false
     @State private var buildFraction = 0.0
     @State private var buildStep = ""
+    @State private var buildElapsed = 0.0
+    @State private var buildEta: Double? = nil
+    @State private var buildDiskBytes: Int64 = 0
+    @State private var buildLog: [String] = []
+    @State private var showBuildDetails = false
     @State private var serverEndpoint: String?
     @State private var serverCode: String?
     @State private var serverCount = 0
     @State private var builtCarts: [URL] = []
-    @State private var activePicker: RayCartPickerKind?
-    @State private var showImporter = false
 
     private var docsURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
@@ -1080,20 +1083,20 @@ private struct RayIOSCartsView: View {
 
                     HStack(spacing: 8) {
                         pickerBtn(keysPath != nil ? "prod.keys ✓" : "Import prod.keys", ready: keysPath != nil, tint: RayPalette.emerald) {
-                            activePicker = .keys; showImporter = true
+                            openFilePicker(.keys)
                         }
                         pickerBtn(basePath != nil ? "Base Ready ✓" : "Pick Base NSP/XCI", ready: basePath != nil, tint: RayPalette.cyan) {
-                            activePicker = .base; showImporter = true
+                            openFilePicker(.base)
                         }
                     }
                     .padding(.top, 12)
 
                     HStack(spacing: 8) {
                         pickerBtn(updatePath != nil ? "Update ✓" : "+ Update (Opt)", ready: updatePath != nil, tint: RayPalette.cyan) {
-                            activePicker = .update; showImporter = true
+                            openFilePicker(.update)
                         }
                         pickerBtn(dlcPath != nil ? "DLC ✓" : "+ DLC (Opt)", ready: dlcPath != nil, tint: RayPalette.cyan) {
-                            activePicker = .dlc; showImporter = true
+                            openFilePicker(.dlc)
                         }
                     }
                     .padding(.top, 8)
@@ -1115,12 +1118,79 @@ private struct RayIOSCartsView: View {
                     .padding(.top, 10)
 
                     if building {
-                        VStack(alignment: .leading, spacing: 5) {
-                            RayGradientProgressBar(fraction: buildFraction)
-                            Text("\(Int((buildFraction * 100).rounded()))% · \(buildStep.isEmpty ? "Building…" : buildStep)")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(RayPalette.cyan)
+                        let parts = buildStep.components(separatedBy: " · ")
+                        let headline = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let metricsTail = parts.dropFirst().joined(separator: " · ")
+                        let elSec = max(0, Int(buildElapsed.rounded(.down)))
+                        let elapsedStr = String(format: "%02d:%02d", elSec / 60, elSec % 60)
+                        let etaStr: String? = buildEta.flatMap { e in
+                            guard e.isFinite, e >= 1 else { return nil }
+                            let s = Int(e.rounded(.down))
+                            return String(format: "~%02d:%02d left", s / 60, s % 60)
                         }
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Text(headline.isEmpty ? "Building…" : headline)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(RayPalette.textPrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                Text("\(Int((buildFraction * 100).rounded()))%")
+                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(RayPalette.cyan)
+                            }
+                            RayGradientProgressBar(fraction: buildFraction)
+                            HStack(spacing: 6) {
+                                if !metricsTail.isEmpty {
+                                    Text(metricsTail)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(RayPalette.cyan)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                } else if buildDiskBytes > 0 {
+                                    Text("Disk: \(rayFormatBytes(buildDiskBytes))")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(RayPalette.cyan)
+                                }
+                                Spacer(minLength: 4)
+                                Text(etaStr.map { "\(elapsedStr) · \($0)" } ?? "\(elapsedStr) elapsed")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(RayPalette.textMuted)
+                            }
+                            if !buildLog.isEmpty {
+                                Button {
+                                    showBuildDetails.toggle()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: showBuildDetails ? "chevron.down" : "chevron.right")
+                                            .font(.system(size: 9, weight: .bold))
+                                        Text(showBuildDetails ? "Hide Details" : "Details")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                        Spacer()
+                                    }
+                                    .foregroundStyle(RayPalette.textMuted)
+                                }
+                                .buttonStyle(.plain)
+                                if showBuildDetails {
+                                    ScrollView {
+                                        LazyVStack(alignment: .leading, spacing: 2) {
+                                            ForEach(Array(buildLog.enumerated()), id: \.offset) { _, line in
+                                                Text(line)
+                                                    .font(.system(size: 9.5, design: .monospaced))
+                                                    .foregroundStyle(RayPalette.textSecondary)
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                            }
+                                        }
+                                    }
+                                    .frame(maxHeight: 100)
+                                    .padding(8)
+                                    .background(RoundedRectangle(cornerRadius: 8).fill(RayPalette.glassInput))
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 12).fill(RayPalette.glassInput))
                         .padding(.top, 10)
                     }
 
@@ -1251,17 +1321,11 @@ private struct RayIOSCartsView: View {
             if FileManager.default.fileExists(atPath: k.path) { keysPath = k.path }
             reloadCarts()
         }
-        .sheet(isPresented: $showImporter) {
-            RayIOSFilePicker { url in
-                showImporter = false
-                if let kind = activePicker {
-                    stageImportedFile(src: url, kind: kind)
-                } else {
-                    RayIOSFilePicker.removeTemporaryPickedFileIfNeeded(url)
-                }
-            } onCancel: {
-                showImporter = false
-            }
+    }
+
+    private func openFilePicker(_ kind: RayCartPickerKind) {
+        RayIOSDocumentPicker.presentFile { url in
+            stageImportedFile(src: url, kind: kind)
         }
     }
 
@@ -1286,7 +1350,7 @@ private struct RayIOSCartsView: View {
             let scoped = src.startAccessingSecurityScopedResource()
             defer {
                 if scoped { src.stopAccessingSecurityScopedResource() }
-                RayIOSFilePicker.removeTemporaryPickedFileIfNeeded(src)
+                RayIOSDocumentPicker.removeTemporaryPickedFileIfNeeded(src)
             }
             let dst: URL
             if kind == .keys {
@@ -1319,6 +1383,10 @@ private struct RayIOSCartsView: View {
         building = true
         buildFraction = 0.02
         buildStep = "Starting build…"
+        buildElapsed = 0.0
+        buildEta = nil
+        buildDiskBytes = 0
+        buildLog = ["[00:00] Starting build…"]
         let stem = URL(fileURLWithPath: bp).deletingPathExtension().lastPathComponent.prefix(28)
         let outURL = cartsDir.appendingPathComponent("\(stem.isEmpty ? "cart" : String(stem))_\(Int(Date().timeIntervalSince1970) % 10000).nx")
         var spec: [String: Any] = [
@@ -1334,13 +1402,25 @@ private struct RayIOSCartsView: View {
 
         Task {
             while building {
-                let (frac, step) = await Task.detached(priority: .utility) { () -> (Double?, String?) in
+                let snap = await Task.detached(priority: .utility) { () -> (Double?, String?, Double?, Double?, Int64?, [String]?) in
                     let p = RayCoreBridge.getBuildProgress()
-                    return (p["fraction"] as? Double, p["step"] as? String)
+                    let bytes = (p["out_bytes"] as? NSNumber)?.int64Value
+                    return (
+                        p["fraction"] as? Double,
+                        p["step"] as? String,
+                        p["elapsed_secs"] as? Double,
+                        p["eta_secs"] as? Double,
+                        bytes,
+                        p["log"] as? [String]
+                    )
                 }.value
-                if let frac { buildFraction = frac }
-                if let step, !step.isEmpty { buildStep = step }
-                try? await Task.sleep(for: .milliseconds(150))
+                if let frac = snap.0 { buildFraction = frac }
+                if let step = snap.1, !step.isEmpty { buildStep = step }
+                if let el = snap.2 { buildElapsed = el }
+                buildEta = snap.3
+                if let b = snap.4 { buildDiskBytes = b }
+                if let log = snap.5, !log.isEmpty { buildLog = log }
+                try? await Task.sleep(for: .milliseconds(200))
             }
         }
 
@@ -1845,9 +1925,9 @@ private struct RayIOSSettingsView: View {
     }
 }
 
-private struct RayIOSFilePicker: UIViewControllerRepresentable {
-    let onPick: (URL) -> Void
-    let onCancel: () -> Void
+@MainActor
+private enum RayIOSDocumentPicker {
+    private static var activeSession: Session?
 
     nonisolated static var stagingRootURL: URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("ray-picked", isDirectory: true)
@@ -1867,29 +1947,69 @@ private struct RayIOSFilePicker: UIViewControllerRepresentable {
         }
     }
 
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+    static func presentFile(
+        onPick: @escaping @MainActor (URL) -> Void,
+        onCancel: @escaping @MainActor () -> Void = {}
+    ) {
+        guard let presenter = topMostPresenter() else {
+            onCancel()
+            return
+        }
         let picker = UIDocumentPickerViewController(
             forOpeningContentTypes: [.item, .data, .content],
             asCopy: true
         )
         picker.allowsMultipleSelection = false
-        picker.delegate = context.coordinator
-        picker.presentationController?.delegate = context.coordinator
-        return picker
+        let session = Session(picker: picker, onPick: onPick, onCancel: onCancel)
+        activeSession = session
+        picker.delegate = session
+        picker.presentationController?.delegate = session
+        presenter.present(picker, animated: true)
     }
 
-    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onPick: onPick, onCancel: onCancel)
+    private static func completeDismissal(sessionID: UUID) {
+        guard activeSession?.id == sessionID else { return }
+        activeSession = nil
     }
 
-    final class Coordinator: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
-        let onPick: (URL) -> Void
-        let onCancel: () -> Void
+    private static func topMostPresenter() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let orderedScenes = scenes.sorted { a, b in
+            (a.activationState == .foregroundActive ? 0 : 1) < (b.activationState == .foregroundActive ? 0 : 1)
+        }
+        var root: UIViewController?
+        for scene in orderedScenes {
+            if let key = scene.windows.first(where: { $0.isKeyWindow && $0.rootViewController != nil }) {
+                root = key.rootViewController
+                break
+            }
+            if let any = scene.windows.first(where: { $0.rootViewController != nil }) {
+                root = any.rootViewController
+                break
+            }
+        }
+        guard var top = root else { return nil }
+        while let presented = top.presentedViewController, !presented.isBeingDismissed {
+            top = presented
+        }
+        if top is UIDocumentPickerViewController { return nil }
+        return top
+    }
+
+    @MainActor
+    private final class Session: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+        let id = UUID()
+        weak var picker: UIDocumentPickerViewController?
+        let onPick: @MainActor (URL) -> Void
+        let onCancel: @MainActor () -> Void
         private var finished = false
 
-        init(onPick: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
+        init(
+            picker: UIDocumentPickerViewController,
+            onPick: @escaping @MainActor (URL) -> Void,
+            onCancel: @escaping @MainActor () -> Void
+        ) {
+            self.picker = picker
             self.onPick = onPick
             self.onCancel = onCancel
         }
@@ -1899,10 +2019,11 @@ private struct RayIOSFilePicker: UIViewControllerRepresentable {
             finished = true
             guard let src = urls.first else {
                 onCancel()
+                ensureDismissed(controller)
                 return
             }
             let fm = FileManager.default
-            let batchDir = RayIOSFilePicker.stagingRootURL.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            let batchDir = RayIOSDocumentPicker.stagingRootURL.appendingPathComponent(UUID().uuidString, isDirectory: true)
             do {
                 try fm.createDirectory(at: batchDir, withIntermediateDirectories: true)
                 let dst = batchDir.appendingPathComponent(src.lastPathComponent)
@@ -1916,18 +2037,47 @@ private struct RayIOSFilePicker: UIViewControllerRepresentable {
                 try? fm.removeItem(at: batchDir)
                 onCancel()
             }
+            ensureDismissed(controller)
         }
 
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
             guard !finished else { return }
             finished = true
             onCancel()
+            ensureDismissed(controller)
         }
 
         func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-            guard !finished else { return }
+            guard !finished else {
+                RayIOSDocumentPicker.completeDismissal(sessionID: id)
+                return
+            }
             finished = true
             onCancel()
+            RayIOSDocumentPicker.completeDismissal(sessionID: id)
+        }
+
+        private func ensureDismissed(_ controller: UIDocumentPickerViewController?) {
+            let sid = id
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(550))
+                RayIOSDocumentPicker.completeDismissal(sessionID: sid)
+            }
+            guard let controller else {
+                RayIOSDocumentPicker.completeDismissal(sessionID: sid)
+                return
+            }
+            if !controller.isBeingDismissed, controller.presentingViewController != nil {
+                controller.dismiss(animated: true) {
+                    Task { @MainActor in RayIOSDocumentPicker.completeDismissal(sessionID: sid) }
+                }
+            } else if let tc = controller.transitionCoordinator {
+                tc.animate(alongsideTransition: nil) { _ in
+                    Task { @MainActor in RayIOSDocumentPicker.completeDismissal(sessionID: sid) }
+                }
+            } else {
+                RayIOSDocumentPicker.completeDismissal(sessionID: sid)
+            }
         }
     }
 }

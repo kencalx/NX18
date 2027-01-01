@@ -6,6 +6,7 @@
 import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 @MainActor
 final class NX18ProfileFlow: ObservableObject {
@@ -68,7 +69,7 @@ final class NX18ProfileFlow: ObservableObject {
             turnOff()
         } else {
             profile.enabled = true
-            if NX18Profile.folderURL() == nil { folderPickActive = true; folderPicking = true }   // with none chosen: the Create flow's folder step
+            if NX18Profile.folderURL() == nil { presentFolderPicker() }   // with none chosen: the Create flow's folder step
         }
     }
     func turnOff() {
@@ -82,8 +83,20 @@ final class NX18ProfileFlow: ObservableObject {
     // ---- the NX 18 folder (§20.2 item 6, §21.3) ----
     func chooseFolder(pad: Bool) {
         if pad { strip = "The folder picker needs touch, a keyboard or a mouse. B closes it." }
+        presentFolderPicker()
+    }
+    func presentFolderPickerIfNeeded() {
+        guard !folderPickActive else { return }
+        presentFolderPicker()
+    }
+    private func presentFolderPicker() {
+        note = nil
         folderPickActive = true
         folderPicking = true
+        NX18IOSDocumentPicker.presentFolder(
+            onPick: { [weak self] url in self?.picked(folder: url) },
+            onCancel: { [weak self] in self?.picked(folder: nil) }
+        )
     }
     func folderSheetDismissed() {
         if folderPickActive { picked(folder: nil) }
@@ -93,6 +106,7 @@ final class NX18ProfileFlow: ObservableObject {
         folderPicking = false
         guard let url else { folderPicked?(false); folderPicked = nil; return }
         guard dm_store_nx18_folder(url), let folder = NX18Profile.folderURL() else { note = "That folder could not be remembered."; folderPicked?(false); folderPicked = nil; return }
+        note = nil
         profile.refreshFolderState()
         busy = "Looking for your profile…"
         Task.detached(priority: .userInitiated) {
@@ -103,12 +117,21 @@ final class NX18ProfileFlow: ObservableObject {
     private func afterRead(_ found: NX18ProfileSync.Found?, folder: URL) {
         busy = nil
         switch found {
-        case nil: question = .unreachable   // a timeout is never read as "no profile"
+        case nil:
+            NX18IOSDocumentPicker.whenIdle { [weak self] in self?.question = .unreachable }   // a timeout is never read as "no profile"
         case .profile(let n)?:
             // Connect takes the folder's Profile; Create (or a new folder on the card) with a Profile of its own here asks first: the welcome never writes over one (§21.3)
-            if connecting || !profile.isSet { useFoundProfile() } else { question = .useFound(name: n) }
+            if connecting || !profile.isSet {
+                useFoundProfile()
+            } else {
+                NX18IOSDocumentPicker.whenIdle { [weak self] in self?.question = .useFound(name: n) }
+            }
         case .none?:
-            if connecting { question = .emptyFolder } else { createHere() }
+            if connecting {
+                NX18IOSDocumentPicker.whenIdle { [weak self] in self?.question = .emptyFolder }
+            } else {
+                createHere()
+            }
         }
     }
     // A folder read in full and found empty: this device's Profile is written there (it has none to write over)
@@ -154,7 +177,7 @@ final class NX18ProfileFlow: ObservableObject {
             }
         }
     }
-    func chooseAnother() { dm_clear_nx18_folder(); profile.refreshFolderState(); folderPickActive = true; folderPicking = true }
+    func chooseAnother() { dm_clear_nx18_folder(); profile.refreshFolderState(); presentFolderPicker() }
 
     // Connect / Create with a folder: this game's cloud saves go in <NX 18>/<title ID> (GW25); an existing own folder is asked about once (§21.3 Existing users)
     private func enterSharedSaves() {
@@ -219,8 +242,12 @@ struct NX18ProfileFlowModifier: ViewModifier {
                 }
                 .presentationBackground(.clear)
             }
-            .sheet(isPresented: $flow.folderPicking, onDismiss: { flow.folderSheetDismissed() }) {
-                NX18FolderPicker { flow.picked(folder: $0) }.ignoresSafeArea()
+            .onChange(of: flow.folderPicking) { _, active in
+                if active {
+                    flow.presentFolderPickerIfNeeded()
+                } else if NX18IOSDocumentPicker.isPresenting {
+                    NX18IOSDocumentPicker.dismissActive()
+                }
             }
             .alert(title, isPresented: Binding(get: { flow.question != nil }, set: { if !$0 { flow.question = nil } }), presenting: flow.question) { q in
                 buttons(q)
@@ -306,19 +333,252 @@ struct NX18PhotoPicker: UIViewControllerRepresentable {
     }
 }
 
-struct NX18FolderPicker: UIViewControllerRepresentable {
-    let done: (URL?) -> Void
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let p = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
-        p.delegate = context.coordinator; p.allowsMultipleSelection = false; return p
+/// Direct UIKit modal presenter for `UIDocumentPickerViewController`.
+/// Apple requires `UIDocumentPickerViewController` to be presented modally via UIKit (`present(_:animated:)`)
+/// rather than embedded as a child view controller inside nested SwiftUI `.sheet` hosting controllers
+/// (where folder mode's top-right "Open" button can fail to dismiss the nested sheet on iOS 27).
+@MainActor
+enum NX18IOSDocumentPicker {
+    private static var activeSession: Session?
+    private static var dismissalWaiters: [@MainActor () -> Void] = []
+
+    static var isPresenting: Bool { activeSession != nil }
+
+    static var fileStagingRootURL: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("nx18-picked", isDirectory: true)
     }
-    func updateUIViewController(_ vc: UIDocumentPickerViewController, context: Context) {}
-    func makeCoordinator() -> Coordinator { Coordinator(done) }
-    final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let done: (URL?) -> Void
-        init(_ d: @escaping (URL?) -> Void) { done = d }
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) { done(urls.first) }
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { done(nil) }
+
+    static func cleanupStaleStaging(olderThan maxAge: TimeInterval = 3600) {
+        let fm = FileManager.default
+        let root = fileStagingRootURL
+        guard let entries = try? fm.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-maxAge)
+        for entry in entries {
+            let mtime = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if mtime < cutoff {
+                try? fm.removeItem(at: entry)
+            }
+        }
+    }
+
+    static func whenIdle(_ block: @escaping @MainActor () -> Void) {
+        if activeSession == nil {
+            block()
+        } else {
+            dismissalWaiters.append(block)
+        }
+    }
+
+    static func dismissActive() {
+        guard let session = activeSession else { return }
+        session.cancelAndDismiss()
+    }
+
+    static func presentFolder(
+        onPick: @escaping @MainActor (URL) -> Void,
+        onCancel: @escaping @MainActor () -> Void = {}
+    ) {
+        guard let presenter = topMostPresenter() else {
+            onCancel()
+            return
+        }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        picker.allowsMultipleSelection = false
+        let session = Session(
+            picker: picker,
+            asCopy: false,
+            onPick: { urls in
+                if let url = urls.first { onPick(url) } else { onCancel() }
+            },
+            onCancel: onCancel
+        )
+        attachAndPresent(session, picker: picker, on: presenter)
+    }
+
+    static func presentFiles(
+        contentTypes: [UTType] = [.item, .data, .content],
+        allowsMultipleSelection: Bool = false,
+        asCopy: Bool = true,
+        onPick: @escaping @MainActor ([URL]) -> Void,
+        onCancel: @escaping @MainActor () -> Void = {}
+    ) {
+        guard let presenter = topMostPresenter() else {
+            onCancel()
+            return
+        }
+        cleanupStaleStaging()
+        let safeTypes = contentTypes.filter { $0 != .folder && $0 != .directory }
+        let resolvedTypes = safeTypes.isEmpty ? [.item, .data, .content] : safeTypes
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: resolvedTypes, asCopy: asCopy)
+        picker.allowsMultipleSelection = allowsMultipleSelection
+        let session = Session(
+            picker: picker,
+            asCopy: asCopy,
+            onPick: onPick,
+            onCancel: onCancel
+        )
+        attachAndPresent(session, picker: picker, on: presenter)
+    }
+
+    private static func attachAndPresent(
+        _ session: Session,
+        picker: UIDocumentPickerViewController,
+        on presenter: UIViewController
+    ) {
+        if let existing = activeSession {
+            existing.cancelAndDismiss()
+        }
+        activeSession = session
+        picker.delegate = session
+        picker.presentationController?.delegate = session
+        presenter.present(picker, animated: true)
+    }
+
+    private static func completeDismissal(sessionID: UUID) {
+        guard activeSession?.id == sessionID else { return }
+        activeSession = nil
+        let waiters = dismissalWaiters
+        dismissalWaiters.removeAll()
+        for w in waiters { w() }
+    }
+
+    private static func topMostPresenter() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let orderedScenes = scenes.sorted { a, b in
+            (a.activationState == .foregroundActive ? 0 : 1) < (b.activationState == .foregroundActive ? 0 : 1)
+        }
+        var root: UIViewController?
+        for scene in orderedScenes {
+            if let key = scene.windows.first(where: { $0.isKeyWindow && $0.rootViewController != nil }) {
+                root = key.rootViewController
+                break
+            }
+            if let any = scene.windows.first(where: { $0.rootViewController != nil }) {
+                root = any.rootViewController
+                break
+            }
+        }
+        guard var top = root else { return nil }
+        while let presented = top.presentedViewController, !presented.isBeingDismissed {
+            top = presented
+        }
+        if top is UIDocumentPickerViewController { return nil }
+        return top
+    }
+
+    @MainActor
+    private final class Session: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+        let id = UUID()
+        weak var picker: UIDocumentPickerViewController?
+        let asCopy: Bool
+        let onPick: @MainActor ([URL]) -> Void
+        let onCancel: @MainActor () -> Void
+        private var finished = false
+
+        init(
+            picker: UIDocumentPickerViewController,
+            asCopy: Bool,
+            onPick: @escaping @MainActor ([URL]) -> Void,
+            onCancel: @escaping @MainActor () -> Void
+        ) {
+            self.picker = picker
+            self.asCopy = asCopy
+            self.onPick = onPick
+            self.onCancel = onCancel
+        }
+
+        func cancelAndDismiss() {
+            guard !finished else { return }
+            finished = true
+            let ctrl = picker
+            onCancel()
+            ensureDismissed(ctrl)
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard !finished else { return }
+            finished = true
+            if urls.isEmpty {
+                onCancel()
+                ensureDismissed(controller)
+                return
+            }
+            let delivered: [URL]
+            if asCopy {
+                let fm = FileManager.default
+                var staged: [URL] = []
+                for src in urls {
+                    let batchDir = NX18IOSDocumentPicker.fileStagingRootURL.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                    do {
+                        try fm.createDirectory(at: batchDir, withIntermediateDirectories: true)
+                        let dst = batchDir.appendingPathComponent(src.lastPathComponent)
+                        if (try? fm.moveItem(at: src, to: dst)) != nil {
+                            staged.append(dst)
+                        } else {
+                            let scoped = src.startAccessingSecurityScopedResource()
+                            defer { if scoped { src.stopAccessingSecurityScopedResource() } }
+                            try fm.copyItem(at: src, to: dst)
+                            staged.append(dst)
+                        }
+                    } catch {
+                        try? fm.removeItem(at: batchDir)
+                    }
+                }
+                delivered = staged
+            } else {
+                delivered = urls
+            }
+            if delivered.isEmpty {
+                onCancel()
+            } else {
+                onPick(delivered)
+            }
+            ensureDismissed(controller)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            guard !finished else { return }
+            finished = true
+            onCancel()
+            ensureDismissed(controller)
+        }
+
+        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            guard !finished else {
+                NX18IOSDocumentPicker.completeDismissal(sessionID: id)
+                return
+            }
+            finished = true
+            onCancel()
+            NX18IOSDocumentPicker.completeDismissal(sessionID: id)
+        }
+
+        private func ensureDismissed(_ controller: UIDocumentPickerViewController?) {
+            let sid = id
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(550))
+                NX18IOSDocumentPicker.completeDismissal(sessionID: sid)
+            }
+            guard let controller else {
+                NX18IOSDocumentPicker.completeDismissal(sessionID: sid)
+                return
+            }
+            if !controller.isBeingDismissed, controller.presentingViewController != nil {
+                controller.dismiss(animated: true) {
+                    Task { @MainActor in NX18IOSDocumentPicker.completeDismissal(sessionID: sid) }
+                }
+            } else if let tc = controller.transitionCoordinator {
+                tc.animate(alongsideTransition: nil) { _ in
+                    Task { @MainActor in NX18IOSDocumentPicker.completeDismissal(sessionID: sid) }
+                }
+            } else {
+                NX18IOSDocumentPicker.completeDismissal(sessionID: sid)
+            }
+        }
     }
 }
 

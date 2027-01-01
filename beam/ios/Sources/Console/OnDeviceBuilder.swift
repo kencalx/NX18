@@ -578,10 +578,26 @@ final class OnDeviceBuilder {
         return vinfo.hasPatched && vinfo.hasIOSShaders
     }
 
+    struct CompletedPhase: Equatable, Identifiable, Sendable {
+        let id: Int
+        let name: String
+        let duration: TimeInterval
+    }
+
     var isBuilding: Bool = false
     var switchingTitleID: String?
     var stageText: String = ""
     var progress: Double = 0.0
+    var buildStartedAt: Date?
+    var operationTitle: String = "Building Virtual Cart"
+    var phaseIndex: Int = 0
+    var phaseCount: Int = 0
+    var phaseTitle: String = ""
+    var metricsText: String = ""
+    var etaText: String = ""
+    var liveDiskBytes: Int64 = 0
+    var completedPhases: [CompletedPhase] = []
+    var recentActivityLog: [String] = []
     var lastError: String?
     var lastSummary: String?
     var lastBuiltTitleID: String?
@@ -600,6 +616,9 @@ final class OnDeviceBuilder {
     private var lastLiveActivityUpdate: CFAbsoluteTime = 0
     private var lastLiveActivityStage: String = ""
     private var activeScopedURLs: Set<URL> = []
+    private var activePhaseStartedAt: Date?
+    private var lastLoggedStagePrefix: String = ""
+    private var diskProbeTask: Task<Void, Never>?
 
     init() {
         Self.sweepStaleTempDirectories()
@@ -2485,7 +2504,15 @@ final class OnDeviceBuilder {
             do {
                 try fm.linkItem(at: sourceURL, to: tempDestURL)
             } catch {
-                try fm.copyItem(at: sourceURL, to: tempDestURL)
+                try Self.copyFileStreaming(
+                    from: sourceURL,
+                    to: tempDestURL,
+                    label: "Staging .nx Virtual Cart"
+                ) { stage, frac in
+                    Task { @MainActor in
+                        OnDeviceBuilder.shared.updateProgress(stage: stage, fraction: 0.05 + frac * 0.25)
+                    }
+                }
                 _ = Darwin.chmod(tempDestURL.path, 0o644)
             }
             if fm.fileExists(atPath: destURL.path) {
@@ -2503,17 +2530,204 @@ final class OnDeviceBuilder {
         }.value
     }
 
-    // MARK: - Dynamic Island Live Activity (Activity<NX18BuildActivityAttributes>)
+    // MARK: - Live Telemetry & Dynamic Island Live Activity (Activity<NX18BuildActivityAttributes>)
+
+    nonisolated static func formatDuration(_ seconds: TimeInterval) -> String {
+        let s = max(0, Int(seconds.rounded(.down)))
+        if s >= 3600 {
+            return String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+        }
+        return String(format: "%02d:%02d", s / 60, s % 60)
+    }
+
+    nonisolated static func formatBytes(_ bytes: Int64) -> String {
+        let kb = 1024.0
+        let mb = kb * 1024.0
+        let gb = mb * 1024.0
+        let b = Double(max(0, bytes))
+        if b >= gb { return String(format: "%.2f GB", b / gb) }
+        if b >= mb { return String(format: "%.1f MB", b / mb) }
+        if b >= kb { return String(format: "%.0f KB", b / kb) }
+        return "\(max(0, bytes)) B"
+    }
+
+    nonisolated static func copyFileStreaming(
+        from src: URL,
+        to dst: URL,
+        label: String,
+        onProgress: @escaping @Sendable (String, Double) -> Void
+    ) throws {
+        let fm = FileManager.default
+        let total = ((try? fm.attributesOfItem(atPath: src.path)[.size] as? NSNumber)?.int64Value) ?? 0
+        let reader = try FileHandle(forReadingFrom: src)
+        defer { try? reader.close() }
+        fm.createFile(atPath: dst.path, contents: nil)
+        let writer = try FileHandle(forWritingTo: dst)
+        defer { try? writer.close() }
+
+        let chunkSize = 4 * 1024 * 1024
+        var done: Int64 = 0
+        let started = CFAbsoluteTimeGetCurrent()
+        var lastEmit = started
+        onProgress(total > 0 ? "\(label) · 0 B / \(formatBytes(total))" : label, 0.0)
+        while true {
+            let chunk: Data
+            if let data = try reader.read(upToCount: chunkSize), !data.isEmpty {
+                chunk = data
+            } else {
+                break
+            }
+            try writer.write(contentsOf: chunk)
+            done += Int64(chunk.count)
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - lastEmit >= 0.20 || (total > 0 && done >= total) {
+                lastEmit = now
+                let elapsed = max(now - started, 0.05)
+                let mbps = (Double(done) / (1024.0 * 1024.0)) / elapsed
+                let frac = total > 0 ? min(max(Double(done) / Double(total), 0.0), 1.0) : 0.5
+                let speedStr = mbps >= 1.0 ? String(format: " · %.0f MB/s", mbps) : ""
+                let msg = total > 0
+                    ? "\(label) · \(formatBytes(done)) / \(formatBytes(total))\(speedStr)"
+                    : "\(label) · \(formatBytes(done))\(speedStr)"
+                onProgress(msg, frac)
+            }
+        }
+        try writer.synchronize()
+    }
+
+    private func beginTelemetry(operation: String, initialStage: String, totalPhases: Int = 4, watchCartsDir: URL? = nil) {
+        let now = Date()
+        buildStartedAt = now
+        operationTitle = operation
+        phaseCount = totalPhases
+        phaseIndex = totalPhases > 0 ? 1 : 0
+        phaseTitle = initialStage
+        activePhaseStartedAt = now
+        metricsText = ""
+        etaText = ""
+        liveDiskBytes = 0
+        completedPhases = []
+        lastLoggedStagePrefix = ""
+        recentActivityLog = ["[00:00] \(initialStage)"]
+
+        diskProbeTask?.cancel()
+        let probeRoot = watchCartsDir ?? CartridgeLibrary.cartsDirectory(
+            in: (FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory).appending(path: "Games", directoryHint: .isDirectory)
+        )
+        diskProbeTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let bytes = await Task.detached(priority: .utility) { () -> Int64 in
+                    let fm = FileManager.default
+                    guard let entries = try? fm.contentsOfDirectory(atPath: probeRoot.path) else { return 0 }
+                    var latestSize: Int64 = 0
+                    var latestDate = Date.distantPast
+                    for name in entries where name.hasPrefix(".stage-") || name.hasPrefix(".copy-") || name.contains(".partial.") || name.contains(".enrich.") || name.hasSuffix(".nx") {
+                        let p = probeRoot.appending(path: name).path
+                        if let attrs = try? fm.attributesOfItem(atPath: p),
+                           let mod = attrs[.modificationDate] as? Date,
+                           let sz = attrs[.size] as? NSNumber,
+                           mod >= now.addingTimeInterval(-2) {
+                            if mod >= latestDate {
+                                latestDate = mod
+                                latestSize = sz.int64Value
+                            }
+                        }
+                    }
+                    return latestSize
+                }.value
+                await MainActor.run {
+                    guard let self, self.isBuilding else { return }
+                    self.liveDiskBytes = bytes
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    private func stopTelemetry() {
+        diskProbeTask?.cancel()
+        diskProbeTask = nil
+    }
+
+    private func inferPhase(for stage: String, fraction: Double) -> (Int, String) {
+        let low = stage.lowercased()
+        if low.contains("pack") || low.contains("convert") || low.contains("copy") || low.contains("stag") || low.contains("open") || low.contains("inspect") || low.contains("decrypt") {
+            return (1, "Prepare & Pack .NX")
+        }
+        if low.contains("rewrit") || low.contains("nro") || low.contains("assembl") || low.contains("sign") || low.contains("framework") || low.contains("canonical") {
+            return (2, "Rewrite & Sign")
+        }
+        if low.contains("shader") || low.contains("metal") || low.contains("pso") || low.contains("spirv") || low.contains("compil") || low.contains("translat") {
+            return (3, "Compile Metal Shaders")
+        }
+        if low.contains("metadata") || low.contains("final") || low.contains("enrich") || low.contains("complete") || fraction >= 0.94 {
+            return (max(phaseCount, 4), "Finalize Cartridge")
+        }
+        return (max(phaseIndex, 1), phaseTitle.isEmpty ? operationTitle : phaseTitle)
+    }
 
     private func updateProgress(stage: String, fraction: Double) {
         let clamped = min(max(fraction, 0.0), 1.0)
-        stageText = stage
+        let now = Date()
+        if buildStartedAt == nil {
+            buildStartedAt = now
+            activePhaseStartedAt = now
+        }
+
+        // Split compound telemetry strings emitted by nx18-fast ("Headline · 4.20 GB / 14.80 GB · 195 MB/s · 16,100 blks")
+        let parts = stage.components(separatedBy: " · ")
+        let headline = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? stage
+        let detailTail = parts.dropFirst().joined(separator: " · ")
+        stageText = headline.isEmpty ? stage : headline
+        if !detailTail.isEmpty {
+            metricsText = detailTail
+        }
         progress = clamped
 
-        let now = CFAbsoluteTimeGetCurrent()
-        let shouldPush = (stage != lastLiveActivityStage) || (now - lastLiveActivityUpdate >= 0.30) || clamped >= 1.0
+        // Track phase transitions & elapsed timings
+        let (inferredIdx, inferredTitle) = inferPhase(for: headline, fraction: clamped)
+        if phaseCount > 0 && inferredIdx > phaseIndex {
+            if phaseIndex > 0, let pStart = activePhaseStartedAt {
+                let dur = max(0, now.timeIntervalSince(pStart))
+                if !completedPhases.contains(where: { $0.id == phaseIndex }) {
+                    completedPhases.append(CompletedPhase(id: phaseIndex, name: phaseTitle, duration: dur))
+                }
+            }
+            phaseIndex = min(inferredIdx, phaseCount)
+            phaseTitle = inferredTitle
+            activePhaseStartedAt = now
+        } else if phaseTitle.isEmpty {
+            phaseTitle = inferredTitle
+        }
+
+        // Compute smooth ETA from elapsed time and fraction velocity
+        let elapsed = now.timeIntervalSince(buildStartedAt ?? now)
+        if elapsed >= 4.0 && clamped >= 0.04 && clamped < 0.985 {
+            let proj = elapsed * (1.0 - clamped) / clamped
+            if proj.isFinite && proj >= 1.0 && proj < 6 * 3600 {
+                etaText = "~\(Self.formatDuration(proj)) left"
+            }
+        } else if clamped >= 0.985 {
+            etaText = "Finalizing…"
+        }
+
+        // Append deduplicated milestone to live activity log
+        let logKey = headline.lowercased()
+        if !headline.isEmpty && logKey != lastLoggedStagePrefix {
+            lastLoggedStagePrefix = logKey
+            let stamp = Self.formatDuration(elapsed)
+            let entry = "[\(stamp)] \(stage)"
+            recentActivityLog.append(entry)
+            if recentActivityLog.count > 40 {
+                recentActivityLog.removeFirst(recentActivityLog.count - 40)
+            }
+        }
+
+        let nowWall = CFAbsoluteTimeGetCurrent()
+        let shouldPush = (stage != lastLiveActivityStage) || (nowWall - lastLiveActivityUpdate >= 0.30) || clamped >= 1.0
         guard shouldPush else { return }
-        lastLiveActivityUpdate = now
+        lastLiveActivityUpdate = nowWall
         lastLiveActivityStage = stage
 
         if let token = keepAliveToken {
@@ -2522,11 +2736,14 @@ final class OnDeviceBuilder {
 
         guard let activityID = currentLiveActivityID else { return }
 
+        let pct = Int((clamped * 100).rounded())
+        let liveSpeed = !metricsText.isEmpty ? metricsText : "\(pct)% · \(Self.formatDuration(elapsed))"
+        let liveEta = !etaText.isEmpty ? etaText : Self.formatDuration(elapsed)
         let state = NX18BuildActivityAttributes.ContentState(
-            stage: stage,
+            stage: stageText,
             fraction: clamped,
-            speedText: "\(Int((clamped * 100).rounded()))%",
-            etaText: "On Device",
+            speedText: liveSpeed,
+            etaText: liveEta,
             isFinished: false,
             isFailed: false
         )
@@ -2543,6 +2760,7 @@ final class OnDeviceBuilder {
         stage: String,
         fraction: Double
     ) {
+        beginTelemetry(operation: "\(operationKind): \(gameTitle)", initialStage: stage, totalPhases: 4)
         if let prev = keepAliveToken {
             BeamBackgroundKeepAlive.shared.release(token: prev)
         }
@@ -2565,7 +2783,7 @@ final class OnDeviceBuilder {
             stage: stage,
             fraction: fraction,
             speedText: "\(Int((fraction * 100).rounded()))%",
-            etaText: "On Device",
+            etaText: "00:00",
             isFinished: false,
             isFailed: false
         )
@@ -2573,6 +2791,7 @@ final class OnDeviceBuilder {
     }
 
     private func endLiveActivity(stage: String, fraction: Double, failed: Bool) {
+        stopTelemetry()
         if let token = keepAliveToken {
             keepAliveToken = nil
             BeamBackgroundKeepAlive.shared.release(token: token)
@@ -2631,9 +2850,16 @@ final class OnDeviceBuilder {
         switchingTitleID = tid
         lastError = nil
         lastSummary = nil
+        beginTelemetry(
+            operation: "Copy Cart: \(game.name)",
+            initialStage: "Copying \(srcURL.lastPathComponent) to internal storage...",
+            totalPhases: 2,
+            watchCartsDir: cartsDir
+        )
         stageText = "Copying \(srcURL.lastPathComponent) to internal storage..."
-        progress = 0.1
+        progress = 0.05
         defer {
+            stopTelemetry()
             isBuilding = false
             switchingTitleID = nil
         }
@@ -2643,7 +2869,15 @@ final class OnDeviceBuilder {
             try fm.createDirectory(at: cartsDir, withIntermediateDirectories: true)
             let tmpURL = cartsDir.appending(path: ".copy-\(tid)-\(UUID().uuidString).nx")
             defer { try? fm.removeItem(at: tmpURL) }
-            try fm.copyItem(at: srcURL, to: tmpURL)
+            try Self.copyFileStreaming(
+                from: srcURL,
+                to: tmpURL,
+                label: "Copying \(srcURL.lastPathComponent)"
+            ) { stage, frac in
+                Task { @MainActor in
+                    OnDeviceBuilder.shared.updateProgress(stage: stage, fraction: 0.05 + frac * 0.85)
+                }
+            }
             _ = Darwin.chmod(tmpURL.path, 0o644)
             if fm.fileExists(atPath: destURL.path) {
                 guard Darwin.rename(tmpURL.path, destURL.path) == 0 else {

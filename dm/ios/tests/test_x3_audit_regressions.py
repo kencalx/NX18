@@ -135,10 +135,14 @@ class X3AuditRegressions(unittest.TestCase):
         self.assertIn('NX18DuoCompanionEnabled', settings)
 
     def test_h_ios_file_pickers_avoid_folder_mixing_and_file_importer(self):
-        # iOS Beam console views and Ray iOS must not use SwiftUI .fileImporter (which hardcodes
-        # asCopy: false and collides across nested/sibling modifiers), and must never mix
-        # UTType.folder with file types (which greys out all files in UIDocumentPickerViewController).
+        # iOS Beam, Gate, and Ray views must present UIDocumentPickerViewController directly via
+        # UIKit (never via SwiftUI .fileImporter or a SwiftUI .sheet-wrapped UIViewControllerRepresentable,
+        # which leaves folder pickers stuck open when tapping Open inside nested sheets), and must
+        # never mix UTType.folder with file types.
         for rel in (
+            'dm/ios/Sources/NX18ProfileFlow.swift',
+            'dm/ios/Sources/Launcher.swift',
+            'beam/ios/Sources/Console/BeamIOSConsoleRootView.swift',
             'beam/ios/Sources/Console/ConsoleSettingsView.swift',
             'beam/ios/Sources/Console/ConsoleBuildImportView.swift',
             'beam/ios/Sources/Console/ConsoleAmiiboShelf.swift',
@@ -147,18 +151,31 @@ class X3AuditRegressions(unittest.TestCase):
         ):
             src = read(rel)
             self.assertNotIn('.fileImporter(', src, f'Unexpected .fileImporter in {rel}')
+            for legacy in ('NX18FolderPicker', 'ConsoleFolderPicker', 'ConsoleFilePicker', 'RayIOSFilePicker'):
+                self.assertIsNone(re.search(rf'\b{legacy}\b', src), f'Unexpected sheet-wrapped {legacy} in {rel}')
 
-        settings = read('beam/ios/Sources/Console/ConsoleSettingsView.swift')
-        picker = body(settings, 'struct ConsoleFilePicker: UIViewControllerRepresentable')
+        flow = read('dm/ios/Sources/NX18ProfileFlow.swift')
+        picker = body(flow, 'enum NX18IOSDocumentPicker')
         self.assertIn('$0 != .folder && $0 != .directory', picker)
         self.assertIn('UIDocumentPickerViewController(forOpeningContentTypes: resolvedTypes, asCopy: asCopy)', picker)
+        self.assertIn('presenter.present(picker, animated: true)', picker)
+        self.assertIn('controller.dismiss(animated: true)', picker)
         self.assertIn('fm.moveItem(at: src, to: dst)', picker)
+        after_read = body(flow, 'private func afterRead(_ found: NX18ProfileSync.Found?, folder: URL)')
+        self.assertIn('NX18IOSDocumentPicker.whenIdle', after_read)
+
+        ray = read('ray/ios/Sources/RayIOSRootView.swift')
+        ray_picker = body(ray, 'private enum RayIOSDocumentPicker')
+        self.assertIn('presenter.present(picker, animated: true)', ray_picker)
+        self.assertIn('controller.dismiss(animated: true)', ray_picker)
 
         mii = read('beam/ios/Sources/Console/MiiStudio/NX18MiiStudioView.swift')
-        self.assertIn('ConsoleFilePicker(asCopy: true)', mii)
-        self.assertIn('ConsoleFolderPicker {', mii)
-        # Ensure .fileImporter in shared MiiStudio is only in the macOS (#else) branch.
-        self.assertLess(mii.index('#if os(iOS)\n        .sheet(item: $iosModelPicker)'), mii.index('.fileImporter('))
+        self.assertIn('NX18IOSDocumentPicker.presentFiles(', mii)
+        self.assertIn('NX18IOSDocumentPicker.presentFolder', mii)
+        self.assertNotIn('ConsoleFilePicker', mii)
+        self.assertNotIn('ConsoleFolderPicker', mii)
+        # Ensure .fileImporter in shared MiiStudio is only in the macOS (#if os(macOS)) branch.
+        self.assertIn('#if os(macOS)\n        .fileImporter(', mii)
 
         cart_lib = read('beam/ios/Sources/Console/CartridgeLibrary.swift')
         is_ext = body(cart_lib, 'nonisolated static func isExternalURL(_ url: URL, documentsURL: URL) -> Bool')

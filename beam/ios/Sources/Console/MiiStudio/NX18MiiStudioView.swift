@@ -89,13 +89,6 @@ public struct NX18MiiStudioDashboardCard: View {
     @State private var store = NX18MiiStore.shared
     @State private var editingMii: NX18MiiCharInfo?
     @State private var showImportSheet = false
-    #if os(iOS)
-    private enum IOSMiiModelPickerKind: String, Identifiable {
-        case file, folder
-        var id: String { rawValue }
-    }
-    @State private var iosModelPicker: IOSMiiModelPickerKind?
-    #endif
     @State private var showMiiFileImporter = false
     @State private var showModelImporter = false
     @State private var studioCodeInput = ""
@@ -152,26 +145,7 @@ public struct NX18MiiStudioDashboardCard: View {
         .sheet(isPresented: $showImportSheet) {
             importMiiCodeSheet
         }
-        #if os(iOS)
-        .sheet(item: $iosModelPicker) { kind in
-            switch kind {
-            case .file:
-                ConsoleFilePicker(asCopy: true) { urls in
-                    iosModelPicker = nil
-                    handleMiiModelImport(.success(urls))
-                } onCancel: {
-                    iosModelPicker = nil
-                }
-            case .folder:
-                ConsoleFolderPicker { url in
-                    iosModelPicker = nil
-                    handleMiiModelImport(.success([url]))
-                } onCancel: {
-                    iosModelPicker = nil
-                }
-            }
-        }
-        #else
+        #if os(macOS)
         .fileImporter(
             isPresented: $showMiiFileImporter,
             allowedContentTypes: [.data, .item],
@@ -322,12 +296,16 @@ public struct NX18MiiStudioDashboardCard: View {
                 #if os(iOS)
                 Menu {
                     Button {
-                        iosModelPicker = .file
+                        NX18IOSDocumentPicker.presentFiles(asCopy: true) { urls in
+                            handleMiiModelImport(.success(urls))
+                        }
                     } label: {
                         Label("Choose File (.zip / .nca)…", systemImage: "doc.zipper")
                     }
                     Button {
-                        iosModelPicker = .folder
+                        NX18IOSDocumentPicker.presentFolder { url in
+                            handleMiiModelImport(.success([url]))
+                        }
                     } label: {
                         Label("Choose MiiModel Folder…", systemImage: "folder")
                     }
@@ -405,7 +383,10 @@ public struct NX18MiiStudioDashboardCard: View {
             HStack {
                 Button("Choose File…") {
                     #if os(iOS)
-                    showMiiFileImporter = true
+                    NX18IOSDocumentPicker.presentFiles(asCopy: true) { urls in
+                        showImportSheet = false
+                        handleMiiFileImport(.success(urls))
+                    }
                     #else
                     showImportSheet = false
                     showMiiFileImporter = true
@@ -432,17 +413,6 @@ public struct NX18MiiStudioDashboardCard: View {
             }
         }
         .padding(20)
-        #if os(iOS)
-        .sheet(isPresented: $showMiiFileImporter) {
-            ConsoleFilePicker(asCopy: true) { urls in
-                showMiiFileImporter = false
-                showImportSheet = false
-                handleMiiFileImport(.success(urls))
-            } onCancel: {
-                showMiiFileImporter = false
-            }
-        }
-        #endif
         #if os(macOS)
         .frame(width: 460)
         #endif

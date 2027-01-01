@@ -202,19 +202,9 @@ private struct GameHeroCard: View {
                     }
                 }
 
-                if let progress = vcJob?.activeProgress {
-                    VStack(alignment: .leading, spacing: 6) {
-                        NX18Bar(value: progress.fraction)
-                        HStack {
-                            Text("\(progress.step) · \(Int((progress.fraction * 100).rounded()))%")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Cancel", role: .cancel) {
-                                vcManager.cancelJob(gameID: game.id)
-                            }
-                            .controlSize(.small)
-                        }
+                if let job = vcJob, job.activeTelemetry != nil {
+                    VirtualCartProgressCard(job: job) {
+                        vcManager.cancelJob(gameID: game.id)
                     }
                 } else if case .failed(let msg) = vcJob {
                     HStack(spacing: 8) {
@@ -1137,6 +1127,188 @@ private struct GameLastBuildCard: View {
 }
 
 // MARK: - Build Progress & Languages Button & Title
+
+struct VirtualCartProgressCard: View {
+    let job: VirtualCartJobState
+    let onCancel: () -> Void
+
+    @State private var showDetails = false
+    @State private var liveDiskBytes: Int64 = 0
+    @State private var pulse = false
+
+    var body: some View {
+        if let info = job.activeTelemetry {
+            let t = info.telemetry
+            TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                let now = context.date
+                let pct = min(max(Int((info.fraction * 100).rounded()), 0), 100)
+                VStack(alignment: .leading, spacing: 8) {
+                    // Header: pulsing indicator + stage badge + step headline + % + Cancel
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(NX18Palette.cyan)
+                            .frame(width: 7, height: 7)
+                            .opacity(pulse ? 1.0 : 0.35)
+                            .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: pulse)
+
+                        if let t, t.stageCount > 0, t.stageIndex > 0 {
+                            Text("Stage \(t.stageIndex)/\(t.stageCount)")
+                                .font(.caption2.weight(.semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(NX18Palette.cyan)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(NX18Palette.cyan.opacity(0.16), in: Capsule())
+                        }
+
+                        Text(info.step)
+                            .font(.callout.weight(.medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+
+                        Spacer(minLength: 8)
+
+                        Text("\(pct)%")
+                            .font(.callout.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(NX18Palette.cyan)
+
+                        Button("Cancel", role: .cancel, action: onCancel)
+                            .controlSize(.small)
+                    }
+
+                    NX18Bar(value: info.fraction)
+
+                    // Live telemetry chips + ticking elapsed/ETA clock
+                    HStack(spacing: 8) {
+                        if let counter = t?.counterText {
+                            telemetryChip(counter, systemImage: "internaldrive", tint: .primary)
+                        }
+                        if let speed = t?.throughputText {
+                            telemetryChip(speed, systemImage: "speedometer", tint: NX18Palette.cyan)
+                        }
+                        if let blks = t?.blocksAndDedupText {
+                            telemetryChip(blks, systemImage: "square.grid.2x2", tint: .secondary)
+                        }
+                        if liveDiskBytes > 0 {
+                            telemetryChip("Disk: \(VirtualCartLiveTelemetry.formatBytes(Double(liveDiskBytes)))", systemImage: "opticaldiscdrive", tint: .secondary)
+                        }
+                        if let note = t?.note, !note.isEmpty {
+                            Text(note)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer(minLength: 6)
+                        if let t {
+                            let elapsed = t.elapsedText(at: now)
+                            let eta = t.etaDisplayText(at: now, fraction: info.fraction)
+                            Text(eta.map { "\(elapsed) · \($0)" } ?? "\(elapsed) elapsed")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    // Collapsible Details drawer: stage timings + live activity log
+                    if let t, (!t.stages.isEmpty || !t.recentLog.isEmpty) {
+                        DisclosureGroup("Details", isExpanded: $showDetails) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                if !t.stages.isEmpty {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        ForEach(t.stages) { st in
+                                            HStack(spacing: 6) {
+                                                if st.isCompleted {
+                                                    Image(systemName: "checkmark.circle.fill")
+                                                        .font(.caption)
+                                                        .foregroundStyle(NX18Palette.cyan)
+                                                } else if st.index == t.stageIndex {
+                                                    ProgressView().controlSize(.mini)
+                                                } else {
+                                                    Image(systemName: "circle")
+                                                        .font(.caption)
+                                                        .foregroundStyle(.tertiary)
+                                                }
+                                                Text("\(st.index). \(st.name)")
+                                                    .font(.caption.weight(st.index == t.stageIndex ? .semibold : .regular))
+                                                    .foregroundStyle(st.isCompleted ? .secondary : .primary)
+                                                if let detail = st.summary ?? st.detail, !detail.isEmpty {
+                                                    Text("· \(detail)")
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                        .lineLimit(1)
+                                                        .truncationMode(.tail)
+                                                }
+                                                Spacer()
+                                                Text(st.durationText(at: now))
+                                                    .font(.caption2.monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    }
+                                    .padding(8)
+                                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                }
+
+                                if !t.recentLog.isEmpty {
+                                    ScrollView {
+                                        LazyVStack(alignment: .leading, spacing: 2) {
+                                            ForEach(Array(t.recentLog.enumerated()), id: \.offset) { _, line in
+                                                Text(line)
+                                                    .font(.system(.caption2, design: .monospaced))
+                                                    .foregroundStyle(.secondary)
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                    .textSelection(.enabled)
+                                            }
+                                        }
+                                    }
+                                    .frame(maxHeight: 150)
+                                    .padding(8)
+                                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                }
+                            }
+                            .padding(.top, 4)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(10)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(NX18Palette.cyan.opacity(0.28), lineWidth: 1))
+            }
+            .onAppear { pulse = true }
+            .task(id: t?.outputFilePath) {
+                guard let path = t?.outputFilePath, !path.isEmpty else {
+                    liveDiskBytes = 0
+                    return
+                }
+                while !Task.isCancelled {
+                    let bytes = await Task.detached(priority: .utility) {
+                        VirtualCartLiveTelemetry.probeActiveDiskBytes(outputPath: path)
+                    }.value
+                    liveDiskBytes = bytes
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
+        }
+    }
+
+    private func telemetryChip(_ text: String, systemImage: String, tint: Color) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: systemImage)
+                .font(.caption2)
+                .foregroundStyle(tint)
+            Text(text)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(tint)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Color.primary.opacity(0.05), in: Capsule())
+    }
+}
 
 struct BuildProgressView: View {
     let job: BuildJob

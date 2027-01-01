@@ -14,7 +14,6 @@ use crate::nx_format::{
     extract_nx_to_cartridge, is_nx_file, peek_nx_title_id, NxArchive, NxPlayableManifest,
     NxVersionSummary, NX_NO,
 };
-use crate::shader_split_rs::split_shaders_from_sources;
 use anyhow::{anyhow, bail, Context, Result};
 use crc32fast::Hasher as Crc32;
 use flate2::read::GzDecoder;
@@ -1550,45 +1549,58 @@ where
         fs::create_dir_all(&patched_dir)?;
         fs::create_dir_all(&dm_dir)?;
         let threads = crate::par::default_threads().min(4);
+        let total_mods = extracted.modules.len();
         progress(
-            &format!("Rewriting {} ARM64 module(s)", extracted.modules.len()),
+            &format!("Rewriting ARM64 modules · 0 / {total_mods}"),
             0.40,
         );
-        let rewrite_results: Vec<(String, RewriteResult, Option<Vec<u8>>)> =
-            crate::par::par_try_map(&extracted.modules, threads, |_, mod_name| -> Result<_> {
-                let src_mod = extracted.exefs_dir.join(mod_name);
-                let raw = fs::read(&src_mod)
-                    .with_context(|| format!("read {}", src_mod.display()))?;
-                let loaded = load_nso_or_nro(&raw, mod_name)?;
-                let saved_main = if mod_name == "main" && may_need_local_shader_split {
-                    Some(loaded.image.clone())
-                } else {
-                    None
-                };
-                let rr = rewrite_loaded_module(
-                    loaded,
-                    &patched_dir,
-                    mod_name,
-                    &tid,
-                    bundled.as_ref(),
-                )?;
-                // Copy *.gates.tsv before *.gates.bin so loader.c accepts the fast binary table.
-                for ext in [
-                    "fixups.tsv",
-                    "gates.tsv",
-                    "gates.bin",
-                    "cuts.tsv",
-                    "obs.tsv",
-                    "changed.tsv",
-                ] {
-                    let src = patched_dir.join(format!("{mod_name}.{ext}"));
-                    if src.is_file() {
-                        fs::copy(&src, dm_dir.join(format!("{mod_name}.{ext}")))?;
+        let mut rewrite_results: Vec<(String, RewriteResult, Option<Vec<u8>>)> =
+            Vec::with_capacity(total_mods);
+        let mut done_mods = 0usize;
+        for chunk in extracted.modules.chunks(threads.max(1)) {
+            let chunk_res: Vec<(String, RewriteResult, Option<Vec<u8>>)> =
+                crate::par::par_try_map(chunk, threads, |_, mod_name| -> Result<_> {
+                    let src_mod = extracted.exefs_dir.join(mod_name);
+                    let raw = fs::read(&src_mod)
+                        .with_context(|| format!("read {}", src_mod.display()))?;
+                    let loaded = load_nso_or_nro(&raw, mod_name)?;
+                    let saved_main = if mod_name == "main" && may_need_local_shader_split {
+                        Some(loaded.image.clone())
+                    } else {
+                        None
+                    };
+                    let rr = rewrite_loaded_module(
+                        loaded,
+                        &patched_dir,
+                        mod_name,
+                        &tid,
+                        bundled.as_ref(),
+                    )?;
+                    // Copy *.gates.tsv before *.gates.bin so loader.c accepts the fast binary table.
+                    for ext in [
+                        "fixups.tsv",
+                        "gates.tsv",
+                        "gates.bin",
+                        "cuts.tsv",
+                        "obs.tsv",
+                        "changed.tsv",
+                    ] {
+                        let src = patched_dir.join(format!("{mod_name}.{ext}"));
+                        if src.is_file() {
+                            fs::copy(&src, dm_dir.join(format!("{mod_name}.{ext}")))?;
+                        }
                     }
-                }
-                Ok((mod_name.clone(), rr, saved_main))
-            })?;
-        progress("Finished rewriting ARM64 modules", 0.60);
+                    Ok((mod_name.clone(), rr, saved_main))
+                })?;
+            done_mods += chunk_res.len();
+            let last_name = chunk_res.last().map(|(n, _, _)| n.as_str()).unwrap_or("");
+            let frac = 0.40 + 0.20 * (done_mods as f64 / total_mods.max(1) as f64);
+            progress(
+                &format!("Rewriting ARM64 modules · {done_mods} / {total_mods} ({last_name})"),
+                frac,
+            );
+            rewrite_results.extend(chunk_res);
+        }
         for (mod_name, rr, saved_main) in rewrite_results {
             if mod_name == "main" {
                 main_build_id = rr.build_id.clone();
@@ -1864,7 +1876,7 @@ where
         primary_shader_imgs.push(final_romfs.clone());
         primary_shader_imgs.extend(staged_aoc_imgs.iter().cloned());
 
-        let split = split_shaders_from_sources(
+        let split = crate::shader_split_rs::split_shaders_from_sources_with_progress(
             &primary_shader_imgs,
             &staged_prog_imgs,
             is_switch2,
@@ -1874,6 +1886,9 @@ where
             &facts_path,
             &pairs_path,
             (key_skip_off, key_skip_len),
+            |step, sub_f| {
+                progress(step, 0.78 + 0.13 * sub_f.clamp(0.0, 1.0));
+            },
         )?;
         shader_count = split.shader_count;
 

@@ -100,7 +100,6 @@ struct ConsoleSettingsView: View {
     @State private var p12SheetError: String?
     @State private var showResignShareSheet: Bool = false
     @State private var importTarget: VaultImportKind?
-    @State private var showVaultPicker: Bool = false
     @State private var feedbackMessage: String?
 
     @State private var signingEnv = SigningEnvironment.shared
@@ -177,14 +176,6 @@ struct ConsoleSettingsView: View {
                 padToken = nil
             }
         }
-        .sheet(isPresented: $showVaultPicker) {
-            ConsoleFilePicker(asCopy: true) { urls in
-                showVaultPicker = false
-                handleVaultImport(.success(urls))
-            } onCancel: {
-                showVaultPicker = false
-            }
-        }
         .sheet(isPresented: $showP12PasswordSheet) {
             p12PasswordVerificationSheet
                 .presentationDetents([.medium])
@@ -216,8 +207,8 @@ struct ConsoleSettingsView: View {
                     NX18Appearance.current = appearance
                 }),
                 ("folder", "iCloud NX 18 Folder", "folder.badge.plus", { profileFlow.chooseFolder(pad: true) }),
-                ("p12", "Import .p12", "key.fill", { importTarget = .p12; showVaultPicker = true }),
-                ("prodkeys", "Import prod.keys", "lock.doc.fill", { importTarget = .prodKeys; showVaultPicker = true }),
+                ("p12", "Import .p12", "key.fill", { presentVaultPicker(for: .p12) }),
+                ("prodkeys", "Import prod.keys", "lock.doc.fill", { presentVaultPicker(for: .prodKeys) }),
                 ("widget", "Widget Direct Play: \(widgetDirectPlayDefault ? "On" : "Off")", "square.grid.2x2", { widgetDirectPlayDefault.toggle() }),
                 ("tv", "Auto-Docked TV: \(tvAutoDocked ? "On" : "Off")", "tv.fill", { tvAutoDocked.toggle() }),
             ]
@@ -262,7 +253,7 @@ struct ConsoleSettingsView: View {
 
     private var hasChildModalOpen: Bool {
         showHelpSheet || showDiagnosticsForGame != nil || showP12PasswordSheet
-            || showVaultPicker || showResignShareSheet || offloadTargetGame != nil
+            || NX18IOSDocumentPicker.isPresenting || showResignShareSheet || offloadTargetGame != nil
             || profileFlow.photoPicking || profileFlow.crop != nil
             || profileFlow.nameEditing || profileFlow.folderPicking || profileFlow.question != nil
     }
@@ -689,7 +680,7 @@ struct ConsoleSettingsView: View {
                 }
             }
 
-            if let note = discordNote ?? profileFlow.note {
+            if let note = discordNote {
                 Text(note)
                     .nxFont(.caption)
                     .foregroundStyle(GateColor.line)
@@ -767,6 +758,25 @@ struct ConsoleSettingsView: View {
                 }
             }
 
+            if let busy = profileFlow.busy {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).tint(GateColor.line)
+                    Text(busy)
+                        .nxFont(.caption)
+                        .foregroundStyle(GateColor.muted)
+                }
+            } else if let folderNote = profileFlow.note {
+                Text(folderNote)
+                    .nxFont(.caption)
+                    .foregroundStyle(IOSWidgetTheme.coral)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text("Tip: Tap inside your NX 18 subfolder so its name is at the top, then tap Open.")
+                .nxFont(.caption2)
+                .foregroundStyle(GateColor.muted)
+                .fixedSize(horizontal: false, vertical: true)
+
             if case .chosen = profile.folderState {
                 Toggle("Sync Game Saves via NX 18 Folder", isOn: Binding(
                     get: { profileFlow.cloudShared },
@@ -834,8 +844,7 @@ struct ConsoleSettingsView: View {
                 .foregroundStyle(GateColor.muted)
 
             vaultRow("Signing Certificate (.p12)", loaded: packaging.hasP12) {
-                importTarget = .p12
-                showVaultPicker = true
+                presentVaultPicker(for: .p12)
             }
 
             if let info = packaging.p12Info {
@@ -915,16 +924,14 @@ struct ConsoleSettingsView: View {
             }
 
             vaultRow("Provisioning Profile (.mobileprovision)", loaded: packaging.hasMobileProvision) {
-                importTarget = .mobileprovision
-                showVaultPicker = true
+                presentVaultPicker(for: .mobileprovision)
             }
             vaultRow(
                 "Console Keys (prod.keys)",
                 subtitle: "Optional for .nx carts — only needed to convert NSP/XCI/NSZ on device.",
                 loaded: packaging.hasProdKeys
             ) {
-                importTarget = .prodKeys
-                showVaultPicker = true
+                presentVaultPicker(for: .prodKeys)
             }
 
             if packaging.hasP12 || packaging.hasMobileProvision || packaging.hasProdKeys {
@@ -1646,6 +1653,13 @@ struct ConsoleSettingsView: View {
 
     // MARK: - Helpers
 
+    private func presentVaultPicker(for kind: VaultImportKind) {
+        importTarget = kind
+        NX18IOSDocumentPicker.presentFiles(asCopy: true) { urls in
+            handleVaultImport(.success(urls))
+        }
+    }
+
     private func handleVaultImport(_ result: Result<[URL], Error>) {
         guard case .success(let urls) = result, let url = urls.first, let target = importTarget else { return }
         do {
@@ -1656,7 +1670,9 @@ struct ConsoleSettingsView: View {
                 pendingP12Filename = url.lastPathComponent
                 p12Password = ""
                 p12SheetError = nil
-                showP12PasswordSheet = true
+                NX18IOSDocumentPicker.whenIdle {
+                    showP12PasswordSheet = true
+                }
             case .mobileprovision:
                 try packaging.importMobileProvision(from: url)
                 feedbackMessage = "Imported .mobileprovision into Keychain."
@@ -1666,168 +1682,6 @@ struct ConsoleSettingsView: View {
             }
         } catch {
             feedbackMessage = error.localizedDescription
-        }
-    }
-}
-
-/// UIKit document picker for selecting files (`asCopy: true` by default so files remain selectable
-/// across iCloud Drive and third-party File Providers even under third-party / FlareStore certs
-/// where Open-in-Place is unavailable). Always strips `.folder`/`.directory` so iOS never enters
-/// folder-only mode where regular files are greyed out, and synchronously moves inbox copies into
-/// `tmp/nx18-picked/<uuid>/<filename>` before `didPickDocumentsAt` returns.
-struct ConsoleFilePicker: UIViewControllerRepresentable {
-    var contentTypes: [UTType] = [.item, .data, .content]
-    var allowsMultipleSelection: Bool = false
-    var asCopy: Bool = true
-    let onPick: ([URL]) -> Void
-    let onCancel: () -> Void
-
-    static var stagingRootURL: URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("nx18-picked", isDirectory: true)
-    }
-
-    static func cleanupStaleStaging(olderThan maxAge: TimeInterval = 3600) {
-        let fm = FileManager.default
-        let root = stagingRootURL
-        guard let entries = try? fm.contentsOfDirectory(
-            at: root,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else { return }
-        let cutoff = Date().addingTimeInterval(-maxAge)
-        for entry in entries {
-            let mtime = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            if mtime < cutoff {
-                try? fm.removeItem(at: entry)
-            }
-        }
-    }
-
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        Self.cleanupStaleStaging()
-        let safeTypes = contentTypes.filter { $0 != .folder && $0 != .directory }
-        let resolvedTypes = safeTypes.isEmpty ? [.item, .data, .content] : safeTypes
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: resolvedTypes, asCopy: asCopy)
-        picker.allowsMultipleSelection = allowsMultipleSelection
-        picker.delegate = context.coordinator
-        picker.presentationController?.delegate = context.coordinator
-        return picker
-    }
-
-    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(asCopy: asCopy, onPick: onPick, onCancel: onCancel)
-    }
-
-    final class Coordinator: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
-        let asCopy: Bool
-        let onPick: ([URL]) -> Void
-        let onCancel: () -> Void
-        private var finished = false
-
-        init(asCopy: Bool, onPick: @escaping ([URL]) -> Void, onCancel: @escaping () -> Void) {
-            self.asCopy = asCopy
-            self.onPick = onPick
-            self.onCancel = onCancel
-        }
-
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            guard !finished else { return }
-            finished = true
-            guard !urls.isEmpty else {
-                onCancel()
-                return
-            }
-            if !asCopy {
-                onPick(urls)
-                return
-            }
-            let fm = FileManager.default
-            var staged: [URL] = []
-            for src in urls {
-                let batchDir = ConsoleFilePicker.stagingRootURL.appendingPathComponent(UUID().uuidString, isDirectory: true)
-                do {
-                    try fm.createDirectory(at: batchDir, withIntermediateDirectories: true)
-                    let dst = batchDir.appendingPathComponent(src.lastPathComponent)
-                    if (try? fm.moveItem(at: src, to: dst)) != nil {
-                        staged.append(dst)
-                    } else {
-                        let scoped = src.startAccessingSecurityScopedResource()
-                        defer { if scoped { src.stopAccessingSecurityScopedResource() } }
-                        try fm.copyItem(at: src, to: dst)
-                        staged.append(dst)
-                    }
-                } catch {
-                    try? fm.removeItem(at: batchDir)
-                }
-            }
-            if staged.isEmpty {
-                onCancel()
-            } else {
-                onPick(staged)
-            }
-        }
-
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            guard !finished else { return }
-            finished = true
-            onCancel()
-        }
-
-        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-            guard !finished else { return }
-            finished = true
-            onCancel()
-        }
-    }
-}
-
-/// Live folder picker (`asCopy: false`) so iOS grants a persistent security-scoped bookmark on the user's iCloud Drive folder.
-struct ConsoleFolderPicker: UIViewControllerRepresentable {
-    let onPick: (URL) -> Void
-    let onCancel: () -> Void
-
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
-        picker.allowsMultipleSelection = false
-        picker.delegate = context.coordinator
-        picker.presentationController?.delegate = context.coordinator
-        return picker
-    }
-
-    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onPick: onPick, onCancel: onCancel)
-    }
-
-    final class Coordinator: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
-        let onPick: (URL) -> Void
-        let onCancel: () -> Void
-        private var finished = false
-
-        init(onPick: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
-            self.onPick = onPick
-            self.onCancel = onCancel
-        }
-
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            guard !finished else { return }
-            finished = true
-            if let url = urls.first { onPick(url) } else { onCancel() }
-        }
-
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            guard !finished else { return }
-            finished = true
-            onCancel()
-        }
-
-        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-            guard !finished else { return }
-            finished = true
-            onCancel()
         }
     }
 }

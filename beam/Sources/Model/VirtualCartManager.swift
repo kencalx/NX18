@@ -507,12 +507,330 @@ struct VirtualCartPackResult: Codable, Sendable, Equatable {
     }
 }
 
+struct VirtualCartStageRecord: Equatable, Sendable, Identifiable {
+    var index: Int
+    var total: Int
+    var name: String
+    var detail: String?
+    var startedAt: Date
+    var endedAt: Date?
+    var summary: String?
+
+    var id: Int { index }
+    var isCompleted: Bool { endedAt != nil }
+
+    func durationText(at now: Date) -> String {
+        let secs = max(0, (endedAt ?? now).timeIntervalSince(startedAt))
+        if secs < 60 {
+            return String(format: "%.1fs", secs)
+        }
+        let totalSecs = Int(secs.rounded(.down))
+        return String(format: "%d:%02d", totalSecs / 60, totalSecs % 60)
+    }
+}
+
+struct VirtualCartLiveTelemetry: Equatable, Sendable {
+    var startedAt: Date
+    var stageIndex: Int
+    var stageCount: Int
+    var stageName: String
+    var subStep: String
+    var done: Double?
+    var total: Double?
+    var unit: String?
+    var rateBytesPerSec: Double?
+    var itemsPerSec: Double?
+    var etaSeconds: Double?
+    var uniqueBlocks: UInt64?
+    var dedupSavedBytes: UInt64?
+    var note: String?
+    var outputFilePath: String?
+    var stages: [VirtualCartStageRecord] = []
+    var recentLog: [String] = []
+
+    nonisolated static func formatDuration(_ seconds: TimeInterval) -> String {
+        let s = max(0, Int(seconds.rounded(.down)))
+        if s >= 3600 {
+            return String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+        }
+        return String(format: "%02d:%02d", s / 60, s % 60)
+    }
+
+    nonisolated static func formatBytes(_ bytes: Double) -> String {
+        let kb = 1024.0
+        let mb = kb * 1024.0
+        let gb = mb * 1024.0
+        if bytes >= gb { return String(format: "%.2f GB", bytes / gb) }
+        if bytes >= mb { return String(format: "%.1f MB", bytes / mb) }
+        if bytes >= kb { return String(format: "%.0f KB", bytes / kb) }
+        return "\(Int(bytes.rounded())) B"
+    }
+
+    nonisolated static func formatCount(_ v: Double) -> String {
+        let nf = NumberFormatter()
+        nf.numberStyle = .decimal
+        nf.maximumFractionDigits = 0
+        return nf.string(from: NSNumber(value: Int64(v.rounded()))) ?? "\(Int64(v.rounded()))"
+    }
+
+    var counterText: String? {
+        guard let done else { return nil }
+        let u = (unit ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if u == "B" || u.caseInsensitiveCompare("bytes") == .orderedSame {
+            if let total, total > 0 {
+                return "\(Self.formatBytes(done)) / \(Self.formatBytes(total))"
+            }
+            return done > 0 ? Self.formatBytes(done) : nil
+        }
+        let suffix = u.isEmpty ? "" : " \(u)"
+        if let total, total > 0 {
+            return "\(Self.formatCount(done)) / \(Self.formatCount(total))\(suffix)"
+        }
+        return done > 0 ? "\(Self.formatCount(done))\(suffix)" : nil
+    }
+
+    var throughputText: String? {
+        if let bps = rateBytesPerSec, bps >= 1024 {
+            if bps >= 1024 * 1024 {
+                return String(format: "%.0f MB/s", bps / (1024 * 1024))
+            }
+            return String(format: "%.0f KB/s", bps / 1024)
+        }
+        if let ips = itemsPerSec, ips >= 0.1 {
+            let u = (unit ?? "items").trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = u.isEmpty ? "items" : u
+            return ips >= 10
+                ? String(format: "%.0f %@/s", ips, label)
+                : String(format: "%.1f %@/s", ips, label)
+        }
+        return nil
+    }
+
+    var blocksAndDedupText: String? {
+        guard let blocks = uniqueBlocks, blocks > 0 else { return nil }
+        var out = "\(Self.formatCount(Double(blocks))) blks"
+        if let saved = dedupSavedBytes, saved >= (16 << 20) {
+            out += " · \(Self.formatBytes(Double(saved))) saved"
+        }
+        return out
+    }
+
+    func elapsedText(at now: Date) -> String {
+        Self.formatDuration(now.timeIntervalSince(startedAt))
+    }
+
+    func etaDisplayText(at now: Date, fraction: Double) -> String? {
+        if let etaSeconds, etaSeconds.isFinite, etaSeconds >= 1 {
+            return "~\(Self.formatDuration(etaSeconds)) left"
+        }
+        let elapsed = now.timeIntervalSince(startedAt)
+        if elapsed >= 4.0, fraction >= 0.04, fraction < 0.985 {
+            let projected = elapsed * (1.0 - fraction) / fraction
+            if projected.isFinite, projected >= 1, projected < 6 * 3600 {
+                return "~\(Self.formatDuration(projected)) left"
+            }
+        }
+        return nil
+    }
+
+    /// Lightweight off-main disk probe of the output `.nx` or its active `.partial.*` / `.enrich.*` sibling.
+    nonisolated static func probeActiveDiskBytes(outputPath: String?) -> Int64 {
+        guard let outputPath, !outputPath.isEmpty else { return 0 }
+        let url = URL(fileURLWithPath: outputPath)
+        let fm = FileManager.default
+        let fname = url.lastPathComponent
+        let parent = url.deletingLastPathComponent()
+        var best: Int64 = 0
+        if let attrs = try? fm.attributesOfItem(atPath: url.path),
+           let sz = attrs[.size] as? NSNumber {
+            best = max(best, sz.int64Value)
+        }
+        let partialPrefix = ".\(fname).partial."
+        let enrichPrefix = ".\(fname).enrich."
+        if let entries = try? fm.contentsOfDirectory(atPath: parent.path) {
+            for name in entries where name.hasPrefix(partialPrefix) || name.hasPrefix(enrichPrefix) {
+                let p = parent.appending(path: name).path
+                if let attrs = try? fm.attributesOfItem(atPath: p),
+                   let sz = attrs[.size] as? NSNumber {
+                    best = max(best, sz.int64Value)
+                }
+            }
+        }
+        return best
+    }
+}
+
+final class VirtualCartTelemetryTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var state: VirtualCartLiveTelemetry
+    private var lastDoneSample: (done: Double, unit: String, time: Date)?
+    private var lastLogKey: String = ""
+
+    init(
+        initialStageName: String,
+        initialSubStep: String = "",
+        stageCount: Int = 0,
+        outputFilePath: String? = nil,
+        startedAt: Date = Date()
+    ) {
+        self.state = VirtualCartLiveTelemetry(
+            startedAt: startedAt,
+            stageIndex: stageCount > 0 ? 1 : 0,
+            stageCount: stageCount,
+            stageName: initialStageName,
+            subStep: initialSubStep,
+            outputFilePath: outputFilePath
+        )
+    }
+
+    private func timestampPrefix(_ now: Date) -> String {
+        "[\(VirtualCartLiveTelemetry.formatDuration(now.timeIntervalSince(state.startedAt)))]"
+    }
+
+    private func appendLogLocked(_ line: String, dedupKey: String? = nil, now: Date) {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let dedupKey, dedupKey == lastLogKey { return }
+        if let dedupKey { lastLogKey = dedupKey }
+        let entry = "\(timestampPrefix(now)) \(trimmed)"
+        if state.recentLog.last == entry { return }
+        state.recentLog.append(entry)
+        if state.recentLog.count > 50 {
+            state.recentLog.removeFirst(state.recentLog.count - 50)
+        }
+    }
+
+    func recordStage(k: Int, n: Int, name: String, step: String?) -> VirtualCartLiveTelemetry {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        for i in state.stages.indices where state.stages[i].endedAt == nil && state.stages[i].index < k {
+            state.stages[i].endedAt = now
+        }
+        if let existing = state.stages.firstIndex(where: { $0.index == k }) {
+            state.stages[existing].name = name
+            state.stages[existing].detail = step
+        } else {
+            state.stages.append(VirtualCartStageRecord(
+                index: k,
+                total: max(n, k),
+                name: name,
+                detail: step,
+                startedAt: now
+            ))
+        }
+        state.stageIndex = k
+        state.stageCount = max(n, state.stageCount)
+        state.stageName = name
+        state.subStep = step ?? ""
+        state.done = nil
+        state.total = nil
+        state.unit = nil
+        state.rateBytesPerSec = nil
+        state.itemsPerSec = nil
+        state.etaSeconds = nil
+        state.note = nil
+        lastDoneSample = nil
+        let msg = (step?.isEmpty == false) ? "Stage \(k)/\(max(n, k)): \(name) — \(step!)" : "Stage \(k)/\(max(n, k)): \(name)"
+        appendLogLocked(msg, dedupKey: "stage:\(k):\(name)", now: now)
+        return state
+    }
+
+    func recordProgress(
+        k: Int? = nil,
+        stageName: String? = nil,
+        step: String,
+        done: Double? = nil,
+        total: Double? = nil,
+        unit: String? = nil,
+        rateBps: Double? = nil,
+        eta: Double? = nil,
+        blocks: UInt64? = nil,
+        dedupSavedBytes: UInt64? = nil,
+        note: String? = nil
+    ) -> VirtualCartLiveTelemetry {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        if let k, k > 0 { state.stageIndex = k }
+        if let stageName, !stageName.isEmpty { state.stageName = stageName }
+        state.subStep = step
+        if let done { state.done = done }
+        if let total { state.total = total }
+        if let unit, !unit.isEmpty { state.unit = unit }
+        if let blocks, blocks > 0 { state.uniqueBlocks = blocks }
+        if let dedupSavedBytes, dedupSavedBytes > 0 { state.dedupSavedBytes = dedupSavedBytes }
+        if let note, !note.isEmpty { state.note = note }
+
+        if let rateBps, rateBps > 0 {
+            state.rateBytesPerSec = rateBps
+            state.itemsPerSec = nil
+        } else if let done, let u = state.unit {
+            if let prev = lastDoneSample, prev.unit == u, done > prev.done {
+                let dt = now.timeIntervalSince(prev.time)
+                if dt >= 0.4 {
+                    let rate = (done - prev.done) / dt
+                    if u == "B" || u.caseInsensitiveCompare("bytes") == .orderedSame {
+                        state.rateBytesPerSec = rate
+                        state.itemsPerSec = nil
+                    } else {
+                        state.itemsPerSec = rate
+                        state.rateBytesPerSec = nil
+                    }
+                    lastDoneSample = (done, u, now)
+                }
+            } else if lastDoneSample == nil || lastDoneSample?.unit != u || done < (lastDoneSample?.done ?? 0) {
+                lastDoneSample = (done, u, now)
+            }
+        }
+        state.etaSeconds = eta
+
+        let prefixKey = step.components(separatedBy: " · ").first ?? step
+        if !prefixKey.isEmpty {
+            appendLogLocked(prefixKey, dedupKey: "prog:\(state.stageIndex):\(prefixKey)", now: now)
+        }
+        return state
+    }
+
+    func recordStageEnd(k: Int, summary: String?) -> VirtualCartLiveTelemetry {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        if let idx = state.stages.firstIndex(where: { $0.index == k }) {
+            state.stages[idx].endedAt = now
+            if let summary, !summary.isEmpty {
+                state.stages[idx].summary = summary
+                appendLogLocked("\(state.stages[idx].name): \(summary)", now: now)
+            }
+        }
+        return state
+    }
+
+    func recordLog(_ text: String) -> VirtualCartLiveTelemetry {
+        lock.lock()
+        defer { lock.unlock() }
+        appendLogLocked(text, now: Date())
+        return state
+    }
+
+    func snapshot(subStep: String? = nil) -> VirtualCartLiveTelemetry {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        if let subStep, !subStep.isEmpty {
+            state.subStep = subStep
+            appendLogLocked(subStep, dedupKey: "snap:\(subStep)", now: now)
+        }
+        return state
+    }
+}
+
 enum VirtualCartJobState: Equatable, Sendable {
     case scanning
     case verifying
-    case packing(step: String, fraction: Double)
-    case loading(step: String, fraction: Double)
-    case enriching(step: String, fraction: Double)
+    case packing(step: String, fraction: Double, telemetry: VirtualCartLiveTelemetry? = nil)
+    case loading(step: String, fraction: Double, telemetry: VirtualCartLiveTelemetry? = nil)
+    case enriching(step: String, fraction: Double, telemetry: VirtualCartLiveTelemetry? = nil)
     case completed(VirtualCartPackResult, switchedSource: Bool)
     case loadedMac(appURL: URL)
     case enriched(nxURL: URL)
@@ -527,10 +845,23 @@ enum VirtualCartJobState: Equatable, Sendable {
 
     var activeProgress: (step: String, fraction: Double)? {
         switch self {
-        case .packing(let step, let fraction),
-             .loading(let step, let fraction),
-             .enriching(let step, let fraction):
+        case .packing(let step, let fraction, _),
+             .loading(let step, let fraction, _),
+             .enriching(let step, let fraction, _):
             return (step, fraction)
+        default:
+            return nil
+        }
+    }
+
+    var activeTelemetry: (kindLabel: String, step: String, fraction: Double, telemetry: VirtualCartLiveTelemetry?)? {
+        switch self {
+        case .packing(let step, let fraction, let telemetry):
+            return ("Building Virtual Cart", step, fraction, telemetry)
+        case .loading(let step, let fraction, let telemetry):
+            return ("Loading on Mac", step, fraction, telemetry)
+        case .enriching(let step, let fraction, let telemetry):
+            return ("Updating Virtual Cart", step, fraction, telemetry)
         default:
             return nil
         }
@@ -547,11 +878,11 @@ enum VirtualCartJobState: Equatable, Sendable {
             return "Scanning packages…"
         case .verifying:
             return "Verifying .nx…"
-        case .packing(_, let fraction):
+        case .packing(_, let fraction, _):
             return "Converting to .nx · \(min(max(Int((fraction * 100).rounded()), 0), 100))%"
-        case .loading(_, let fraction):
+        case .loading(_, let fraction, _):
             return "Loading .nx · \(min(max(Int((fraction * 100).rounded()), 0), 100))%"
-        case .enriching(_, let fraction):
+        case .enriching(_, let fraction, _):
             return "Updating .nx · \(min(max(Int((fraction * 100).rounded()), 0), 100))%"
         case .completed, .loadedMac, .enriched, .failed:
             return nil
@@ -896,7 +1227,17 @@ enum VirtualCartUpgradeClassifier {
             return
         }
 
-        jobs[gameID] = .packing(step: "Preparing Virtual Cart spec…", fraction: 0.02)
+        let tracker = VirtualCartTelemetryTracker(
+            initialStageName: "Pack .nx",
+            initialSubStep: "Preparing Virtual Cart spec…",
+            stageCount: 1,
+            outputFilePath: outputURL.path
+        )
+        jobs[gameID] = .packing(
+            step: "Preparing Virtual Cart spec…",
+            fraction: 0.02,
+            telemetry: tracker.snapshot()
+        )
 
         struct PackSpecPayload: Encodable {
             let base_path: String
@@ -914,6 +1255,14 @@ enum VirtualCartUpgradeClassifier {
             let ev: String
             let step: String?
             let frac: Double?
+            let done: Double?
+            let total: Double?
+            let unit: String?
+            let eta: Double?
+            let rateBps: Double?
+            let blocks: UInt64?
+            let dedupSavedBytes: UInt64?
+            let note: String?
             let message: String?
             let result: VirtualCartPackResult?
         }
@@ -953,11 +1302,25 @@ enum VirtualCartUpgradeClassifier {
                           let ev = try? Self.decoder().decode(PackEventHead.self, from: d) else { return }
                     switch ev.ev {
                     case "progress":
-                        let step = ev.step ?? "Packing Virtual Cart…"
+                        let rawStep = ev.step ?? "Packing Virtual Cart…"
+                        let step = rawStep == "Complete" ? "Verifying sealed N18C archive" : rawStep
                         let frac = min(max(ev.frac ?? 0, 0), 0.99)
+                        let snap = tracker.recordProgress(
+                            k: 1,
+                            stageName: "Pack .nx",
+                            step: step,
+                            done: ev.done,
+                            total: ev.total,
+                            unit: ev.unit,
+                            rateBps: ev.rateBps,
+                            eta: ev.eta,
+                            blocks: ev.blocks,
+                            dedupSavedBytes: ev.dedupSavedBytes,
+                            note: ev.note
+                        )
                         Task { @MainActor in
                             if case .packing = self.jobs[gameID] {
-                                self.jobs[gameID] = .packing(step: step, fraction: frac)
+                                self.jobs[gameID] = .packing(step: step, fraction: frac, telemetry: snap)
                             }
                         }
                     case "result":
@@ -1220,7 +1583,17 @@ enum VirtualCartUpgradeClassifier {
         let workDir = Self.workDir(for: game, inspection: inspections[gameID], buildSpace: library.settings.buildSpace)
         let title = game.title
 
-        jobs[gameID] = .packing(step: "Preparing playable Virtual Cart…", fraction: 0.02)
+        let tracker = VirtualCartTelemetryTracker(
+            initialStageName: "Preparing Virtual Cart",
+            initialSubStep: "Preparing playable Virtual Cart…",
+            stageCount: target == .universal ? 4 : 3,
+            outputFilePath: outputURL.path
+        )
+        jobs[gameID] = .packing(
+            step: "Preparing playable Virtual Cart…",
+            fraction: 0.02,
+            telemetry: tracker.snapshot()
+        )
 
         await BuildActivity.withActivity("Building Virtual Cart for \(title)") {
             var sourceForTool = game.source
@@ -1249,7 +1622,8 @@ enum VirtualCartUpgradeClassifier {
                     compressZstd: compressZstd,
                     includeVersions: includeVersions,
                     includeDLCIDs: includeDLCIDs,
-                    titleId: game.identity?.titleId
+                    titleId: game.identity?.titleId,
+                    tracker: tracker
                 )
                 if !ok { return }
                 sourceForTool = outputURL
@@ -1315,9 +1689,17 @@ enum VirtualCartUpgradeClassifier {
                         stageState.set((s.k, s.n, s.name))
                         let label = (s.step?.isEmpty == false) ? "\(s.name) · \(s.step!)" : s.name
                         let frac = s.n > 0 ? min(max(Double(max(s.k - 1, 0)) / Double(s.n), 0.01), 0.99) : 0.05
+                        let snap = tracker.recordStage(k: s.k, n: s.n, name: s.name, step: s.step)
                         Task { @MainActor in
                             if case .packing = self.jobs[gameID] {
-                                self.jobs[gameID] = .packing(step: label, fraction: frac)
+                                self.jobs[gameID] = .packing(step: label, fraction: frac, telemetry: snap)
+                            }
+                        }
+                    case .stageEnd(let e):
+                        let snap = tracker.recordStageEnd(k: e.k, summary: e.summary)
+                        Task { @MainActor in
+                            if case .packing(let step, let frac, _) = self.jobs[gameID] {
+                                self.jobs[gameID] = .packing(step: step, fraction: frac, telemetry: snap)
                             }
                         }
                     case .progress(let p):
@@ -1325,16 +1707,39 @@ enum VirtualCartUpgradeClassifier {
                         let count = max(st.count, 1)
                         let idx = p.k > 0 ? p.k : st.index
                         let stageName = p.name.isEmpty ? st.name : p.name
-                        let label = (p.step?.isEmpty == false) ? "\(stageName) · \(p.step!)" : stageName
+                        let rawStep = p.step ?? ""
+                        let cleanStep = rawStep == "Complete" ? "Verifying sealed N18C archive" : rawStep
+                        let label = !cleanStep.isEmpty ? "\(stageName) · \(cleanStep)" : stageName
                         let stageFrac = p.frac ?? 0
-                        let overall = min(max((Double(max(idx - 1, 0)) + stageFrac) / Double(count), 0.01), 0.99)
+                        let overall = min(max((Double(max(idx - 1, 0)) + stageFrac) / Double(count), 0.01), 0.985)
+                        let snap = tracker.recordProgress(
+                            k: idx,
+                            stageName: stageName,
+                            step: cleanStep.isEmpty ? stageName : cleanStep,
+                            done: p.done,
+                            total: p.total,
+                            unit: p.unit,
+                            rateBps: p.rateBps,
+                            eta: p.eta,
+                            blocks: p.blocks,
+                            dedupSavedBytes: p.dedupSavedBytes,
+                            note: p.note
+                        )
                         Task { @MainActor in
                             if case .packing = self.jobs[gameID] {
-                                self.jobs[gameID] = .packing(step: label, fraction: overall)
+                                self.jobs[gameID] = .packing(step: label, fraction: overall, telemetry: snap)
                             }
                         }
-                    case .say(let s) where s.isError:
-                        lastRed.set(s.text)
+                    case .say(let s):
+                        if s.isError {
+                            lastRed.set(s.text)
+                        }
+                        let snap = tracker.recordLog(s.text)
+                        Task { @MainActor in
+                            if case .packing(let step, let frac, _) = self.jobs[gameID] {
+                                self.jobs[gameID] = .packing(step: step, fraction: frac, telemetry: snap)
+                            }
+                        }
                     case .game(let g):
                         gameEv.set(g)
                     case .art(let a):
@@ -1344,6 +1749,10 @@ enum VirtualCartUpgradeClassifier {
                     }
                 }
 
+                if case .packing = jobs[gameID] {
+                    let snap = tracker.snapshot(subStep: "Cleaning temporary build scratch…")
+                    jobs[gameID] = .packing(step: "Cleaning temporary build scratch…", fraction: 0.985, telemetry: snap)
+                }
                 await Task.detached(priority: .utility) { BuildCleanup.cleanTempFiles(in: workDir) }.value
 
                 if Task.isCancelled {
@@ -1357,7 +1766,8 @@ enum VirtualCartUpgradeClassifier {
                 }
 
                 if case .packing = jobs[gameID] {
-                    jobs[gameID] = .packing(step: "Finalizing Virtual Cart…", fraction: 0.99)
+                    let snap = tracker.snapshot(subStep: "Inspecting sealed N18C Virtual Cart…")
+                    jobs[gameID] = .packing(step: "Inspecting sealed N18C Virtual Cart…", fraction: 0.99, telemetry: snap)
                 }
 
                 if let i = library.games.firstIndex(where: { $0.id == gameID }) {
@@ -1455,7 +1865,8 @@ enum VirtualCartUpgradeClassifier {
         compressZstd: Bool,
         includeVersions: [UInt32]? = nil,
         includeDLCIDs: [String]? = nil,
-        titleId: String? = nil
+        titleId: String? = nil,
+        tracker: VirtualCartTelemetryTracker? = nil
     ) async -> Bool {
         struct PackSpecPayload: Encodable {
             let base_path: String
@@ -1472,6 +1883,14 @@ enum VirtualCartUpgradeClassifier {
             let ev: String
             let step: String?
             let frac: Double?
+            let done: Double?
+            let total: Double?
+            let unit: String?
+            let eta: Double?
+            let rateBps: Double?
+            let blocks: UInt64?
+            let dedupSavedBytes: UInt64?
+            let note: String?
             let message: String?
         }
         let payload = PackSpecPayload(
@@ -1501,11 +1920,25 @@ enum VirtualCartUpgradeClassifier {
                       let ev = try? Self.decoder().decode(PackEventHead.self, from: d) else { return }
                 switch ev.ev {
                 case "progress":
-                    let step = ev.step ?? "Packing selected packages…"
+                    let rawStep = ev.step ?? "Packing selected packages…"
+                    let step = rawStep == "Complete" ? "Verifying packed .nx archive" : rawStep
                     let frac = min(max((ev.frac ?? 0) * 0.25, 0.01), 0.25)
+                    let snap = tracker?.recordProgress(
+                        k: 1,
+                        stageName: "Pack .nx",
+                        step: step,
+                        done: ev.done,
+                        total: ev.total,
+                        unit: ev.unit,
+                        rateBps: ev.rateBps,
+                        eta: ev.eta,
+                        blocks: ev.blocks,
+                        dedupSavedBytes: ev.dedupSavedBytes,
+                        note: ev.note
+                    )
                     Task { @MainActor in
                         if case .packing = self.jobs[gameID] {
-                            self.jobs[gameID] = .packing(step: step, fraction: frac)
+                            self.jobs[gameID] = .packing(step: step, fraction: frac, telemetry: snap)
                         }
                     }
                 case "error":
@@ -1713,7 +2146,17 @@ enum VirtualCartUpgradeClassifier {
         }
 
         let workDir = Self.workDir(for: game, inspection: inspections[gameID], buildSpace: library.settings.buildSpace)
-        jobs[gameID] = .enriching(step: "Staging media & cheats overlay…", fraction: 0.05)
+        let tracker = VirtualCartTelemetryTracker(
+            initialStageName: "Stage overlay",
+            initialSubStep: "Staging media & cheats overlay…",
+            stageCount: 2,
+            outputFilePath: nxURL.path
+        )
+        jobs[gameID] = .enriching(
+            step: "Staging media & cheats overlay…",
+            fraction: 0.05,
+            telemetry: tracker.snapshot()
+        )
 
         let task = Task {
             defer { self.runningTasks[gameID] = nil }
@@ -1759,9 +2202,17 @@ enum VirtualCartUpgradeClassifier {
                         stageState.set((s.k, s.n, s.name))
                         let label = (s.step?.isEmpty == false) ? "\(s.name) · \(s.step!)" : s.name
                         let frac = s.n > 0 ? min(max(Double(max(s.k - 1, 0)) / Double(s.n), 0.05), 0.99) : 0.1
+                        let snap = tracker.recordStage(k: s.k, n: s.n, name: s.name, step: s.step)
                         Task { @MainActor in
                             if case .enriching = self.jobs[gameID] {
-                                self.jobs[gameID] = .enriching(step: label, fraction: frac)
+                                self.jobs[gameID] = .enriching(step: label, fraction: frac, telemetry: snap)
+                            }
+                        }
+                    case .stageEnd(let e):
+                        let snap = tracker.recordStageEnd(k: e.k, summary: e.summary)
+                        Task { @MainActor in
+                            if case .enriching(let step, let frac, _) = self.jobs[gameID] {
+                                self.jobs[gameID] = .enriching(step: step, fraction: frac, telemetry: snap)
                             }
                         }
                     case .progress(let p):
@@ -1769,15 +2220,36 @@ enum VirtualCartUpgradeClassifier {
                         let count = max(st.count, 1)
                         let idx = p.k > 0 ? p.k : st.index
                         let stageName = p.name.isEmpty ? st.name : p.name
-                        let label = (p.step?.isEmpty == false) ? "\(stageName) · \(p.step!)" : stageName
-                        let overall = min(max((Double(max(idx - 1, 0)) + (p.frac ?? 0)) / Double(count), 0.05), 0.99)
+                        let rawStep = p.step ?? ""
+                        let cleanStep = rawStep == "Complete" ? "Verifying updated N18C archive" : rawStep
+                        let label = !cleanStep.isEmpty ? "\(stageName) · \(cleanStep)" : stageName
+                        let overall = min(max((Double(max(idx - 1, 0)) + (p.frac ?? 0)) / Double(count), 0.05), 0.985)
+                        let snap = tracker.recordProgress(
+                            k: idx,
+                            stageName: stageName,
+                            step: cleanStep.isEmpty ? stageName : cleanStep,
+                            done: p.done,
+                            total: p.total,
+                            unit: p.unit,
+                            rateBps: p.rateBps,
+                            eta: p.eta,
+                            blocks: p.blocks,
+                            dedupSavedBytes: p.dedupSavedBytes,
+                            note: p.note
+                        )
                         Task { @MainActor in
                             if case .enriching = self.jobs[gameID] {
-                                self.jobs[gameID] = .enriching(step: label, fraction: overall)
+                                self.jobs[gameID] = .enriching(step: label, fraction: overall, telemetry: snap)
                             }
                         }
-                    case .say(let s) where s.isError:
-                        lastRed.set(s.text)
+                    case .say(let s):
+                        if s.isError { lastRed.set(s.text) }
+                        let snap = tracker.recordLog(s.text)
+                        Task { @MainActor in
+                            if case .enriching(let step, let frac, _) = self.jobs[gameID] {
+                                self.jobs[gameID] = .enriching(step: step, fraction: frac, telemetry: snap)
+                            }
+                        }
                     default:
                         break
                     }
@@ -1894,10 +2366,16 @@ enum VirtualCartUpgradeClassifier {
         }
 
         let workDir = Self.workDir(for: game, inspection: inspections[gameID], buildSpace: library.settings.buildSpace)
+        let tracker = VirtualCartTelemetryTracker(
+            initialStageName: reportLoadedState ? "Mount Virtual Cart" : "Refresh Mac App",
+            initialSubStep: reportLoadedState ? "Mounting \(nxURL.lastPathComponent)…" : "Refreshing mounted Mac app for new generation…",
+            stageCount: 3,
+            outputFilePath: nxURL.path
+        )
         if reportLoadedState {
-            jobs[gameID] = .loading(step: "Mounting \(nxURL.lastPathComponent)…", fraction: 0.04)
+            jobs[gameID] = .loading(step: "Mounting \(nxURL.lastPathComponent)…", fraction: 0.04, telemetry: tracker.snapshot())
         } else {
-            jobs[gameID] = .loading(step: "Refreshing mounted Mac app for new generation…", fraction: 0.90)
+            jobs[gameID] = .loading(step: "Refreshing mounted Mac app for new generation…", fraction: 0.90, telemetry: tracker.snapshot())
         }
 
         return await BuildActivity.withActivity("Loading \(game.title) on Mac") { () async -> URL? in
@@ -1926,9 +2404,17 @@ enum VirtualCartUpgradeClassifier {
                         stageState.set((s.k, s.n, s.name))
                         let label = (s.step?.isEmpty == false) ? "\(s.name) · \(s.step!)" : s.name
                         let frac = s.n > 0 ? min(max(Double(max(s.k - 1, 0)) / Double(s.n), 0.04), 0.99) : 0.1
+                        let snap = tracker.recordStage(k: s.k, n: s.n, name: s.name, step: s.step)
                         Task { @MainActor in
                             if case .loading = self.jobs[gameID] {
-                                self.jobs[gameID] = .loading(step: label, fraction: frac)
+                                self.jobs[gameID] = .loading(step: label, fraction: frac, telemetry: snap)
+                            }
+                        }
+                    case .stageEnd(let e):
+                        let snap = tracker.recordStageEnd(k: e.k, summary: e.summary)
+                        Task { @MainActor in
+                            if case .loading(let step, let frac, _) = self.jobs[gameID] {
+                                self.jobs[gameID] = .loading(step: step, fraction: frac, telemetry: snap)
                             }
                         }
                     case .progress(let p):
@@ -1937,14 +2423,33 @@ enum VirtualCartUpgradeClassifier {
                         let idx = p.k > 0 ? p.k : st.index
                         let stageName = p.name.isEmpty ? st.name : p.name
                         let label = (p.step?.isEmpty == false) ? "\(stageName) · \(p.step!)" : stageName
-                        let overall = min(max((Double(max(idx - 1, 0)) + (p.frac ?? 0)) / Double(count), 0.04), 0.99)
+                        let overall = min(max((Double(max(idx - 1, 0)) + (p.frac ?? 0)) / Double(count), 0.04), 0.985)
+                        let snap = tracker.recordProgress(
+                            k: idx,
+                            stageName: stageName,
+                            step: p.step ?? stageName,
+                            done: p.done,
+                            total: p.total,
+                            unit: p.unit,
+                            rateBps: p.rateBps,
+                            eta: p.eta,
+                            blocks: p.blocks,
+                            dedupSavedBytes: p.dedupSavedBytes,
+                            note: p.note
+                        )
                         Task { @MainActor in
                             if case .loading = self.jobs[gameID] {
-                                self.jobs[gameID] = .loading(step: label, fraction: overall)
+                                self.jobs[gameID] = .loading(step: label, fraction: overall, telemetry: snap)
                             }
                         }
-                    case .say(let s) where s.isError:
-                        lastRed.set(s.text)
+                    case .say(let s):
+                        if s.isError { lastRed.set(s.text) }
+                        let snap = tracker.recordLog(s.text)
+                        Task { @MainActor in
+                            if case .loading(let step, let frac, _) = self.jobs[gameID] {
+                                self.jobs[gameID] = .loading(step: step, fraction: frac, telemetry: snap)
+                            }
+                        }
                     case .game(let g):
                         gameEv.set(g)
                     default:

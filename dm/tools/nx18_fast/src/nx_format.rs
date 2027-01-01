@@ -25,6 +25,7 @@ use std::io::{BufWriter, Seek, SeekFrom, Write};
 use crate::io_at::FileReadAt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const NX_PAGE: usize = 4096;
 pub const NX_DATA_START: u64 = 8192;
@@ -5253,6 +5254,167 @@ pub struct ConvertToNxResult {
     pub zstd_compressed: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct NxProgressTick {
+    pub step: String,
+    pub frac: f64,
+    pub done_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub rate_bps: Option<u64>,
+    pub eta_secs: Option<f64>,
+    pub elapsed_secs: f64,
+    pub unique_blocks: u64,
+    pub dedup_saved_bytes: u64,
+    pub note: Option<String>,
+}
+
+pub fn format_human_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_u64_commas(v: u64) -> String {
+    let s = v.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &ch) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch as char);
+    }
+    out
+}
+
+impl NxProgressTick {
+    pub fn simple(step: impl Into<String>, frac: f64, started_at: Instant) -> Self {
+        Self {
+            step: step.into(),
+            frac: frac.clamp(0.0, 1.0),
+            elapsed_secs: started_at.elapsed().as_secs_f64(),
+            ..Self::default()
+        }
+    }
+
+    pub fn summary_step(&self) -> String {
+        let mut parts: Vec<String> = vec![self.step.clone()];
+        if let (Some(done), Some(total)) = (self.done_bytes, self.total_bytes) {
+            if total > 0 {
+                parts.push(format!(
+                    "{} / {}",
+                    format_human_bytes(done),
+                    format_human_bytes(total)
+                ));
+            }
+        }
+        if let Some(rate) = self.rate_bps {
+            if rate >= (1 << 20) {
+                parts.push(format!("{:.0} MB/s", rate as f64 / (1024.0 * 1024.0)));
+            } else if rate >= (1 << 10) {
+                parts.push(format!("{:.0} KB/s", rate as f64 / 1024.0));
+            }
+        }
+        if self.unique_blocks > 0 {
+            parts.push(format!("{} blks", format_u64_commas(self.unique_blocks)));
+        }
+        if self.dedup_saved_bytes >= (16 << 20) {
+            parts.push(format!("saved {}", format_human_bytes(self.dedup_saved_bytes)));
+        }
+        parts.join(" · ")
+    }
+}
+
+fn copy_file_with_progress<P>(
+    src: &Path,
+    dst: &Path,
+    label: &str,
+    frac_start: f64,
+    frac_end: f64,
+    job_started: Instant,
+    on_tick: &mut P,
+) -> Result<u64>
+where
+    P: FnMut(&NxProgressTick),
+{
+    use std::io::Read;
+    let total = fs::metadata(src)
+        .with_context(|| format!("metadata {}", src.display()))?
+        .len();
+    let mut reader = File::open(src).with_context(|| format!("open {}", src.display()))?;
+    let mut writer = File::create(dst).with_context(|| format!("create {}", dst.display()))?;
+    let mut buf = vec![0u8; 4 << 20];
+    let mut done = 0u64;
+    let copy_started = Instant::now();
+    let mut last_emit = Instant::now();
+    let emit_now = |done: u64, on_tick: &mut P| {
+        let sub = if total > 0 {
+            (done as f64 / total as f64).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let elapsed = copy_started.elapsed().as_secs_f64();
+        let rate_bps = if elapsed >= 0.05 && done > 0 {
+            Some((done as f64 / elapsed) as u64)
+        } else {
+            None
+        };
+        let eta_secs = rate_bps.and_then(|r| {
+            if r > 0 && total > done {
+                Some((total - done) as f64 / r as f64)
+            } else {
+                None
+            }
+        });
+        let tick = NxProgressTick {
+            step: label.to_string(),
+            frac: frac_start + (frac_end - frac_start) * sub,
+            done_bytes: Some(done),
+            total_bytes: Some(total),
+            rate_bps,
+            eta_secs,
+            elapsed_secs: job_started.elapsed().as_secs_f64(),
+            unique_blocks: 0,
+            dedup_saved_bytes: 0,
+            note: src
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string()),
+        };
+        on_tick(&tick);
+    };
+    emit_now(0, on_tick);
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .with_context(|| format!("read {}", src.display()))?;
+        if n == 0 {
+            break;
+        }
+        writer
+            .write_all(&buf[..n])
+            .with_context(|| format!("write {}", dst.display()))?;
+        done += n as u64;
+        if last_emit.elapsed() >= Duration::from_millis(200) {
+            last_emit = Instant::now();
+            emit_now(done, on_tick);
+        }
+    }
+    writer.flush()?;
+    emit_now(done, on_tick);
+    Ok(done)
+}
+
 enum InputSource {
     Memory(Vec<u8>),
     StorageRange {
@@ -5337,6 +5499,86 @@ fn build_nxex_payload(extra_root: u32) -> Vec<u8> {
     b.extend_from_slice(&extra_root.to_le_bytes());
     b.extend_from_slice(&0u32.to_le_bytes());
     b
+}
+
+struct TreeProgressState<'a> {
+    label: &'a str,
+    frac_start: f64,
+    frac_end: f64,
+    job_started: Instant,
+    tree_started: Instant,
+    last_emit: Instant,
+    done_bytes: u64,
+    total_bytes: u64,
+    done_files: usize,
+    total_files: usize,
+    current_file: String,
+}
+
+impl TreeProgressState<'_> {
+    fn advance<P: FnMut(&NxProgressTick)>(
+        &mut self,
+        delta_bytes: u64,
+        blocks: u64,
+        dedup_saved: u64,
+        on_tick: &mut P,
+        force: bool,
+    ) {
+        self.done_bytes = self.done_bytes.saturating_add(delta_bytes);
+        if self.total_bytes > 0 && self.done_bytes > self.total_bytes {
+            self.done_bytes = self.total_bytes;
+        }
+        self.emit(blocks, dedup_saved, on_tick, force);
+    }
+
+    fn emit<P: FnMut(&NxProgressTick)>(
+        &mut self,
+        blocks: u64,
+        dedup_saved: u64,
+        on_tick: &mut P,
+        force: bool,
+    ) {
+        if self.label.is_empty() {
+            return;
+        }
+        if !force && self.last_emit.elapsed() < Duration::from_millis(200) {
+            return;
+        }
+        self.last_emit = Instant::now();
+        let sub = if self.total_bytes > 0 {
+            (self.done_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0)
+        } else if self.total_files > 0 {
+            (self.done_files as f64 / self.total_files as f64).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let elapsed = self.tree_started.elapsed().as_secs_f64();
+        let rate_bps = if elapsed >= 0.05 && self.done_bytes > 0 {
+            Some((self.done_bytes as f64 / elapsed) as u64)
+        } else {
+            None
+        };
+        let eta_secs = rate_bps.and_then(|r| {
+            if r > 0 && self.total_bytes > self.done_bytes {
+                Some((self.total_bytes - self.done_bytes) as f64 / r as f64)
+            } else {
+                None
+            }
+        });
+        let tick = NxProgressTick {
+            step: self.label.to_string(),
+            frac: (self.frac_start + (self.frac_end - self.frac_start) * sub).clamp(0.0, 1.0),
+            done_bytes: (self.total_bytes > 0).then_some(self.done_bytes),
+            total_bytes: (self.total_bytes > 0).then_some(self.total_bytes),
+            rate_bps,
+            eta_secs,
+            elapsed_secs: self.job_started.elapsed().as_secs_f64(),
+            unique_blocks: blocks,
+            dedup_saved_bytes: dedup_saved,
+            note: (!self.current_file.is_empty()).then(|| self.current_file.clone()),
+        };
+        on_tick(&tick);
+    }
 }
 
 struct NxWriterManifest {
@@ -5608,6 +5850,18 @@ impl NxWriterManifest {
     }
 
     fn add_file(&mut self, src: InputSource) -> Result<u32> {
+        self.add_file_with_progress(src, None, &mut |_| {})
+    }
+
+    fn add_file_with_progress<P>(
+        &mut self,
+        src: InputSource,
+        mut prog: Option<&mut TreeProgressState<'_>>,
+        on_tick: &mut P,
+    ) -> Result<u32>
+    where
+        P: FnMut(&NxProgressTick),
+    {
         const BATCH_CHUNKS: usize = 32;
         let chunk_sz = 1usize << self.chunk_log2;
         let first_ref = self.refs.len() as u32;
@@ -5623,6 +5877,15 @@ impl NxWriterManifest {
                     let slices: Vec<&[u8]> = window.chunks(chunk_sz).collect();
                     let bids = self.push_chunks_batch(&slices)?;
                     self.refs.extend_from_slice(&bids);
+                    if let Some(st) = prog.as_deref_mut() {
+                        st.advance(
+                            window.len() as u64,
+                            self.blocks.len() as u64,
+                            self.dedup_saved_bytes,
+                            on_tick,
+                            false,
+                        );
+                    }
                 }
             }
             InputSource::StorageRange {
@@ -5642,6 +5905,15 @@ impl NxWriterManifest {
                     let bids = self.push_chunks_batch(&slices)?;
                     self.refs.extend_from_slice(&bids);
                     done += take as u64;
+                    if let Some(st) = prog.as_deref_mut() {
+                        st.advance(
+                            take as u64,
+                            self.blocks.len() as u64,
+                            self.dedup_saved_bytes,
+                            on_tick,
+                            false,
+                        );
+                    }
                 }
             }
             InputSource::HostFile { path, size } => {
@@ -5661,6 +5933,15 @@ impl NxWriterManifest {
                     let bids = self.push_chunks_batch(&slices)?;
                     self.refs.extend_from_slice(&bids);
                     done += take as u64;
+                    if let Some(st) = prog.as_deref_mut() {
+                        st.advance(
+                            take as u64,
+                            self.blocks.len() as u64,
+                            self.dedup_saved_bytes,
+                            on_tick,
+                            false,
+                        );
+                    }
                 }
             }
             InputSource::NupFile { nup, file_idx } => {
@@ -5687,6 +5968,15 @@ impl NxWriterManifest {
                             }
                         }
                     }
+                    if let Some(st) = prog.as_deref_mut() {
+                        st.advance(
+                            data.len() as u64,
+                            self.blocks.len() as u64,
+                            self.dedup_saved_bytes,
+                            on_tick,
+                            false,
+                        );
+                    }
                     Ok(())
                 })?;
                 if !pending_chunk.is_empty() {
@@ -5711,6 +6001,15 @@ impl NxWriterManifest {
                     chunk_log2,
                     sha256,
                 });
+                if let Some(st) = prog.as_deref_mut() {
+                    st.advance(
+                        size,
+                        self.blocks.len() as u64,
+                        self.dedup_saved_bytes,
+                        on_tick,
+                        false,
+                    );
+                }
                 return Ok(fidx);
             }
         }
@@ -5728,10 +6027,40 @@ impl NxWriterManifest {
     }
 
     fn add_tree(&mut self, flat_files: BTreeMap<String, InputSource>) -> Result<u32> {
+        let now = Instant::now();
+        self.add_tree_with_progress(flat_files, "", 0.0, 0.0, now, &mut |_| {})
+    }
+
+    fn add_tree_with_progress<P>(
+        &mut self,
+        flat_files: BTreeMap<String, InputSource>,
+        label: &str,
+        frac_start: f64,
+        frac_end: f64,
+        job_started: Instant,
+        on_tick: &mut P,
+    ) -> Result<u32>
+    where
+        P: FnMut(&NxProgressTick),
+    {
         enum Node {
             Dir(BTreeMap<Vec<u8>, Node>),
             File(InputSource),
         }
+
+        let total_files = flat_files.len();
+        let total_bytes: u64 = flat_files
+            .values()
+            .map(|src| match src {
+                InputSource::Memory(b) => b.len() as u64,
+                InputSource::StorageRange { size, .. }
+                | InputSource::HostFile { size, .. }
+                | InputSource::ExistingRefs { size, .. } => *size,
+                InputSource::NupFile { nup, file_idx } => {
+                    nup.files.get(*file_idx).map(|f| f.size).unwrap_or(0)
+                }
+            })
+            .fold(0u64, u64::saturating_add);
 
         let mut root = BTreeMap::<Vec<u8>, Node>::new();
         for (rel, src) in flat_files {
@@ -5761,18 +6090,51 @@ impl NxWriterManifest {
             }
         }
 
-        fn build_dir(w: &mut NxWriterManifest, map: BTreeMap<Vec<u8>, Node>) -> Result<u32> {
+        let mut state = TreeProgressState {
+            label,
+            frac_start,
+            frac_end,
+            job_started,
+            tree_started: Instant::now(),
+            last_emit: Instant::now(),
+            done_bytes: 0,
+            total_bytes,
+            done_files: 0,
+            total_files,
+            current_file: String::new(),
+        };
+        if !label.is_empty() {
+            state.emit(self.blocks.len() as u64, self.dedup_saved_bytes, on_tick, true);
+        }
+
+        fn build_dir<P: FnMut(&NxProgressTick)>(
+            w: &mut NxWriterManifest,
+            map: BTreeMap<Vec<u8>, Node>,
+            state: &mut TreeProgressState<'_>,
+            on_tick: &mut P,
+        ) -> Result<u32> {
             let d = w.dirs.len() as u32;
             w.dirs.push(Vec::new());
             let mut kids = Vec::with_capacity(map.len());
             for (name, node) in map {
                 match node {
                     Node::Dir(sub) => {
-                        let sub_id = build_dir(w, sub)?;
+                        let sub_id = build_dir(w, sub, state, on_tick)?;
                         kids.push((name, true, sub_id));
                     }
                     Node::File(src) => {
-                        let fid = w.add_file(src)?;
+                        if !state.label.is_empty() {
+                            state.current_file = String::from_utf8_lossy(&name).into_owned();
+                        }
+                        let fid = if state.label.is_empty() {
+                            w.add_file_with_progress(src, None, on_tick)?
+                        } else {
+                            w.add_file_with_progress(src, Some(state), on_tick)?
+                        };
+                        state.done_files += 1;
+                        if !state.label.is_empty() {
+                            state.emit(w.blocks.len() as u64, w.dedup_saved_bytes, on_tick, false);
+                        }
                         kids.push((name, false, fid));
                     }
                 }
@@ -5781,7 +6143,12 @@ impl NxWriterManifest {
             Ok(d)
         }
 
-        build_dir(self, root)
+        let res = build_dir(self, root, &mut state, on_tick)?;
+        if !label.is_empty() {
+            state.done_bytes = state.total_bytes;
+            state.emit(self.blocks.len() as u64, self.dedup_saved_bytes, on_tick, true);
+        }
+        Ok(res)
     }
 
     fn identity_nodes(&self, root: u32) -> Vec<(Vec<u8>, u8, usize)> {
@@ -5909,7 +6276,8 @@ fn read_exefs_from_prog(nca: &NcaReader) -> Result<(BTreeMap<String, Vec<u8>>, [
         .find_code_section()
         .ok_or_else(|| anyhow!("Program NCA has no ExeFS (PFS0) section"))?;
     let code_data = nca.open_section_data(code_sec)?;
-    let pfs = Pfs0Reader::open(code_data)?;
+    let pfs = Pfs0Reader::open(code_data)
+        .context("failed to open Program NCA ExeFS PFS0 section (corrupt NCA or wrong titlekey)")?;
     let mut files = BTreeMap::new();
     let mut build_id = [0u8; 32];
     for ent in &pfs.entries {
@@ -5999,6 +6367,19 @@ pub fn convert_archives_to_nx<F>(
 where
     F: FnMut(&str, f64),
 {
+    convert_archives_to_nx_detailed(spec, |tick| {
+        progress(&tick.summary_step(), tick.frac);
+    })
+}
+
+pub fn convert_archives_to_nx_detailed<F>(
+    spec: &ConvertToNxSpec,
+    mut progress: F,
+) -> Result<ConvertToNxResult>
+where
+    F: FnMut(&NxProgressTick),
+{
+    let job_started = Instant::now();
     let _ncz_cache_guard = crate::nx_archive::NczCacheGuard;
     if spec.base_path.is_empty() {
         bail!("convert_to_nx spec missing 'base_path'");
@@ -6009,13 +6390,17 @@ where
 
     let base_src_path = Path::new(&spec.base_path);
     if let Some(nup_path) = crate::nup_dump::resolve_nup_source(base_src_path) {
-        return convert_nup_to_nx(&nup_path, spec, progress);
+        return convert_nup_to_nx(&nup_path, spec, job_started, progress);
     }
     if crate::nup_dump::is_dump_folder(base_src_path) {
-        return convert_dump_to_nx(base_src_path, spec, progress);
+        return convert_dump_to_nx(base_src_path, spec, job_started, progress);
     }
 
-    progress("Loading prod.keys & opening Switch archives", 0.05);
+    progress(&NxProgressTick::simple(
+        "Loading prod.keys & opening Switch archives",
+        0.04,
+        job_started,
+    ));
     let mut keys = if !spec.prod_keys_path.is_empty() && Path::new(&spec.prod_keys_path).is_file() {
         ProdKeys::from_file(Path::new(&spec.prod_keys_path))?
     } else {
@@ -6248,10 +6633,23 @@ where
 
     // 1. Base snapshot (type = 0). Sparse base NCAs cannot run standalone (their omitted ExeFS/RomFS
     // ranges only exist through an update's BKTR patch), so keep `base_prog` for BKTR merging only.
+    let has_upds = !dedup_updates.is_empty() || !embedded_updates.is_empty();
+    let has_dlcs = spec.dlc_paths.iter().any(|p| !p.trim().is_empty());
+    let base_end_frac = if !has_upds && !has_dlcs {
+        0.88
+    } else if !has_upds {
+        0.72
+    } else {
+        0.48
+    };
     let (base_exefs_opt, base_romfs) = if base_is_sparse {
         (None, None)
     } else {
-        progress("Chunking Base snapshot", 0.15);
+        progress(&NxProgressTick::simple(
+            "Opening Base snapshot",
+            0.09,
+            job_started,
+        ));
         let (base_exefs, base_bid) = read_exefs_from_prog(base_prog)?;
         let base_romfs = read_romfs_entries(base_prog)?;
 
@@ -6271,7 +6669,14 @@ where
                 );
             }
         }
-        let root = man.add_tree(tree)?;
+        let root = man.add_tree_with_progress(
+            tree,
+            "Packing Base snapshot",
+            0.10,
+            base_end_frac,
+            job_started,
+            &mut progress,
+        )?;
         let nodes = man.identity_nodes(root);
         let logical_size: u64 = nodes
             .iter()
@@ -6307,12 +6712,14 @@ where
     // Helper closure-style builder for one merged Update snapshot (external or embedded multi-content XCI)
     let mut packed_update_versions: HashSet<u32> = HashSet::new();
     let total_upd_count = dedup_updates.len();
+    let upd_start_base = if base_is_sparse { 0.10 } else { base_end_frac };
+    let upd_end_all = if has_dlcs { 0.74 } else { 0.88 };
     for (ui, (upd_ver, upkg)) in dedup_updates.iter().enumerate() {
-        let frac = 0.25 + 0.40 * (ui as f64 / total_upd_count.max(1) as f64);
-        progress(
-            &format!("Chunking Update {} of {}", ui + 1, total_upd_count),
-            frac,
-        );
+        let span = (upd_end_all - upd_start_base) / total_upd_count.max(1) as f64;
+        let u_start = upd_start_base + span * ui as f64;
+        let u_end = u_start + span;
+        let u_label = format!("Packing Update {} of {}", ui + 1, total_upd_count);
+        progress(&NxProgressTick::simple(&u_label, u_start, job_started));
         let upd_prog = upkg
             .ncas
             .iter()
@@ -6428,7 +6835,14 @@ where
             }
         }
 
-        let root = man.add_tree(tree)?;
+        let root = man.add_tree_with_progress(
+            tree,
+            &u_label,
+            u_start,
+            u_end,
+            job_started,
+            &mut progress,
+        )?;
         let nodes = man.identity_nodes(root);
         let logical_size: u64 = nodes
             .iter()
@@ -6464,7 +6878,13 @@ where
     // 2b. Multi-content XCI/NSP embedded Update Program NCAs (if not already provided externally)
     for (emb_ver, emb_upd_prog, emb_ctrl) in embedded_updates {
         if !packed_update_versions.contains(&emb_ver) {
-            progress("Chunking embedded Update snapshot", 0.60);
+            let emb_start = if dedup_updates.is_empty() { upd_start_base } else { 0.60 };
+            let emb_end = if has_dlcs { 0.74 } else { 0.88 };
+            progress(&NxProgressTick::simple(
+                "Packing embedded Update snapshot",
+                emb_start,
+                job_started,
+            ));
             let (upd_exefs, upd_bid) = match read_exefs_from_prog(emb_upd_prog) {
                 Ok(v) => v,
                 Err(e) => match base_exefs_opt.as_ref() {
@@ -6528,7 +6948,14 @@ where
                     );
                 }
             }
-            let root = man.add_tree(tree)?;
+            let root = man.add_tree_with_progress(
+                tree,
+                "Packing embedded Update snapshot",
+                emb_start,
+                emb_end,
+                job_started,
+                &mut progress,
+            )?;
             let nodes = man.identity_nodes(root);
             let logical_size: u64 = nodes
                 .iter()
@@ -6568,13 +6995,18 @@ where
     // 3. Optional DLC snapshots (type = 2, flags = 2 ADDON_TITLE_ID)
     let mut dlc_count = 0usize;
     let mut used_dlc_keys: HashSet<(u64, u32)> = HashSet::new();
-    let total_dlcs = spec.dlc_paths.len();
+    let total_dlcs = spec.dlc_paths.iter().filter(|p| !p.trim().is_empty()).count();
+    let mut dlc_seen = 0usize;
     for (di, dp) in spec.dlc_paths.iter().enumerate() {
         if dp.trim().is_empty() {
             continue;
         }
-        let frac = 0.65 + 0.20 * (di as f64 / total_dlcs.max(1) as f64);
-        progress(&format!("Chunking DLC {}", di + 1), frac);
+        let d_span = 0.14 / total_dlcs.max(1) as f64;
+        let d_start = 0.74 + d_span * dlc_seen as f64;
+        let d_end = d_start + d_span;
+        dlc_seen += 1;
+        let d_label = format!("Packing DLC {} of {}", dlc_seen, total_dlcs);
+        progress(&NxProgressTick::simple(&d_label, d_start, job_started));
         let dpkg = open_package(Path::new(dp), &mut keys, &scratch_dir, &format!("dlc{di}"))?;
         let cnmt_info = dpkg
             .ncas
@@ -6628,7 +7060,14 @@ where
                 );
             }
         }
-        let root = man.add_tree(tree)?;
+        let root = man.add_tree_with_progress(
+            tree,
+            &d_label,
+            d_start,
+            d_end,
+            job_started,
+            &mut progress,
+        )?;
         let nodes = man.identity_nodes(root);
         let logical_size: u64 = nodes
             .iter()
@@ -6744,6 +7183,7 @@ where
         spec,
         &partial_nx_path,
         &out_path,
+        job_started,
         &mut progress,
     )?;
     _guard.2 = false;
@@ -6762,10 +7202,11 @@ fn finalize_converted_nx<F>(
     spec: &ConvertToNxSpec,
     partial_nx_path: &Path,
     out_path: &Path,
+    job_started: Instant,
     progress: &mut F,
 ) -> Result<ConvertToNxResult>
 where
-    F: FnMut(&str, f64),
+    F: FnMut(&NxProgressTick),
 {
     let title_id = format!("{prog_id:016X}");
     let has_playable_snapshot = pending.iter().any(|s| {
@@ -6829,7 +7270,14 @@ where
         )
     });
 
-    progress("Writing Catalog, Manifest, Index & Headers", 0.90);
+    progress(&NxProgressTick {
+        step: "Writing N18C catalog, manifest & integrity index".to_string(),
+        frac: 0.91,
+        elapsed_secs: job_started.elapsed().as_secs_f64(),
+        unique_blocks: man.blocks.len() as u64,
+        dedup_saved_bytes: man.dedup_saved_bytes,
+        ..NxProgressTick::default()
+    });
 
     // String pool & Media table builders
     let mut str_map: HashMap<Vec<u8>, u32> = HashMap::new();
@@ -7244,23 +7692,35 @@ where
         }
         fs::write(rp, serde_json::to_string_pretty(&res)? + "\n")?;
     }
-    progress("Complete", 1.0);
+    progress(&NxProgressTick {
+        step: "Complete".to_string(),
+        frac: 1.0,
+        elapsed_secs: job_started.elapsed().as_secs_f64(),
+        unique_blocks: res.unique_blocks,
+        dedup_saved_bytes: res.dedup_saved_bytes,
+        ..NxProgressTick::default()
+    });
     Ok(res)
 }
 
 fn convert_nup_to_nx<F>(
     nup_path: &Path,
     spec: &ConvertToNxSpec,
+    job_started: Instant,
     mut progress: F,
 ) -> Result<ConvertToNxResult>
 where
-    F: FnMut(&str, f64),
+    F: FnMut(&NxProgressTick),
 {
     use crate::nup_dump::{
         npdm_program_id, nso_build_id_from_slice, NupReader, NUP_NO_DIR,
     };
 
-    progress("Opening NUP container", 0.05);
+    progress(&NxProgressTick::simple(
+        "Opening NUP container",
+        0.04,
+        job_started,
+    ));
     let nup = Arc::new(NupReader::open(nup_path)?);
     let scan = nup.scan_with_program(spec.title_id.as_deref(), spec.program_index)?;
     let app_id = scan.app_id;
@@ -7338,10 +7798,14 @@ where
     }
 
     let add_nup_version = |man: &mut NxWriterManifest,
-                           pkg_idx: usize,
-                           snap_type: u8,
-                           version: u32,
-                           fallback_meta: Option<usize>|
+                               pkg_idx: usize,
+                               snap_type: u8,
+                               version: u32,
+                               fallback_meta: Option<usize>,
+                               label: &str,
+                               f_start: f64,
+                               f_end: f64,
+                               progress: &mut F|
      -> Result<PendingSnapshot> {
         let pkg = &nup.packages[pkg_idx];
         if pkg.exefs == NUP_NO_DIR {
@@ -7407,7 +7871,14 @@ where
             );
         }
 
-        let root = man.add_tree(tree)?;
+        let root = man.add_tree_with_progress(
+            tree,
+            label,
+            f_start,
+            f_end,
+            job_started,
+            progress,
+        )?;
         let nodes = man.identity_nodes(root);
         let logical_size: u64 = nodes
             .iter()
@@ -7442,10 +7913,28 @@ where
         })
     };
 
+    let nup_has_upds = !selected_updates.is_empty();
+    let nup_has_dlcs = !selected_dlcs.is_empty() || !scan.sibling_romfs.is_empty();
+    let nup_base_end = if !nup_has_upds && !nup_has_dlcs {
+        0.88
+    } else if !nup_has_upds {
+        0.72
+    } else {
+        0.48
+    };
     if let Some(bi) = emit_base_pkg {
-        progress("Chunking Base snapshot from NUP", 0.15);
         let ver = nup.packages[bi].version;
-        pending.push(add_nup_version(&mut man, bi, SNAP_BASE, ver, None)?);
+        pending.push(add_nup_version(
+            &mut man,
+            bi,
+            SNAP_BASE,
+            ver,
+            None,
+            "Packing Base snapshot from NUP",
+            0.08,
+            nup_base_end,
+            &mut progress,
+        )?);
     }
 
     let upd_snap_type = if emit_base_pkg.is_some() {
@@ -7454,25 +7943,38 @@ where
         SNAP_STANDALONE
     };
     let total_upds = selected_updates.len().max(1);
+    let nup_upd_start = if emit_base_pkg.is_some() { nup_base_end } else { 0.08 };
+    let nup_upd_end = if nup_has_dlcs { 0.72 } else { 0.88 };
     for (ui, &(ver, pi)) in selected_updates.iter().enumerate() {
-        let frac = 0.25 + 0.45 * (ui as f64 / total_upds as f64);
-        progress(
-            &format!("Chunking Update {} of {} from NUP", ui + 1, selected_updates.len()),
-            frac,
-        );
+        let span = (nup_upd_end - nup_upd_start) / total_upds as f64;
+        let u_start = nup_upd_start + span * ui as f64;
+        let u_end = u_start + span;
+        let label = format!("Packing Update {} of {} from NUP", ui + 1, selected_updates.len());
         let fb = if emit_base_pkg.is_none() {
             scan.meta_fallback_pkg
         } else {
             None
         };
-        pending.push(add_nup_version(&mut man, pi, upd_snap_type, ver, fb)?);
+        pending.push(add_nup_version(
+            &mut man,
+            pi,
+            upd_snap_type,
+            ver,
+            fb,
+            &label,
+            u_start,
+            u_end,
+            &mut progress,
+        )?);
     }
 
     let mut dlc_count = 0usize;
     let total_dlcs = selected_dlcs.len().max(1);
     for (di, &(dtid, pi)) in selected_dlcs.iter().enumerate() {
-        let frac = 0.70 + 0.18 * (di as f64 / total_dlcs as f64);
-        progress(&format!("Chunking DLC {} from NUP", di + 1), frac);
+        let span = 0.14 / total_dlcs as f64;
+        let d_start = 0.72 + span * di as f64;
+        let d_end = d_start + span;
+        let d_label = format!("Packing DLC {} of {} from NUP", di + 1, selected_dlcs.len());
         let pkg = &nup.packages[pi];
         let mut tree: BTreeMap<String, InputSource> = BTreeMap::new();
         for (rel, fi) in nup.collect_dir_files(pkg.romfs, "romfs", false)? {
@@ -7484,7 +7986,14 @@ where
                 },
             );
         }
-        let root = man.add_tree(tree)?;
+        let root = man.add_tree_with_progress(
+            tree,
+            &d_label,
+            d_start,
+            d_end,
+            job_started,
+            &mut progress,
+        )?;
         let nodes = man.identity_nodes(root);
         let logical_size: u64 = nodes
             .iter()
@@ -7524,10 +8033,7 @@ where
     for (&_sib_idx, &(sib_pid, sib_romfs_dir)) in &scan.sibling_romfs {
         let pslot = nup_programs.len() as u32;
         nup_programs.push((sib_pid, 1u8));
-        progress(
-            &format!("Chunking sibling program {:016X} RomFS from NUP", sib_pid),
-            0.86,
-        );
+        let sib_label = format!("Packing sibling program {:016X} RomFS from NUP", sib_pid);
         let mut tree: BTreeMap<String, InputSource> = BTreeMap::new();
         for (rel, fi) in nup.collect_dir_files(sib_romfs_dir, "romfs", false)? {
             tree.insert(
@@ -7538,7 +8044,14 @@ where
                 },
             );
         }
-        let root = man.add_tree(tree)?;
+        let root = man.add_tree_with_progress(
+            tree,
+            &sib_label,
+            0.85,
+            0.89,
+            job_started,
+            &mut progress,
+        )?;
         let nodes = man.identity_nodes(root);
         let logical_size: u64 = nodes
             .iter()
@@ -7581,6 +8094,7 @@ where
         spec,
         &partial_nx_path,
         &out_path,
+        job_started,
         &mut progress,
     )?;
     guard.1 = false;
@@ -7590,17 +8104,22 @@ where
 fn convert_dump_to_nx<F>(
     folder: &Path,
     spec: &ConvertToNxSpec,
+    job_started: Instant,
     mut progress: F,
 ) -> Result<ConvertToNxResult>
 where
-    F: FnMut(&str, f64),
+    F: FnMut(&NxProgressTick),
 {
     use crate::nup_dump::{
         collect_host_dir_files, npdm_program_id, nso_build_id_from_slice,
         read_dump_optional_control, scan_dump_folder,
     };
 
-    progress("Scanning Dump Folder", 0.05);
+    progress(&NxProgressTick::simple(
+        "Scanning Dump Folder",
+        0.04,
+        job_started,
+    ));
     let scan = scan_dump_folder(folder)?;
     let app_id = scan.app_id;
     let prog_id = scan.program_id;
@@ -7676,9 +8195,13 @@ where
     }
 
     let add_dump_version = |man: &mut NxWriterManifest,
-                            ver_dir: &Path,
-                            snap_type: u8,
-                            version: u32|
+                                ver_dir: &Path,
+                                snap_type: u8,
+                                version: u32,
+                                label: &str,
+                                f_start: f64,
+                                f_end: f64,
+                                progress: &mut F|
      -> Result<PendingSnapshot> {
         let exefs_dir = ver_dir.join("exefs");
         let main_path = exefs_dir.join("main");
@@ -7721,7 +8244,14 @@ where
             tree.insert(rel, InputSource::HostFile { path, size });
         }
 
-        let root = man.add_tree(tree)?;
+        let root = man.add_tree_with_progress(
+            tree,
+            label,
+            f_start,
+            f_end,
+            job_started,
+            progress,
+        )?;
         let nodes = man.identity_nodes(root);
         let logical_size: u64 = nodes
             .iter()
@@ -7756,9 +8286,26 @@ where
         })
     };
 
+    let dump_has_upds = !selected_updates.is_empty();
+    let dump_has_dlcs = !selected_dlcs.is_empty();
+    let dump_base_end = if !dump_has_upds && !dump_has_dlcs {
+        0.88
+    } else if !dump_has_upds {
+        0.72
+    } else {
+        0.48
+    };
     if let Some(bdir) = emit_base_dir {
-        progress("Chunking Base snapshot from Dump Folder", 0.15);
-        pending.push(add_dump_version(&mut man, bdir, SNAP_BASE, 0)?);
+        pending.push(add_dump_version(
+            &mut man,
+            bdir,
+            SNAP_BASE,
+            0,
+            "Packing Base snapshot from Dump Folder",
+            0.08,
+            dump_base_end,
+            &mut progress,
+        )?);
     }
 
     let upd_snap_type = if emit_base_dir.is_some() {
@@ -7767,29 +8314,48 @@ where
         SNAP_STANDALONE
     };
     let total_upds = selected_updates.len().max(1);
+    let dump_upd_start = if emit_base_dir.is_some() { dump_base_end } else { 0.08 };
+    let dump_upd_end = if dump_has_dlcs { 0.72 } else { 0.88 };
     for (ui, &(ver, udir)) in selected_updates.iter().enumerate() {
-        let frac = 0.25 + 0.45 * (ui as f64 / total_upds as f64);
-        progress(
-            &format!(
-                "Chunking Update {} of {} from Dump Folder",
-                ui + 1,
-                selected_updates.len()
-            ),
-            frac,
+        let span = (dump_upd_end - dump_upd_start) / total_upds as f64;
+        let u_start = dump_upd_start + span * ui as f64;
+        let u_end = u_start + span;
+        let label = format!(
+            "Packing Update {} of {} from Dump Folder",
+            ui + 1,
+            selected_updates.len()
         );
-        pending.push(add_dump_version(&mut man, udir, upd_snap_type, ver)?);
+        pending.push(add_dump_version(
+            &mut man,
+            udir,
+            upd_snap_type,
+            ver,
+            &label,
+            u_start,
+            u_end,
+            &mut progress,
+        )?);
     }
 
     let mut dlc_count = 0usize;
     let total_dlcs = selected_dlcs.len().max(1);
     for (di, &(dtid, rdir)) in selected_dlcs.iter().enumerate() {
-        let frac = 0.70 + 0.18 * (di as f64 / total_dlcs as f64);
-        progress(&format!("Chunking DLC {} from Dump Folder", di + 1), frac);
+        let span = 0.16 / total_dlcs as f64;
+        let d_start = 0.72 + span * di as f64;
+        let d_end = d_start + span;
+        let d_label = format!("Packing DLC {} of {} from Dump Folder", di + 1, selected_dlcs.len());
         let mut tree: BTreeMap<String, InputSource> = BTreeMap::new();
         for (rel, path, size) in collect_host_dir_files(rdir, "romfs", false)? {
             tree.insert(rel, InputSource::HostFile { path, size });
         }
-        let root = man.add_tree(tree)?;
+        let root = man.add_tree_with_progress(
+            tree,
+            &d_label,
+            d_start,
+            d_end,
+            job_started,
+            &mut progress,
+        )?;
         let nodes = man.identity_nodes(root);
         let logical_size: u64 = nodes
             .iter()
@@ -7836,6 +8402,7 @@ where
         spec,
         &partial_nx_path,
         &out_path,
+        job_started,
         &mut progress,
     )?;
     guard.1 = false;
@@ -7992,7 +8559,20 @@ pub fn enrich_nx_archive<F>(spec: &EnrichNxSpec, mut progress: F) -> Result<Enri
 where
     F: FnMut(&str, f64),
 {
+    enrich_nx_archive_detailed(spec, |tick| {
+        progress(&tick.summary_step(), tick.frac);
+    })
+}
+
+pub fn enrich_nx_archive_detailed<F>(
+    spec: &EnrichNxSpec,
+    mut progress: F,
+) -> Result<EnrichNxResult>
+where
+    F: FnMut(&NxProgressTick),
+{
     use std::fs::OpenOptions;
+    let job_started = Instant::now();
     let _ncz_cache_guard = crate::nx_archive::NczCacheGuard;
 
     if spec.nx_path.is_empty() {
@@ -8003,7 +8583,11 @@ where
         bail!("archive not found: {}", nx_path.display());
     }
 
-    progress("Opening existing .nx archive", 0.05);
+    progress(&NxProgressTick::simple(
+        "Opening existing .nx archive",
+        0.05,
+        job_started,
+    ));
     let nx = NxArchive::open(&nx_path)?;
     let (old_cat, old_minor, active_gen) = read_active_catalog_raw(&nx_path)?;
     if nx.apps.is_empty() {
@@ -8049,15 +8633,21 @@ where
         cleanup_partial: true,
     };
 
-    progress("Staging copy-on-write clone", 0.12);
+    progress(&NxProgressTick::simple(
+        "Staging copy-on-write clone",
+        0.08,
+        job_started,
+    ));
     if !crate::ffi::mac_clonefile(&nx_path, &partial_nx_path) {
-        fs::copy(&nx_path, &partial_nx_path).with_context(|| {
-            format!(
-                "copy {} -> {}",
-                nx_path.display(),
-                partial_nx_path.display()
-            )
-        })?;
+        copy_file_with_progress(
+            &nx_path,
+            &partial_nx_path,
+            "Staging archive copy",
+            0.08,
+            0.24,
+            job_started,
+            &mut progress,
+        )?;
     }
 
     let mut stage_file = OpenOptions::new()
@@ -8074,6 +8664,9 @@ where
     } else {
         let fresh = Nx18Seal::generate()?;
         if existing_data_end > NX_DATA_START {
+            let total_seal = existing_data_end - NX_DATA_START;
+            let seal_started = Instant::now();
+            let mut last_seal_emit = Instant::now();
             let mut off = NX_DATA_START;
             let mut buf = vec![0u8; 4 << 20];
             while off < existing_data_end {
@@ -8082,6 +8675,28 @@ where
                 fresh.apply_at(off, &mut buf[..take])?;
                 stage_file.write_all_at(&buf[..take], off)?;
                 off += take as u64;
+                if last_seal_emit.elapsed() >= Duration::from_millis(200) || off >= existing_data_end {
+                    last_seal_emit = Instant::now();
+                    let done = off - NX_DATA_START;
+                    let sub = (done as f64 / total_seal.max(1) as f64).clamp(0.0, 1.0);
+                    let elapsed = seal_started.elapsed().as_secs_f64();
+                    let rate_bps = (elapsed >= 0.05 && done > 0).then(|| (done as f64 / elapsed) as u64);
+                    let eta_secs = rate_bps.and_then(|r| {
+                        (r > 0 && total_seal > done).then(|| (total_seal - done) as f64 / r as f64)
+                    });
+                    progress(&NxProgressTick {
+                        step: "Sealing N18C payload".to_string(),
+                        frac: 0.24 + 0.10 * sub,
+                        done_bytes: Some(done),
+                        total_bytes: Some(total_seal),
+                        rate_bps,
+                        eta_secs,
+                        elapsed_secs: job_started.elapsed().as_secs_f64(),
+                        unique_blocks: existing_block_count,
+                        dedup_saved_bytes: 0,
+                        note: None,
+                    });
+                }
             }
         }
         fresh
@@ -8247,12 +8862,19 @@ where
         .map(|p| p.id)
         .unwrap_or(primary_app_id);
 
+    let total_enr_upds = spec.add_update_paths.iter().filter(|s| !s.trim().is_empty()).count();
+    let mut enr_upd_idx = 0usize;
     for (ui, up) in spec.add_update_paths.iter().enumerate() {
         let trimmed = up.trim();
         if trimmed.is_empty() {
             continue;
         }
-        progress(&format!("Appending update snapshot {}", ui + 1), 0.35);
+        let u_span = 0.14 / total_enr_upds.max(1) as f64;
+        let u_start = 0.34 + u_span * enr_upd_idx as f64;
+        let u_end = u_start + u_span;
+        enr_upd_idx += 1;
+        let u_label = format!("Appending update snapshot {} of {}", enr_upd_idx, total_enr_upds);
+        progress(&NxProgressTick::simple(&u_label, u_start, job_started));
         let upkg = open_package(Path::new(trimmed), &mut keys, &scratch_dir, &format!("enr_u{ui}"))?;
         let upd_prog = upkg
             .ncas
@@ -8308,7 +8930,14 @@ where
                 );
             }
         }
-        let root = man.add_tree(tree)?;
+        let root = man.add_tree_with_progress(
+            tree,
+            &u_label,
+            u_start,
+            u_end,
+            job_started,
+            &mut progress,
+        )?;
         let nodes = man.identity_nodes(root);
         let logical_size: u64 = nodes
             .iter()
@@ -8344,12 +8973,19 @@ where
         });
     }
 
+    let total_enr_dlcs = spec.add_dlc_paths.iter().filter(|s| !s.trim().is_empty()).count();
+    let mut enr_dlc_idx = 0usize;
     for (di, dp) in spec.add_dlc_paths.iter().enumerate() {
         let trimmed = dp.trim();
         if trimmed.is_empty() {
             continue;
         }
-        progress(&format!("Appending DLC snapshot {}", di + 1), 0.50);
+        let d_span = 0.12 / total_enr_dlcs.max(1) as f64;
+        let d_start = 0.48 + d_span * enr_dlc_idx as f64;
+        let d_end = d_start + d_span;
+        enr_dlc_idx += 1;
+        let d_label = format!("Appending DLC snapshot {} of {}", enr_dlc_idx, total_enr_dlcs);
+        progress(&NxProgressTick::simple(&d_label, d_start, job_started));
         let dpkg = open_package(Path::new(trimmed), &mut keys, &scratch_dir, &format!("enr_d{di}"))?;
         let cnmt_info = dpkg
             .ncas
@@ -8388,7 +9024,14 @@ where
                 );
             }
         }
-        let root = man.add_tree(tree)?;
+        let root = man.add_tree_with_progress(
+            tree,
+            &d_label,
+            d_start,
+            d_end,
+            job_started,
+            &mut progress,
+        )?;
         let nodes = man.identity_nodes(root);
         let logical_size: u64 = nodes
             .iter()
@@ -8425,7 +9068,11 @@ where
     }
 
     // 3. Build fresh, strictly disjoint extra_root tree (existing extra files merged with extra_tree_dir)
-    progress("Merging extra files tree", 0.65);
+    progress(&NxProgressTick::simple(
+        "Indexing playable payload",
+        0.60,
+        job_started,
+    ));
     let mut merged_extra: BTreeMap<String, InputSource> =
         collect_existing_extra_files(&nx, nx.extra_root);
     let mut incoming_count = 0usize;
@@ -8433,11 +9080,46 @@ where
         let extra_dir = Path::new(extra_dir_str);
         if extra_dir.is_dir() {
             let incoming = collect_extra_tree_files(extra_dir)?;
+            let incoming_total_bytes: u64 = incoming
+                .values()
+                .map(|src| match src {
+                    InputSource::HostFile { size, .. } => *size,
+                    InputSource::Memory(b) => b.len() as u64,
+                    _ => 0,
+                })
+                .fold(0u64, u64::saturating_add);
+            let mut indexed_bytes = 0u64;
+            let idx_started = Instant::now();
+            let mut last_idx_emit = Instant::now();
             for (rel, src) in incoming {
                 incoming_count += 1;
                 let final_src = match src {
                     InputSource::HostFile { path, size: _ } => {
                         let (actual_sz, sha) = sha256_file_on_disk(&path)?;
+                        indexed_bytes = indexed_bytes.saturating_add(actual_sz);
+                        if last_idx_emit.elapsed() >= Duration::from_millis(200) {
+                            last_idx_emit = Instant::now();
+                            let sub = if incoming_total_bytes > 0 {
+                                (indexed_bytes as f64 / incoming_total_bytes as f64).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            let el = idx_started.elapsed().as_secs_f64();
+                            let rate = (el >= 0.05 && indexed_bytes > 0)
+                                .then(|| (indexed_bytes as f64 / el) as u64);
+                            progress(&NxProgressTick {
+                                step: "Indexing playable payload".to_string(),
+                                frac: 0.60 + 0.12 * sub,
+                                done_bytes: (incoming_total_bytes > 0).then_some(indexed_bytes),
+                                total_bytes: (incoming_total_bytes > 0).then_some(incoming_total_bytes),
+                                rate_bps: rate,
+                                eta_secs: None,
+                                elapsed_secs: job_started.elapsed().as_secs_f64(),
+                                unique_blocks: man.blocks.len() as u64,
+                                dedup_saved_bytes: man.dedup_saved_bytes,
+                                note: Some(rel.clone()),
+                            });
+                        }
                         if let Some((cl2, block_ids)) = existing_file_refs.get(&(actual_sz, sha)) {
                             man.dedup_saved_bytes += actual_sz;
                             InputSource::ExistingRefs {
@@ -8491,7 +9173,14 @@ where
     let extra_file_count = merged_extra.len();
     let _ = incoming_count;
     let new_extra_root = if !merged_extra.is_empty() {
-        Some(man.add_tree(merged_extra)?)
+        Some(man.add_tree_with_progress(
+            merged_extra,
+            "Writing playable payload",
+            0.72,
+            0.89,
+            job_started,
+            &mut progress,
+        )?)
     } else {
         None
     };
@@ -8819,7 +9508,14 @@ where
     };
 
     // 5. Write tail (Media?, Catalog, Manifest, BlockIndex?, Integrity?)
-    progress("Writing updated tail & headers", 0.88);
+    progress(&NxProgressTick {
+        step: "Writing updated N18C tail & headers".to_string(),
+        frac: 0.91,
+        elapsed_secs: job_started.elapsed().as_secs_f64(),
+        unique_blocks: man.blocks.len() as u64,
+        dedup_saved_bytes: man.dedup_saved_bytes,
+        ..NxProgressTick::default()
+    });
     let manifest_bytes = man.encode_manifest();
     let data_size = if !man.blocks.is_empty() {
         man.data_pos - NX_DATA_START
@@ -8942,7 +9638,14 @@ where
         }
         fs::write(rp, serde_json::to_string_pretty(&res)? + "\n")?;
     }
-    progress("Complete", 1.0);
+    progress(&NxProgressTick {
+        step: "Complete".to_string(),
+        frac: 1.0,
+        elapsed_secs: job_started.elapsed().as_secs_f64(),
+        unique_blocks: man.blocks.len() as u64,
+        dedup_saved_bytes: man.dedup_saved_bytes,
+        ..NxProgressTick::default()
+    });
     Ok(res)
 }
 
@@ -10104,7 +10807,8 @@ mod tests {
                 &spec,
                 &partial,
                 &multi_nx,
-                &mut |_, _| {},
+                Instant::now(),
+                &mut |_| {},
             )
             .unwrap();
         }
@@ -10267,7 +10971,8 @@ mod tests {
                 &spec,
                 &partial,
                 &premerged_nx,
-                &mut |_, _| {},
+                Instant::now(),
+                &mut |_| {},
             )
             .unwrap();
         }
@@ -11175,7 +11880,8 @@ mod tests {
                 &spec,
                 &partial,
                 &sw2_ed_nx,
-                &mut |_, _| {},
+                Instant::now(),
+                &mut |_| {},
             )
             .unwrap();
         }

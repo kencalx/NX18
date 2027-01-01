@@ -763,10 +763,21 @@ private struct BatchVirtualCartSheet: View {
                                     .lineLimit(1)
                             }
                             Spacer()
-                            if let progress = manager.jobs[game.id]?.activeProgress {
-                                Text("\(Int((progress.fraction * 100).rounded()))%")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(NX18Palette.cyan)
+                            if let info = manager.jobs[game.id]?.activeTelemetry {
+                                HStack(spacing: 6) {
+                                    if let speed = info.telemetry?.throughputText {
+                                        Text(speed)
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    } else if let counter = info.telemetry?.counterText {
+                                        Text(counter)
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text("\(Int((info.fraction * 100).rounded()))%")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(NX18Palette.cyan)
+                                }
                             } else if case .completed = manager.jobs[game.id] {
                                 Image(systemName: "checkmark.circle.fill")
                                     .foregroundStyle(NX18Palette.cyan)

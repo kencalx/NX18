@@ -602,4 +602,55 @@ import Testing
             Issue.record("Changed mods should escalate to rebuild")
         }
     }
+
+    @Test func liveTelemetryFormattingAndProgressEventDecoding() throws {
+        let start = Date(timeIntervalSince1970: 1_000)
+        let t = VirtualCartLiveTelemetry(
+            startedAt: start,
+            stageIndex: 2,
+            stageCount: 4,
+            stageName: "Pack .nx",
+            subStep: "Packing Base snapshot",
+            done: 6_442_450_944,
+            total: 21_474_836_480,
+            unit: "B",
+            rateBytesPerSec: 225_443_840,
+            itemsPerSec: nil,
+            etaSeconds: 72,
+            uniqueBlocks: 24_180,
+            dedupSavedBytes: 1_073_741_824,
+            note: "romfs/Bootup.pack"
+        )
+        #expect(t.counterText == "6.00 GB / 20.00 GB")
+        #expect(t.throughputText == "215 MB/s")
+        #expect(t.blocksAndDedupText?.contains("24,180 blks") == true)
+        #expect(t.blocksAndDedupText?.contains("1.00 GB saved") == true)
+        #expect(t.elapsedText(at: start.addingTimeInterval(84)) == "01:24")
+        #expect(t.etaDisplayText(at: start.addingTimeInterval(84), fraction: 0.30) == "~01:12 left")
+
+        let shaderT = VirtualCartLiveTelemetry(
+            startedAt: start,
+            stageIndex: 3,
+            stageCount: 4,
+            stageName: "Build Mac artifacts",
+            subStep: "Compiling Metal shaders",
+            done: 412,
+            total: 1280,
+            unit: "shaders",
+            rateBytesPerSec: nil,
+            itemsPerSec: 32.4,
+            etaSeconds: nil
+        )
+        #expect(shaderT.counterText == "412 / 1,280 shaders")
+        #expect(shaderT.throughputText == "32 shaders/s")
+
+        let line = #"{"ev":"progress","k":1,"name":"Pack .nx","step":"Packing Base","done":1048576,"total":4194304,"unit":"B","frac":0.25,"eta":12.0,"rate_bps":209715200,"blocks":42,"dedup_saved_bytes":16777216}"#
+        guard case .progress(let ev)? = BuildEvent.parse(line) else {
+            Issue.record("Failed to parse rich progress BuildEvent")
+            return
+        }
+        #expect(ev.rateBps == 209_715_200)
+        #expect(ev.blocks == 42)
+        #expect(ev.dedupSavedBytes == 16_777_216)
+    }
 }

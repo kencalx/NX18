@@ -83,13 +83,86 @@ impl StreamRuntime {
     }
 }
 
+#[derive(Clone, Default)]
+struct BuildProgressState {
+    active: bool,
+    frac: f32,
+    step: String,
+    started_at: Option<std::time::Instant>,
+    out_path: Option<PathBuf>,
+    last_log_prefix: String,
+    log: Vec<String>,
+}
+
+impl BuildProgressState {
+    fn begin(&mut self, out_path: PathBuf, step: &str) {
+        self.active = true;
+        self.frac = 0.0;
+        self.step = step.to_string();
+        self.started_at = Some(std::time::Instant::now());
+        self.out_path = Some(out_path);
+        self.last_log_prefix.clear();
+        self.log = vec![format!("[00:00] {step}")];
+    }
+
+    fn update(&mut self, step: &str, frac: f32) {
+        self.active = true;
+        self.frac = frac.clamp(0.0, 1.0);
+        self.step = step.to_string();
+        let prefix = step
+            .split(" · ")
+            .next()
+            .unwrap_or(step)
+            .trim()
+            .to_ascii_lowercase();
+        if !prefix.is_empty() && prefix != self.last_log_prefix {
+            self.last_log_prefix = prefix;
+            let secs = self.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+            self.log.push(format!("[{:02}:{:02}] {step}", secs / 60, secs % 60));
+            if self.log.len() > 40 {
+                let drop_n = self.log.len() - 40;
+                self.log.drain(0..drop_n);
+            }
+        }
+    }
+
+    fn finish(&mut self, frac: f32, step: String) {
+        self.active = false;
+        self.frac = frac;
+        self.step = step;
+    }
+
+    fn probe_disk_bytes(&self) -> u64 {
+        let Some(ref out) = self.out_path else {
+            return 0;
+        };
+        let mut best = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+        if let (Some(parent), Some(fname)) = (out.parent(), out.file_name().and_then(|s| s.to_str())) {
+            let partial_pfx = format!(".{fname}.partial.");
+            let enrich_pfx = format!(".{fname}.enrich.");
+            if let Ok(rd) = std::fs::read_dir(parent) {
+                for ent in rd.flatten() {
+                    if let Some(name) = ent.file_name().to_str() {
+                        if name.starts_with(&partial_pfx) || name.starts_with(&enrich_pfx) {
+                            if let Ok(md) = ent.metadata() {
+                                best = best.max(md.len());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
 struct CoreRuntime {
     data_dir: PathBuf,
     profile: Nx18Profile,
     social: SocialService,
     mac_client: Option<Arc<MacBeamClient>>,
     local_server: Option<BeamLinkHandle>,
-    build_progress: Arc<Mutex<(bool, f32, String)>>,
+    build_progress: Arc<Mutex<BuildProgressState>>,
 }
 
 static CORE: OnceLock<Mutex<CoreRuntime>> = OnceLock::new();
@@ -197,7 +270,7 @@ pub extern "C" fn nx18_ray_init(files_dir: *const c_char) -> *mut c_char {
             social,
             mac_client,
             local_server: None,
-            build_progress: Arc::new(Mutex::new((false, 0.0, String::new()))),
+            build_progress: Arc::new(Mutex::new(BuildProgressState::default())),
         })
     });
     into_cstr(&json_ok(serde_json::json!({ "initialized": true })))
@@ -857,10 +930,11 @@ pub extern "C" fn nx18_ray_build_virtual_cart_json(spec_json: *const c_char) -> 
     let Ok(req) = serde_json::from_str::<BuildReq>(&raw) else {
         return into_cstr(&json_err("Invalid build spec JSON"));
     };
+    let out_path_buf = PathBuf::from(&req.out_nx_path);
     let prog = with_core(|c| Arc::clone(&c.build_progress));
     if let Some(p) = &prog {
         if let Ok(mut g) = p.lock() {
-            *g = (true, 0.0, "Starting build…".to_string());
+            g.begin(out_path_buf.clone(), "Starting build…");
         }
     }
     let prog_cb = prog.clone();
@@ -882,7 +956,7 @@ pub extern "C" fn nx18_ray_build_virtual_cart_json(spec_json: *const c_char) -> 
             title_id: None,
             program_index: None,
             prod_keys_path: req.prod_keys_path.map(PathBuf::from),
-            out_nx_path: PathBuf::from(req.out_nx_path),
+            out_nx_path: out_path_buf,
             mode: if req.playable_mode.unwrap_or(true) {
                 BuildMode::PlayableCodeAndData
             } else {
@@ -894,7 +968,7 @@ pub extern "C" fn nx18_ray_build_virtual_cart_json(spec_json: *const c_char) -> 
         move |step, f| {
             if let Some(p) = &prog_cb {
                 if let Ok(mut g) = p.lock() {
-                    *g = (true, f, step.to_string());
+                    g.update(step, f);
                 }
             }
         },
@@ -903,7 +977,7 @@ pub extern "C" fn nx18_ray_build_virtual_cart_json(spec_json: *const c_char) -> 
         Ok(rep) => {
             if let Some(p) = &prog {
                 if let Ok(mut g) = p.lock() {
-                    *g = (false, 1.0, "Done".to_string());
+                    g.finish(1.0, "Done".to_string());
                 }
             }
             json_ok(serde_json::to_value(rep).unwrap_or_default())
@@ -911,7 +985,7 @@ pub extern "C" fn nx18_ray_build_virtual_cart_json(spec_json: *const c_char) -> 
         Err(e) => {
             if let Some(p) = &prog {
                 if let Ok(mut g) = p.lock() {
-                    *g = (false, 0.0, format!("Error: {e:#}"));
+                    g.finish(0.0, format!("Error: {e:#}"));
                 }
             }
             json_err(format!("{e:#}"))
@@ -923,12 +997,36 @@ pub extern "C" fn nx18_ray_build_virtual_cart_json(spec_json: *const c_char) -> 
 #[no_mangle]
 pub extern "C" fn nx18_ray_get_build_progress_json() -> *mut c_char {
     let out = with_core(|c| {
-        let (active, frac, step) = c
+        let state = c
             .build_progress
             .lock()
             .map(|g| g.clone())
-            .unwrap_or((false, 0.0, String::new()));
-        serde_json::json!({ "active": active, "fraction": frac, "step": step }).to_string()
+            .unwrap_or_default();
+        let elapsed_secs = state
+            .started_at
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        let eta_secs = if state.active && elapsed_secs >= 4.0 && state.frac >= 0.04 && state.frac < 0.985 {
+            let proj = elapsed_secs * (1.0 - state.frac as f64) / (state.frac as f64);
+            (proj.is_finite() && proj >= 1.0 && proj < 6.0 * 3600.0).then_some(proj)
+        } else {
+            None
+        };
+        let out_bytes = if state.active {
+            state.probe_disk_bytes()
+        } else {
+            0
+        };
+        serde_json::json!({
+            "active": state.active,
+            "fraction": state.frac,
+            "step": state.step,
+            "elapsed_secs": elapsed_secs,
+            "eta_secs": eta_secs,
+            "out_bytes": out_bytes,
+            "log": state.log,
+        })
+        .to_string()
     })
     .unwrap_or_else(|| "{}".to_string());
     into_cstr(&out)

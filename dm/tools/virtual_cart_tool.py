@@ -133,10 +133,48 @@ class Reporter:
             self.stream.write(f"[{k}/{n}] {name}{suffix}\n")
             self.stream.flush()
 
-    def progress(self, k: int, name: str, step: str, frac: float | None) -> None:
+    def progress(
+        self,
+        k: int,
+        name: str,
+        step: str,
+        frac: float | None,
+        *,
+        done: float | None = None,
+        total: float | None = None,
+        unit: str | None = None,
+        est: bool | None = None,
+        note: str | None = None,
+        eta: float | None = None,
+        elapsed: float | None = None,
+        rate_bps: float | None = None,
+        blocks: int | None = None,
+        dedup_saved_bytes: int | None = None,
+    ) -> None:
         clamped = None if frac is None else max(0.0, min(1.0, float(frac)))
         if self.mode == "json":
-            self._emit({"ev": "progress", "k": int(k), "name": name, "step": step, "frac": clamped})
+            payload: dict[str, Any] = {"ev": "progress", "k": int(k), "name": name, "step": step, "frac": clamped}
+            if done is not None:
+                payload["done"] = done
+            if total is not None:
+                payload["total"] = total
+            if unit is not None:
+                payload["unit"] = unit
+            if est is not None:
+                payload["est"] = bool(est)
+            if note is not None:
+                payload["note"] = note
+            if eta is not None:
+                payload["eta"] = eta
+            if elapsed is not None:
+                payload["elapsed"] = elapsed
+            if rate_bps is not None:
+                payload["rate_bps"] = rate_bps
+            if blocks is not None:
+                payload["blocks"] = int(blocks)
+            if dedup_saved_bytes is not None:
+                payload["dedup_saved_bytes"] = int(dedup_saved_bytes)
+            self._emit(payload)
         else:
             pct = f" ({clamped * 100:.0f}%)" if clamped is not None else ""
             self.stream.write(f"  [{k}] {name} · {step}{pct}\n")
@@ -830,8 +868,29 @@ def _run_json_streaming(
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     capture_result: bool = False,
+    frac_range: tuple[float, float] = (0.0, 1.0),
 ) -> dict[str, Any] | None:
     """Run a child command emitting JSON event lines and forward progress to reporter."""
+    lo, hi = float(frac_range[0]), float(frac_range[1])
+
+    def _map_frac(raw: Any) -> float | None:
+        if raw is None:
+            return None
+        try:
+            v = max(0.0, min(1.0, float(raw)))
+        except (TypeError, ValueError):
+            return None
+        return max(0.0, min(1.0, lo + (hi - lo) * v))
+
+    def _clean_step(child_stage: str, raw_step: str) -> str:
+        s = raw_step.strip()
+        if s.lower() == "complete":
+            s = "Verifying sealed N18C archive"
+        cs = child_stage.strip()
+        if cs and s and cs.lower() != s.lower() and not s.lower().startswith(cs.lower()):
+            return f"{cs} · {s}"
+        return s or cs or stage_name
+
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd) if cwd else None,
@@ -845,6 +904,9 @@ def _run_json_streaming(
     result_obj: dict[str, Any] | None = None
     tail: list[str] = []
     red_messages: list[str] = []
+    child_k = 0
+    child_n = 0
+    child_name = ""
     assert proc.stdout is not None
     for raw_line in proc.stdout:
         line = raw_line.strip()
@@ -860,12 +922,42 @@ def _run_json_streaming(
                 parsed = None
         if parsed is not None:
             ev = parsed.get("ev")
-            if ev == "progress":
+            if ev == "stage":
+                child_k = int(parsed.get("k") or 0)
+                child_n = int(parsed.get("n") or 0)
+                child_name = str(parsed.get("name") or "")
+                sub_step = _clean_step(child_name, str(parsed.get("step") or ""))
+                raw_f = (max(child_k - 1, 0) / child_n) if child_n > 0 else None
+                reporter.progress(stage_k, stage_name, sub_step, _map_frac(raw_f))
+            elif ev == "stage_end":
+                summary = str(parsed.get("summary") or "").strip()
+                cname = str(parsed.get("name") or child_name or stage_name).strip()
+                if summary and reporter.mode == "json":
+                    reporter.say(f"{cname}: {summary}")
+            elif ev == "progress":
+                raw_f = parsed.get("frac")
+                if child_n > 0 and raw_f is not None:
+                    try:
+                        raw_f = (max(child_k - 1, 0) + max(0.0, min(1.0, float(raw_f)))) / child_n
+                    except (TypeError, ValueError):
+                        pass
+                p_name = str(parsed.get("name") or child_name or "")
+                p_step = _clean_step(p_name if p_name != stage_name else "", str(parsed.get("step") or ""))
                 reporter.progress(
                     stage_k,
-                    str(parsed.get("name") or stage_name),
-                    str(parsed.get("step") or stage_name),
-                    parsed.get("frac"),
+                    stage_name,
+                    p_step,
+                    _map_frac(raw_f),
+                    done=parsed.get("done"),
+                    total=parsed.get("total"),
+                    unit=parsed.get("unit"),
+                    est=parsed.get("est"),
+                    note=parsed.get("note"),
+                    eta=parsed.get("eta"),
+                    elapsed=parsed.get("elapsed"),
+                    rate_bps=parsed.get("rate_bps"),
+                    blocks=parsed.get("blocks"),
+                    dedup_saved_bytes=parsed.get("dedup_saved_bytes"),
                 )
             elif ev == "say" and parsed.get("msg"):
                 msg_s = str(parsed["msg"])
@@ -875,10 +967,12 @@ def _run_json_streaming(
                     if clean:
                         red_messages.append(clean)
             elif ev == "step" and parsed.get("step"):
+                p_name = str(parsed.get("name") or child_name or "")
+                p_step = _clean_step(p_name if p_name != stage_name else "", str(parsed["step"]))
                 reporter.progress(
                     stage_k,
-                    str(parsed.get("name") or stage_name),
-                    str(parsed["step"]),
+                    stage_name,
+                    p_step,
                     None,
                 )
             elif ev == "result" and capture_result:
@@ -1428,6 +1522,7 @@ def _cmd_build_playable_cart_impl(args: argparse.Namespace, source: Path, out_nx
                         if k != resolved_tag and isinstance(v, dict):
                             prev_other_versions[str(k)] = dict(v)
 
+        reporter.progress(stage_k, "Seal playable cart", "staging playable nx18/ payload", 0.15)
         stage_nx18_tree(
             nx18_stage_dir,
             chain=chain,
@@ -1496,11 +1591,17 @@ def _cmd_build_playable_cart_impl(args: argparse.Namespace, source: Path, out_nx
         tmp_dir.mkdir(parents=True, exist_ok=True)
         enrich_spec_path = tmp_dir / "enrich_nx_spec.json"
         enrich_spec_path.write_text(json.dumps(enrich_spec, indent=2) + "\n", encoding="utf-8")
-        reporter.progress(stage_k, "Seal playable cart", "running enrich-nx", 0.5)
+        reporter.progress(stage_k, "Seal playable cart", "sealing N18C archive", 0.45)
         enrich_cmd = [str(nx18_fast), "enrich-nx", "--spec", str(enrich_spec_path)]
         if args.progress == "json":
             enrich_cmd.append("--progress-json")
-        _run_json_streaming(enrich_cmd, reporter, stage_k=stage_k, stage_name="Seal playable cart")
+        _run_json_streaming(
+            enrich_cmd,
+            reporter,
+            stage_k=stage_k,
+            stage_name="Seal playable cart",
+            frac_range=(0.45, 0.98),
+        )
     finally:
         shutil.rmtree(nx18_stage_root, ignore_errors=True)
         shutil.rmtree(prev_extract_root, ignore_errors=True)

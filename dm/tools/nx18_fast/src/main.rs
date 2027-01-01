@@ -339,14 +339,41 @@ fn main() -> Result<()> {
             use std::io::Write;
             let text = std::fs::read_to_string(&spec)?;
             let parsed: nx_format::ConvertToNxSpec = serde_json::from_str(&text)?;
-            let outcome = nx_format::convert_archives_to_nx(&parsed, |step, frac| {
+            let outcome = nx_format::convert_archives_to_nx_detailed(&parsed, |tick| {
                 if progress_json {
-                    let ev = serde_json::json!({
-                        "ev": "progress",
-                        "step": step,
-                        "frac": frac,
-                    });
-                    println!("{ev}");
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("ev".into(), serde_json::Value::from("progress"));
+                    obj.insert("step".into(), serde_json::Value::from(tick.summary_step()));
+                    obj.insert("frac".into(), serde_json::Value::from(tick.frac));
+                    obj.insert("elapsed".into(), serde_json::Value::from(tick.elapsed_secs));
+                    if let Some(d) = tick.done_bytes {
+                        obj.insert("done".into(), serde_json::Value::from(d));
+                        obj.insert("unit".into(), serde_json::Value::from("B"));
+                    }
+                    if let Some(t) = tick.total_bytes {
+                        obj.insert("total".into(), serde_json::Value::from(t));
+                    }
+                    if let Some(r) = tick.rate_bps {
+                        obj.insert("rate_bps".into(), serde_json::Value::from(r));
+                    }
+                    if let Some(e) = tick.eta_secs {
+                        obj.insert("eta".into(), serde_json::Value::from(e));
+                    }
+                    if let Some(ref n) = tick.note {
+                        if !n.is_empty() {
+                            obj.insert("note".into(), serde_json::Value::from(n.as_str()));
+                        }
+                    }
+                    if tick.unique_blocks > 0 {
+                        obj.insert("blocks".into(), serde_json::Value::from(tick.unique_blocks));
+                    }
+                    if tick.dedup_saved_bytes > 0 {
+                        obj.insert(
+                            "dedup_saved_bytes".into(),
+                            serde_json::Value::from(tick.dedup_saved_bytes),
+                        );
+                    }
+                    println!("{}", serde_json::Value::Object(obj));
                     let _ = std::io::stdout().flush();
                 }
             });
@@ -393,14 +420,41 @@ fn main() -> Result<()> {
             use std::io::Write;
             let text = std::fs::read_to_string(&spec)?;
             let parsed: nx_format::EnrichNxSpec = serde_json::from_str(&text)?;
-            let outcome = nx_format::enrich_nx_archive(&parsed, |step, frac| {
+            let outcome = nx_format::enrich_nx_archive_detailed(&parsed, |tick| {
                 if progress_json {
-                    let ev = serde_json::json!({
-                        "ev": "progress",
-                        "step": step,
-                        "frac": frac,
-                    });
-                    println!("{ev}");
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("ev".into(), serde_json::Value::from("progress"));
+                    obj.insert("step".into(), serde_json::Value::from(tick.summary_step()));
+                    obj.insert("frac".into(), serde_json::Value::from(tick.frac));
+                    obj.insert("elapsed".into(), serde_json::Value::from(tick.elapsed_secs));
+                    if let Some(d) = tick.done_bytes {
+                        obj.insert("done".into(), serde_json::Value::from(d));
+                        obj.insert("unit".into(), serde_json::Value::from("B"));
+                    }
+                    if let Some(t) = tick.total_bytes {
+                        obj.insert("total".into(), serde_json::Value::from(t));
+                    }
+                    if let Some(r) = tick.rate_bps {
+                        obj.insert("rate_bps".into(), serde_json::Value::from(r));
+                    }
+                    if let Some(e) = tick.eta_secs {
+                        obj.insert("eta".into(), serde_json::Value::from(e));
+                    }
+                    if let Some(ref n) = tick.note {
+                        if !n.is_empty() {
+                            obj.insert("note".into(), serde_json::Value::from(n.as_str()));
+                        }
+                    }
+                    if tick.unique_blocks > 0 {
+                        obj.insert("blocks".into(), serde_json::Value::from(tick.unique_blocks));
+                    }
+                    if tick.dedup_saved_bytes > 0 {
+                        obj.insert(
+                            "dedup_saved_bytes".into(),
+                            serde_json::Value::from(tick.dedup_saved_bytes),
+                        );
+                    }
+                    println!("{}", serde_json::Value::Object(obj));
                     let _ = std::io::stdout().flush();
                 }
             });

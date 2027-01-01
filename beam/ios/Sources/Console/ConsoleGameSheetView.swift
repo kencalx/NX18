@@ -34,25 +34,16 @@ struct ConsoleGameSheetView: View {
     @State private var docFiles: [URL] = []
     @State private var selectedDocPreview: String?
     @State private var selectedDocName: String?
-    private enum GameSheetFilePickerKind: String, Identifiable {
-        case cheats, psoSeed, relocateExternalNX, appendUpdate, appendDLC
-        var id: String { rawValue }
-    }
-
-    @State private var activeFilePicker: GameSheetFilePickerKind?
     @State private var showDeleteConfirm: Bool = false
     @State private var iCloudSyncStatus: String = "Checking iCloud save status…"
     @State private var iCloudSyncDetail: String?
     @State private var iCloudConnected: Bool = false
     @State private var iCloudConflict: Bool = false
-    @State private var showNX18FolderPicker: Bool = false
     @State private var selectedTargetNXVersion: UInt32 = 0
     @State private var nxSwitchSummary: String?
     @State private var nxSwitchError: String?
     @State private var exportedNXURL: URL?
     @State private var showExportShareSheet: Bool = false
-    @State private var showMoveExternalPicker: Bool = false
-    @State private var showAddModFolderPicker: Bool = false
     @State private var modLayers: [GameModLayer] = []
     @State private var diagExportURL: URL?
     @State private var showDiagShareSheet: Bool = false
@@ -178,161 +169,6 @@ struct ConsoleGameSheetView: View {
                     BeamActivityShareSheet(items: [url])
                 }
             }
-            .sheet(isPresented: $showNX18FolderPicker) {
-                ConsoleFolderPicker { url in
-                    showNX18FolderPicker = false
-                    if dm_store_nx18_folder(url) {
-                        dm_set_nx18_cloud_shared(true)
-                        refreshICloudStatus()
-                    } else {
-                        iCloudSyncStatus = "Could not bookmark that folder. Choose a folder inside iCloud Drive."
-                    }
-                } onCancel: {
-                    showNX18FolderPicker = false
-                }
-            }
-            .sheet(item: $activeFilePicker) { kind in
-                switch kind {
-                case .cheats:
-                    ConsoleFilePicker(
-                        contentTypes: [.plainText, .item, .data],
-                        allowsMultipleSelection: true,
-                        asCopy: true
-                    ) { urls in
-                        activeFilePicker = nil
-                        importCheats(.success(urls))
-                    } onCancel: {
-                        activeFilePicker = nil
-                    }
-                case .psoSeed:
-                    ConsoleFilePicker(
-                        contentTypes: [.tabSeparatedText, .plainText, .item, .data],
-                        allowsMultipleSelection: false,
-                        asCopy: true
-                    ) { urls in
-                        activeFilePicker = nil
-                        importPSOSeed(.success(urls))
-                    } onCancel: {
-                        activeFilePicker = nil
-                    }
-                case .relocateExternalNX:
-                    ConsoleFilePicker(
-                        contentTypes: [.item, .data],
-                        allowsMultipleSelection: false,
-                        asCopy: false
-                    ) { urls in
-                        activeFilePicker = nil
-                        guard let picked = urls.first else { return }
-                        nxSwitchSummary = nil
-                        nxSwitchError = nil
-                        Task {
-                            do {
-                                try await onDeviceBuilder.relocateExternalCart(
-                                    for: currentGame,
-                                    to: picked,
-                                    library: library
-                                )
-                                nxSwitchSummary = onDeviceBuilder.lastSummary
-                            } catch {
-                                nxSwitchError = error.localizedDescription
-                            }
-                        }
-                    } onCancel: {
-                        activeFilePicker = nil
-                    }
-                case .appendUpdate:
-                    ConsoleFilePicker(
-                        contentTypes: [.item, .data],
-                        allowsMultipleSelection: false,
-                        asCopy: true
-                    ) { urls in
-                        activeFilePicker = nil
-                        guard !urls.isEmpty else { return }
-                        nxSwitchSummary = nil
-                        nxSwitchError = nil
-                        Task {
-                            defer { urls.forEach { OnDeviceBuilder.removeTemporaryPickedFileIfNeeded($0) } }
-                            do {
-                                try await onDeviceBuilder.appendUpdatesOrDLCsToCart(
-                                    for: currentGame,
-                                    updateURLs: urls,
-                                    dlcURLs: [],
-                                    library: library,
-                                    packaging: packaging
-                                )
-                                nxSwitchSummary = onDeviceBuilder.lastSummary
-                            } catch {
-                                nxSwitchError = error.localizedDescription
-                            }
-                        }
-                    } onCancel: {
-                        activeFilePicker = nil
-                    }
-                case .appendDLC:
-                    ConsoleFilePicker(
-                        contentTypes: [.item, .data],
-                        allowsMultipleSelection: true,
-                        asCopy: true
-                    ) { urls in
-                        activeFilePicker = nil
-                        guard !urls.isEmpty else { return }
-                        nxSwitchSummary = nil
-                        nxSwitchError = nil
-                        Task {
-                            defer { urls.forEach { OnDeviceBuilder.removeTemporaryPickedFileIfNeeded($0) } }
-                            do {
-                                try await onDeviceBuilder.appendUpdatesOrDLCsToCart(
-                                    for: currentGame,
-                                    updateURLs: [],
-                                    dlcURLs: urls,
-                                    library: library,
-                                    packaging: packaging
-                                )
-                                nxSwitchSummary = onDeviceBuilder.lastSummary
-                            } catch {
-                                nxSwitchError = error.localizedDescription
-                            }
-                        }
-                    } onCancel: {
-                        activeFilePicker = nil
-                    }
-                }
-            }
-            .sheet(isPresented: $showMoveExternalPicker) {
-                ConsoleFolderPicker { folderURL in
-                    showMoveExternalPicker = false
-                    nxSwitchSummary = nil
-                    nxSwitchError = nil
-                    Task {
-                        do {
-                            try await onDeviceBuilder.moveInternalCartToExternal(
-                                for: currentGame,
-                                destinationFolder: folderURL,
-                                library: library
-                            )
-                            nxSwitchSummary = onDeviceBuilder.lastSummary
-                        } catch {
-                            nxSwitchError = error.localizedDescription
-                        }
-                    }
-                } onCancel: {
-                    showMoveExternalPicker = false
-                }
-            }
-            .sheet(isPresented: $showAddModFolderPicker) {
-                ConsoleFolderPicker { folderURL in
-                    showAddModFolderPicker = false
-                    guard let dir = currentGame.directoryURL else { return }
-                    do {
-                        _ = try GameModManager.importModFolder(from: folderURL, into: dir)
-                        loadMods()
-                    } catch {
-                        nxSwitchError = error.localizedDescription
-                    }
-                } onCancel: {
-                    showAddModFolderPicker = false
-                }
-            }
             .confirmationDialog("Remove \(currentGame.name)?", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
                 Button("Remove Game (Keep Saves)", role: .destructive) {
                     try? library.deleteCartridge(currentGame, keepSaves: true)
@@ -380,7 +216,7 @@ struct ConsoleGameSheetView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    activeFilePicker = .cheats
+                    openCheatPicker()
                 } label: {
                     Label("Add .txt", systemImage: "plus")
                         .font(.caption.weight(.bold))
@@ -422,7 +258,7 @@ struct ConsoleGameSheetView: View {
                     .font(.subheadline.weight(.bold))
                 Spacer()
                 Button {
-                    showAddModFolderPicker = true
+                    openAddModFolderPicker()
                 } label: {
                     Label("Add Mod Folder…", systemImage: "folder.badge.plus")
                         .font(.caption.weight(.bold))
@@ -736,7 +572,7 @@ struct ConsoleGameSheetView: View {
                     .disabled(onDeviceBuilder.isBuilding || !currentGame.isExternalNXConnected)
 
                     Button {
-                        activeFilePicker = .relocateExternalNX
+                        openRelocateExternalNXPicker()
                     } label: {
                         Label("Relocate…", systemImage: "folder.badge.questionmark")
                             .font(.caption.weight(.bold))
@@ -770,7 +606,7 @@ struct ConsoleGameSheetView: View {
                 }
             } else if currentGame.nxArchiveRelpath != nil {
                 Button {
-                    showMoveExternalPicker = true
+                    openMoveExternalFolderPicker()
                 } label: {
                     Label("Move to External Storage…", systemImage: "externaldrive.fill.badge.plus")
                         .font(.caption.weight(.bold))
@@ -814,7 +650,7 @@ struct ConsoleGameSheetView: View {
                     .disabled(onDeviceBuilder.isBuilding)
 
                     Button {
-                        activeFilePicker = .appendUpdate
+                        openAppendUpdatePicker()
                     } label: {
                         Label("Add Update…", systemImage: "arrow.up.circle.fill")
                             .font(.caption.weight(.bold))
@@ -830,7 +666,7 @@ struct ConsoleGameSheetView: View {
                     .disabled(onDeviceBuilder.isBuilding)
 
                     Button {
-                        activeFilePicker = .appendDLC
+                        openAppendDLCPicker()
                     } label: {
                         Label("Add DLC…", systemImage: "plus.app.fill")
                             .font(.caption.weight(.bold))
@@ -887,20 +723,7 @@ struct ConsoleGameSheetView: View {
             }
 
             if isSwitchingThisGame {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(onDeviceBuilder.stageText.isEmpty ? "Updating .nx Virtual Cart..." : onDeviceBuilder.stageText)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                        Spacer()
-                        Text("\(Int((onDeviceBuilder.progress * 100).rounded()))%")
-                            .font(.caption.monospacedDigit().weight(.bold))
-                            .foregroundStyle(IOSWidgetTheme.cyan)
-                    }
-                    ProgressView(value: onDeviceBuilder.progress)
-                        .tint(IOSWidgetTheme.cyan)
-                }
+                ConsoleLiveBuildTelemetryCard(source: .onDevice(onDeviceBuilder))
             }
 
             if let summary = nxSwitchSummary {
@@ -966,7 +789,7 @@ struct ConsoleGameSheetView: View {
                 HStack(spacing: 10) {
                     if !iCloudConnected {
                         Button {
-                            showNX18FolderPicker = true
+                            openNX18FolderPicker()
                         } label: {
                             Label("Choose NX 18 Folder…", systemImage: "folder.badge.plus")
                                 .font(.caption.weight(.bold))
@@ -1068,7 +891,7 @@ struct ConsoleGameSheetView: View {
                         }
 
                         Button {
-                            activeFilePicker = .psoSeed
+                            openPSOSeedPicker()
                         } label: {
                             Label("Import PSO Seed (.tsv)", systemImage: "square.and.arrow.down")
                                 .font(.caption.weight(.bold))
@@ -1499,20 +1322,156 @@ struct ConsoleGameSheetView: View {
         }
     }
 
+    private func openNX18FolderPicker() {
+        NX18IOSDocumentPicker.presentFolder { url in
+            if dm_store_nx18_folder(url) {
+                dm_set_nx18_cloud_shared(true)
+                refreshICloudStatus()
+            } else {
+                iCloudSyncStatus = "Could not bookmark that folder. Choose a folder inside iCloud Drive."
+            }
+        }
+    }
+
+    private func openMoveExternalFolderPicker() {
+        NX18IOSDocumentPicker.presentFolder { folderURL in
+            nxSwitchSummary = nil
+            nxSwitchError = nil
+            Task {
+                do {
+                    try await onDeviceBuilder.moveInternalCartToExternal(
+                        for: currentGame,
+                        destinationFolder: folderURL,
+                        library: library
+                    )
+                    nxSwitchSummary = onDeviceBuilder.lastSummary
+                } catch {
+                    nxSwitchError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func openAddModFolderPicker() {
+        NX18IOSDocumentPicker.presentFolder { folderURL in
+            guard let dir = currentGame.directoryURL else { return }
+            do {
+                _ = try GameModManager.importModFolder(from: folderURL, into: dir)
+                loadMods()
+            } catch {
+                nxSwitchError = error.localizedDescription
+            }
+        }
+    }
+
+    private func openCheatPicker() {
+        NX18IOSDocumentPicker.presentFiles(
+            contentTypes: [.plainText, .item, .data],
+            allowsMultipleSelection: true,
+            asCopy: true
+        ) { urls in
+            importCheats(.success(urls))
+        }
+    }
+
+    private func openPSOSeedPicker() {
+        NX18IOSDocumentPicker.presentFiles(
+            contentTypes: [.tabSeparatedText, .plainText, .item, .data],
+            allowsMultipleSelection: false,
+            asCopy: true
+        ) { urls in
+            importPSOSeed(.success(urls))
+        }
+    }
+
+    private func openRelocateExternalNXPicker() {
+        NX18IOSDocumentPicker.presentFiles(
+            contentTypes: [.item, .data],
+            allowsMultipleSelection: false,
+            asCopy: false
+        ) { urls in
+            guard let picked = urls.first else { return }
+            nxSwitchSummary = nil
+            nxSwitchError = nil
+            Task {
+                do {
+                    try await onDeviceBuilder.relocateExternalCart(
+                        for: currentGame,
+                        to: picked,
+                        library: library
+                    )
+                    nxSwitchSummary = onDeviceBuilder.lastSummary
+                } catch {
+                    nxSwitchError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func openAppendUpdatePicker() {
+        NX18IOSDocumentPicker.presentFiles(
+            contentTypes: [.item, .data],
+            allowsMultipleSelection: false,
+            asCopy: true
+        ) { urls in
+            guard !urls.isEmpty else { return }
+            nxSwitchSummary = nil
+            nxSwitchError = nil
+            Task {
+                defer { urls.forEach { OnDeviceBuilder.removeTemporaryPickedFileIfNeeded($0) } }
+                do {
+                    try await onDeviceBuilder.appendUpdatesOrDLCsToCart(
+                        for: currentGame,
+                        updateURLs: urls,
+                        dlcURLs: [],
+                        library: library,
+                        packaging: packaging
+                    )
+                    nxSwitchSummary = onDeviceBuilder.lastSummary
+                } catch {
+                    nxSwitchError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func openAppendDLCPicker() {
+        NX18IOSDocumentPicker.presentFiles(
+            contentTypes: [.item, .data],
+            allowsMultipleSelection: true,
+            asCopy: true
+        ) { urls in
+            guard !urls.isEmpty else { return }
+            nxSwitchSummary = nil
+            nxSwitchError = nil
+            Task {
+                defer { urls.forEach { OnDeviceBuilder.removeTemporaryPickedFileIfNeeded($0) } }
+                do {
+                    try await onDeviceBuilder.appendUpdatesOrDLCsToCart(
+                        for: currentGame,
+                        updateURLs: [],
+                        dlcURLs: urls,
+                        library: library,
+                        packaging: packaging
+                    )
+                    nxSwitchSummary = onDeviceBuilder.lastSummary
+                } catch {
+                    nxSwitchError = error.localizedDescription
+                }
+            }
+        }
+    }
+
     private var hasChildModalOpen: Bool {
-        showDeleteConfirm || activeFilePicker != nil || showNX18FolderPicker
-            || showExportShareSheet || showMoveExternalPicker
-            || showAddModFolderPicker || showDiagShareSheet
+        showDeleteConfirm || NX18IOSDocumentPicker.isPresenting
+            || showExportShareSheet || showDiagShareSheet
     }
 
     private func handlePad(_ action: BeamPadAction) {
         if hasChildModalOpen {
             if action == .cancel {
                 if showDeleteConfirm { showDeleteConfirm = false }
-                else if activeFilePicker != nil { activeFilePicker = nil }
-                else if showNX18FolderPicker { showNX18FolderPicker = false }
-                else if showMoveExternalPicker { showMoveExternalPicker = false }
-                else if showAddModFolderPicker { showAddModFolderPicker = false }
+                else if NX18IOSDocumentPicker.isPresenting { NX18IOSDocumentPicker.dismissActive() }
                 else if showExportShareSheet { showExportShareSheet = false }
                 else if showDiagShareSheet { showDiagShareSheet = false }
             }
@@ -1596,7 +1555,7 @@ struct ConsoleGameSheetView: View {
                     dismiss()
                     library.launchGame(currentGame, skipGate: true, program: Int(selectedProgramIndex))
                 } else if focusedRowIdx == 1 {
-                    showNX18FolderPicker = true
+                    openNX18FolderPicker()
                 } else if focusedRowIdx == 2 {
                     showDeleteConfirm = true
                 }

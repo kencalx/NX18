@@ -61,6 +61,11 @@ iPhone: no IPA was built, and the touch layout is untested.
 - [Sticks past the Switch's circle](../../../docs/reference/services.md#sticks-past-the-switchs-circle):
   on a GameSir G8+ the character moved erratically at full stick tilt and fine
   at small tilts. Open until a device run confirms it with the clamp in place.
+- [Titlekey NSP conversion fails with `invalid PFS0 magic` when a ticket leaves `+0x145` zero](../../../docs/reference/packing.md#titlekey-nsp-conversion-fails-with-invalid-pfs0-magic-when-a-ticket-leaves-0x145-zero):
+  base v0 NSP's common ticket (`010062b01525c000000000000000000e.tik`) left
+  `+0x145` zero with generation `0x0e` in `rights_id[15]` / `+0x146`, causing
+  `nx18-fast` to unwrap the title key with `titlekek_00` until fixed to unwrap
+  with the NCA header's key generation.
 
 ## Open
 

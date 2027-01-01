@@ -172,7 +172,7 @@ targets:
           - livecontainer
         CFBundleDocumentTypes:
           - CFBundleTypeName: NX 18 Virtual Cart
-            CFBundleTypeRole: Viewer
+            CFBundleTypeRole: Editor
             LSHandlerRank: Owner
             LSItemContentTypes:
               - org.nx18.virtual-cart

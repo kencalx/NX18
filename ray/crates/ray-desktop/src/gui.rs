@@ -140,6 +140,10 @@ pub struct RayApp {
     // Global status & async channel
     busy_label: Option<String>,
     busy_frac: f32,
+    busy_started_at: Option<Instant>,
+    busy_log: Vec<String>,
+    busy_last_log_prefix: String,
+    show_busy_details: bool,
     status_info: Option<String>,
     status_error: Option<String>,
     rx: Receiver<WorkerMsg>,
@@ -238,6 +242,10 @@ impl RayApp {
             avatar_tex,
             busy_label: None,
             busy_frac: 0.0,
+            busy_started_at: None,
+            busy_log: Vec::new(),
+            busy_last_log_prefix: String::new(),
+            show_busy_details: false,
             status_info: None,
             status_error: None,
             rx,
@@ -404,12 +412,31 @@ impl RayApp {
                     self.status_error = Some(e);
                 }
                 WorkerMsg::BuildProgress { step, frac } => {
+                    if self.busy_started_at.is_none() {
+                        self.busy_started_at = Some(Instant::now());
+                        self.busy_log.clear();
+                        self.busy_last_log_prefix.clear();
+                    }
+                    let prefix = step.split(" · ").next().unwrap_or(&step).trim().to_ascii_lowercase();
+                    if !prefix.is_empty() && prefix != self.busy_last_log_prefix {
+                        self.busy_last_log_prefix = prefix;
+                        let secs = self
+                            .busy_started_at
+                            .map(|t| t.elapsed().as_secs())
+                            .unwrap_or(0);
+                        self.busy_log.push(format!("[{:02}:{:02}] {step}", secs / 60, secs % 60));
+                        if self.busy_log.len() > 40 {
+                            let drop_n = self.busy_log.len() - 40;
+                            self.busy_log.drain(0..drop_n);
+                        }
+                    }
                     self.busy_label = Some(step);
                     self.busy_frac = frac;
                 }
                 WorkerMsg::BuildDone(Ok(rep)) => {
                     self.busy_label = None;
                     self.busy_frac = 0.0;
+                    self.busy_started_at = None;
                     self.status_info = Some(format!(
                         "Built {} ({}, N18C sealed).",
                         rep.name,
@@ -420,6 +447,7 @@ impl RayApp {
                 WorkerMsg::BuildDone(Err(e)) => {
                     self.busy_label = None;
                     self.busy_frac = 0.0;
+                    self.busy_started_at = None;
                     self.status_error = Some(e);
                 }
                 WorkerMsg::BatchProgress { idx, step, frac } => {
@@ -1802,6 +1830,9 @@ impl RayApp {
                                     }
                                     self.busy_label = Some("Building N18C Virtual Cart…".to_string());
                                     self.busy_frac = 0.0;
+                                    self.busy_started_at = Some(Instant::now());
+                                    self.busy_log = vec!["[00:00] Building N18C Virtual Cart…".to_string()];
+                                    self.busy_last_log_prefix.clear();
                                     let tx = self.tx.clone();
                                     let ctx_c = ctx.clone();
                                     thread::spawn(move || {
@@ -2043,8 +2074,19 @@ impl RayApp {
                                     let ctx_c = ctx.clone();
                                     self.busy_label = Some("Enriching .nx Virtual Cart…".to_string());
                                     self.busy_frac = 0.0;
+                                    self.busy_started_at = Some(Instant::now());
+                                    self.busy_log = vec!["[00:00] Enriching .nx Virtual Cart…".to_string()];
+                                    self.busy_last_log_prefix.clear();
                                     thread::spawn(move || {
-                                        let res = builder::enrich_cart(&p, &ups, &dlcs, keys.as_deref(), &extras, zstd, |_, _| {})
+                                        let tx_p = tx.clone();
+                                        let ctx_p = ctx_c.clone();
+                                        let res = builder::enrich_cart(&p, &ups, &dlcs, keys.as_deref(), &extras, zstd, |step, f| {
+                                            let _ = tx_p.send(WorkerMsg::BuildProgress {
+                                                step: step.to_string(),
+                                                frac: f,
+                                            });
+                                            ctx_p.request_repaint();
+                                        })
                                             .map_err(|e| format!("{e:#}"));
                                         let _ = tx.send(WorkerMsg::EnrichDone(res));
                                         ctx_c.request_repaint();
@@ -2167,8 +2209,20 @@ impl RayApp {
                             let tx = self.tx.clone();
                             let ctx_c = ctx.clone();
                             self.busy_label = Some("Splitting .nx archive…".to_string());
+                            self.busy_frac = 0.0;
+                            self.busy_started_at = Some(Instant::now());
+                            self.busy_log = vec!["[00:00] Splitting .nx archive…".to_string()];
+                            self.busy_last_log_prefix.clear();
                             thread::spawn(move || {
-                                let res = builder::split_nx_for_fat32(&src, &out, 4_000_000_000, |_, _| {})
+                                let tx_p = tx.clone();
+                                let ctx_p = ctx_c.clone();
+                                let res = builder::split_nx_for_fat32(&src, &out, 4_000_000_000, |step, f| {
+                                    let _ = tx_p.send(WorkerMsg::BuildProgress {
+                                        step: step.to_string(),
+                                        frac: f,
+                                    });
+                                    ctx_p.request_repaint();
+                                })
                                     .map(|ps| format!("Created {} split part(s).", ps.len()))
                                     .map_err(|e| format!("{e:#}"));
                                 let _ = tx.send(WorkerMsg::ToolDone(res));
@@ -2192,8 +2246,20 @@ impl RayApp {
                             let tx = self.tx.clone();
                             let ctx_c = ctx.clone();
                             self.busy_label = Some("Joining split archive…".to_string());
+                            self.busy_frac = 0.0;
+                            self.busy_started_at = Some(Instant::now());
+                            self.busy_log = vec!["[00:00] Joining split archive…".to_string()];
+                            self.busy_last_log_prefix.clear();
                             thread::spawn(move || {
-                                let res = builder::join_split_nx(&src, &out, |_, _| {})
+                                let tx_p = tx.clone();
+                                let ctx_p = ctx_c.clone();
+                                let res = builder::join_split_nx(&src, &out, |step, f| {
+                                    let _ = tx_p.send(WorkerMsg::BuildProgress {
+                                        step: step.to_string(),
+                                        frac: f,
+                                    });
+                                    ctx_p.request_repaint();
+                                })
                                     .map(|n| format!("Joined {}.", theme::format_bytes(n)))
                                     .map_err(|e| format!("{e:#}"));
                                 let _ = tx.send(WorkerMsg::ToolDone(res));
@@ -3200,21 +3266,76 @@ impl eframe::App for RayApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT).inner_margin(Margin::same(20)))
             .show(ctx, |ui| {
-                // Global active-job progress card
+                // Global active-job progress card with live elapsed timer, ETA, and collapsible log
                 if let Some(label) = self.busy_label.clone() {
+                    ctx.request_repaint_after(Duration::from_secs(1));
+                    let elapsed_secs = self
+                        .busy_started_at
+                        .map(|t| t.elapsed().as_secs_f32())
+                        .unwrap_or(0.0);
+                    let el_u = elapsed_secs as u64;
+                    let elapsed_str = format!("{:02}:{:02}", el_u / 60, el_u % 60);
+                    let eta_str = if elapsed_secs >= 4.0 && self.busy_frac >= 0.04 && self.busy_frac < 0.985 {
+                        let rem = (elapsed_secs * (1.0 - self.busy_frac) / self.busy_frac) as u64;
+                        if rem >= 1 && rem < 6 * 3600 {
+                            Some(format!("~{:02}:{:02} left", rem / 60, rem % 60))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let mut parts = label.splitn(2, " · ");
+                    let headline = parts.next().unwrap_or(&label);
+                    let metrics_tail = parts.next();
+
                     egui::Frame::NONE
                         .fill(BG_CARD)
                         .corner_radius(CornerRadius::same(10))
                         .stroke(Stroke::new(1.0_f32, RAY_CYAN.gamma_multiply(0.45)))
                         .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(egui::RichText::new(label).strong().color(TEXT_PRIMARY));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let frac = (self.busy_frac > 0.0).then_some(self.busy_frac);
-                                    theme::gradient_progress_bar(ui, frac, 200.0, 6.0);
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(egui::RichText::new(headline).strong().color(TEXT_PRIMARY));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let pct = (self.busy_frac.clamp(0.0, 1.0) * 100.0).round() as u32;
+                                        ui.label(egui::RichText::new(format!("{pct}%")).monospace().strong().color(RAY_CYAN));
+                                        let frac = (self.busy_frac > 0.0).then_some(self.busy_frac);
+                                        theme::gradient_progress_bar(ui, frac, 200.0, 6.0);
+                                    });
                                 });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if let Some(tail) = metrics_tail {
+                                        ui.label(egui::RichText::new(tail).monospace().small().color(RAY_CYAN));
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if !self.busy_log.is_empty() {
+                                            let btn_lbl = if self.show_busy_details { "Hide Details" } else { "Details" };
+                                            if ui.small_button(btn_lbl).clicked() {
+                                                self.show_busy_details = !self.show_busy_details;
+                                            }
+                                        }
+                                        let time_text = match eta_str {
+                                            Some(ref e) => format!("{elapsed_str} · {e}"),
+                                            None => format!("{elapsed_str} elapsed"),
+                                        };
+                                        ui.label(egui::RichText::new(time_text).monospace().small().color(TEXT_MUTED));
+                                    });
+                                });
+                                if self.show_busy_details && !self.busy_log.is_empty() {
+                                    ui.add_space(4.0);
+                                    egui::ScrollArea::vertical()
+                                        .max_height(110.0)
+                                        .stick_to_bottom(true)
+                                        .show(ui, |ui| {
+                                            for entry in &self.busy_log {
+                                                ui.label(egui::RichText::new(entry).monospace().small().color(TEXT_MUTED));
+                                            }
+                                        });
+                                }
                             });
                         });
                     ui.add_space(10.0);

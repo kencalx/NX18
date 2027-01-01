@@ -218,7 +218,6 @@ final class ConsoleNFCScanner {
 struct ConsoleAmiiboShelfSection: View {
     @State private var items: [ConsoleAmiiboItem] = []
     @State private var scanner = ConsoleNFCScanner()
-    @State private var showPicker = false
     @State private var statusNote: String?
 
     var body: some View {
@@ -235,7 +234,23 @@ struct ConsoleAmiiboShelfSection: View {
 
             HStack(spacing: 8) {
                 Button {
-                    showPicker = true
+                    NX18IOSDocumentPicker.presentFiles(allowsMultipleSelection: true, asCopy: true) { urls in
+                        var added = 0
+                        for u in urls {
+                            let scoped = u.startAccessingSecurityScopedResource()
+                            defer { if scoped { u.stopAccessingSecurityScopedResource() } }
+                            if let data = try? Data(contentsOf: u) {
+                                do {
+                                    _ = try ConsoleAmiiboShelfStore.saveDump(data, suggestedName: u.deletingPathExtension().lastPathComponent)
+                                    added += 1
+                                } catch {
+                                    statusNote = error.localizedDescription
+                                }
+                            }
+                        }
+                        if added > 0 { statusNote = "Imported \(added) amiibo file\(added == 1 ? "" : "s")." }
+                        reload()
+                    }
                 } label: {
                     Label("Import .bin", systemImage: "square.and.arrow.down")
                         .nxFont(.caption, weight: .bold)
@@ -307,28 +322,6 @@ struct ConsoleAmiiboShelfSection: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .nx18Surface(RoundedRectangle(cornerRadius: 20, style: .continuous), fill: GateColor.slab, hairline: GateColor.hairline, tint: nil, art: true)
         .onAppear { reload() }
-        .sheet(isPresented: $showPicker) {
-            ConsoleFilePicker(allowsMultipleSelection: true, asCopy: true) { urls in
-                showPicker = false
-                var added = 0
-                for u in urls {
-                    let scoped = u.startAccessingSecurityScopedResource()
-                    defer { if scoped { u.stopAccessingSecurityScopedResource() } }
-                    if let data = try? Data(contentsOf: u) {
-                        do {
-                            _ = try ConsoleAmiiboShelfStore.saveDump(data, suggestedName: u.deletingPathExtension().lastPathComponent)
-                            added += 1
-                        } catch {
-                            statusNote = error.localizedDescription
-                        }
-                    }
-                }
-                if added > 0 { statusNote = "Imported \(added) amiibo file\(added == 1 ? "" : "s")." }
-                reload()
-            } onCancel: {
-                showPicker = false
-            }
-        }
     }
 
     private func reload() {

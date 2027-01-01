@@ -332,12 +332,12 @@ struct NX18WelcomeView: View {
         NX18WelcomeGate.record("connect")
         flow.connecting = true
         flow.folderPicked = { ok in if ok { finished() } }
-        flow.folderPicking = true
+        flow.chooseFolder(pad: false)
     }
     private func pickFolder() {
         flow.connecting = false
         flow.folderPicked = { _ in finished() }   // a cancelled pick keeps the Profile on this device ("NX 18 folder: not chosen" on the card)
-        flow.folderPicking = true
+        flow.chooseFolder(pad: false)
     }
 
     private func handle(_ e: LauncherPadEvent) {

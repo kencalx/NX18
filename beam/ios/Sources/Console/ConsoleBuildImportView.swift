@@ -57,11 +57,8 @@ struct ConsoleBuildImportView: View {
     @State private var manualHost: String = ""
     @State private var manualPort: String = "41818"
     @State private var pairingCode: String = ""
-    @State private var activeFilePicker: BuildImportFilePickerKind?
-    @State private var showImportCartFolderPicker: Bool = false
     @State private var showShareSheet: Bool = false
     @State private var importFeedback: String?
-    @State private var showCartFolderPicker: Bool = false
     @State private var linkedFolders: [ExternalCartFolderRecord] = []
     @State private var connectedFolderIDs: Set<String> = []
     @State private var discoveredExternalCarts: [DiscoveredExternalCart] = []
@@ -86,6 +83,23 @@ struct ConsoleBuildImportView: View {
             VStack(alignment: .leading, spacing: 18) {
                 header
                 addCartModePicker
+
+                if let transfer = beamLink.activeTransfer, !transfer.isFinished {
+                    ConsoleLiveBuildTelemetryCard(
+                        source: .beamLink(
+                            transfer,
+                            onAction: {
+                                if transfer.isFailed || transfer.isFinished {
+                                    beamLink.dismissTransferBanner()
+                                } else {
+                                    beamLink.cancelActiveTransfer()
+                                }
+                            }
+                        )
+                    )
+                } else if onDeviceBuilder.isBuilding && (showAllSections || activeMode != .buildOnDevice) {
+                    ConsoleLiveBuildTelemetryCard(source: .onDevice(onDeviceBuilder))
+                }
 
                 if showAllSections {
                     preferencesSection
@@ -156,39 +170,6 @@ struct ConsoleBuildImportView: View {
                 scanExternalCartFolders()
             }
         }
-        .sheet(isPresented: $showCartFolderPicker) {
-            ConsoleFolderPicker { url in
-                showCartFolderPicker = false
-                do {
-                    let added = try ExternalCartFolderStore.addFolder(url, gamesRoot: library.gamesRootURL)
-                    folderStatusMessage = "Linked \"\(added.folderName)\" on \(added.volumeName ?? "External Storage")."
-                    scanExternalCartFolders()
-                } catch {
-                    folderStatusMessage = "Could not link folder: \(error.localizedDescription)"
-                }
-            } onCancel: {
-                showCartFolderPicker = false
-            }
-        }
-        .sheet(item: $activeFilePicker) { kind in
-            ConsoleFilePicker(
-                allowsMultipleSelection: kind == .dlcArchives,
-                asCopy: kind != .linkExternalNXInPlace
-            ) { urls in
-                activeFilePicker = nil
-                handlePickedFiles(urls, kind: kind)
-            } onCancel: {
-                activeFilePicker = nil
-            }
-        }
-        .sheet(isPresented: $showImportCartFolderPicker) {
-            ConsoleFolderPicker { url in
-                showImportCartFolderPicker = false
-                handleCartridgeFolderImport(url)
-            } onCancel: {
-                showImportCartFolderPicker = false
-            }
-        }
         .sheet(isPresented: $showShareSheet) {
             if let url = packaging.shareItemURL {
                 BeamActivityShareSheet(items: [url])
@@ -220,17 +201,14 @@ struct ConsoleBuildImportView: View {
     }
 
     private var hasChildModalOpen: Bool {
-        showBeamLinkQRScanner || showCartFolderPicker || showImportCartFolderPicker
-            || activeFilePicker != nil || showShareSheet
+        showBeamLinkQRScanner || NX18IOSDocumentPicker.isPresenting || showShareSheet
     }
 
     private func handlePad(_ action: BeamPadAction) {
         if hasChildModalOpen {
             if action == .cancel {
                 if showBeamLinkQRScanner { showBeamLinkQRScanner = false }
-                else if showCartFolderPicker { showCartFolderPicker = false }
-                else if showImportCartFolderPicker { showImportCartFolderPicker = false }
-                else if activeFilePicker != nil { activeFilePicker = nil }
+                else if NX18IOSDocumentPicker.isPresenting { NX18IOSDocumentPicker.dismissActive() }
                 else if showShareSheet { showShareSheet = false }
             }
             return
@@ -249,13 +227,13 @@ struct ConsoleBuildImportView: View {
             if activeMode == .fromMac {
                 showBeamLinkQRScanner = true
             } else {
-                activeFilePicker = .importCartFile
+                openFilePicker(.importCartFile)
             }
         case .actionY:
             if activeMode == .fromMac && beamLink.isPaired {
                 Task { await beamLink.fetchRemoteGames() }
             } else {
-                showCartFolderPicker = true
+                openExternalCartFolderLinkPicker()
             }
         case .confirm:
             switch activeMode {
@@ -266,9 +244,9 @@ struct ConsoleBuildImportView: View {
                     Task { await beamLink.fetchRemoteGames() }
                 }
             case .importCart:
-                activeFilePicker = .importCartFile
+                openFilePicker(.importCartFile)
             case .buildOnDevice:
-                activeFilePicker = .baseArchive
+                openFilePicker(.baseArchive)
             }
         default:
             break
@@ -425,7 +403,7 @@ struct ConsoleBuildImportView: View {
                 .disabled(isScanningFolders)
 
                 Button {
-                    showCartFolderPicker = true
+                    openExternalCartFolderLinkPicker()
                 } label: {
                     Label("Link Folder…", systemImage: "folder.badge.plus")
                         .font(IOSWidgetFont.font(11.5, weight: .bold))
@@ -718,7 +696,7 @@ struct ConsoleBuildImportView: View {
                     url: onDeviceBuilder.baseArchiveURL,
                     chooseTitle: "Choose .nx / .nsp / .xci / .nsz",
                     onChoose: {
-                        activeFilePicker = .baseArchive
+                        openFilePicker(.baseArchive)
                     },
                     onClear: {
                         onDeviceBuilder.setBaseArchive(nil)
@@ -735,7 +713,7 @@ struct ConsoleBuildImportView: View {
                         url: onDeviceBuilder.updateArchiveURL,
                         chooseTitle: "Add Update",
                         onChoose: {
-                            activeFilePicker = .updateArchive
+                            openFilePicker(.updateArchive)
                         },
                         onClear: {
                             onDeviceBuilder.setUpdateArchive(nil)
@@ -764,7 +742,7 @@ struct ConsoleBuildImportView: View {
                             }
                             Spacer()
                             Button("Add DLC") {
-                                activeFilePicker = .dlcArchives
+                                openFilePicker(.dlcArchives)
                             }
                             .font(IOSWidgetFont.font(12, weight: .bold))
                             .padding(.horizontal, 11)
@@ -842,23 +820,7 @@ struct ConsoleBuildImportView: View {
             }
 
             if onDeviceBuilder.isBuilding {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text(onDeviceBuilder.stageText.isEmpty ? "Building on device..." : onDeviceBuilder.stageText)
-                            .font(IOSWidgetFont.font(12, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.9))
-                            .lineLimit(2)
-                        Spacer()
-                        Text("\(Int((onDeviceBuilder.progress * 100).rounded()))%")
-                            .font(IOSWidgetFont.font(12, weight: .bold))
-                            .monospacedDigit()
-                            .foregroundStyle(IOSWidgetTheme.cyan)
-                    }
-                    ProgressView(value: onDeviceBuilder.progress)
-                        .tint(IOSWidgetTheme.cyan)
-                }
-                .padding(11)
-                .background(RoundedRectangle(cornerRadius: 13).fill(Color.black.opacity(0.32)))
+                ConsoleLiveBuildTelemetryCard(source: .onDevice(onDeviceBuilder))
             }
 
             Button {
@@ -1195,6 +1157,33 @@ struct ConsoleBuildImportView: View {
         return "\(versionStr) · \(kindStr) · \(sizeStr)"
     }
 
+    private func openFilePicker(_ kind: BuildImportFilePickerKind) {
+        NX18IOSDocumentPicker.presentFiles(
+            allowsMultipleSelection: kind == .dlcArchives,
+            asCopy: kind != .linkExternalNXInPlace
+        ) { urls in
+            handlePickedFiles(urls, kind: kind)
+        }
+    }
+
+    private func openImportCartFolderPicker() {
+        NX18IOSDocumentPicker.presentFolder { url in
+            handleCartridgeFolderImport(url)
+        }
+    }
+
+    private func openExternalCartFolderLinkPicker() {
+        NX18IOSDocumentPicker.presentFolder { url in
+            do {
+                let added = try ExternalCartFolderStore.addFolder(url, gamesRoot: library.gamesRootURL)
+                folderStatusMessage = "Linked \"\(added.folderName)\" on \(added.volumeName ?? "External Storage")."
+                scanExternalCartFolders()
+            } catch {
+                folderStatusMessage = "Could not link folder: \(error.localizedDescription)"
+            }
+        }
+    }
+
     private func handlePickedFiles(_ urls: [URL], kind: BuildImportFilePickerKind) {
         guard !urls.isEmpty else { return }
         switch kind {
@@ -1477,7 +1466,7 @@ struct ConsoleBuildImportView: View {
                 .foregroundStyle(.white.opacity(0.68))
 
             Button {
-                activeFilePicker = .importCartFile
+                openFilePicker(.importCartFile)
             } label: {
                 Label("Choose .NX / Game File…", systemImage: "doc.badge.plus")
                     .font(IOSWidgetFont.font(14, weight: .bold))
@@ -1491,7 +1480,7 @@ struct ConsoleBuildImportView: View {
 
             HStack(spacing: 8) {
                 Button {
-                    showImportCartFolderPicker = true
+                    openImportCartFolderPicker()
                 } label: {
                     Label("Import Cartridge Folder…", systemImage: "folder.badge.plus")
                         .font(IOSWidgetFont.font(12, weight: .semibold))
@@ -1504,7 +1493,7 @@ struct ConsoleBuildImportView: View {
                 .buttonStyle(.plain)
 
                 Button {
-                    activeFilePicker = .linkExternalNXInPlace
+                    openFilePicker(.linkExternalNXInPlace)
                 } label: {
                     Label("Mount USB-C .NX In-Place…", systemImage: "externaldrive.fill")
                         .font(IOSWidgetFont.font(12, weight: .semibold))
@@ -1648,6 +1637,263 @@ struct ConsoleBuildImportView: View {
         .padding(16)
         .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.ultraThinMaterial.opacity(0.75)))
         .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+    }
+}
+
+// MARK: - Live Cart Build & Transfer Telemetry Card
+
+enum ConsoleLiveTelemetrySource {
+    case onDevice(OnDeviceBuilder)
+    case beamLink(ActiveTransferState, onAction: () -> Void)
+}
+
+struct ConsoleLiveBuildTelemetryCard: View {
+    let source: ConsoleLiveTelemetrySource
+    @State private var showDetails: Bool = false
+    @State private var pulse: Bool = false
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1.0)) { ctx in
+            let now = ctx.date
+            switch source {
+            case .onDevice(let builder):
+                onDeviceBody(builder: builder, now: now)
+            case .beamLink(let transfer, let onAction):
+                beamLinkBody(transfer: transfer, onAction: onAction, now: now)
+            }
+        }
+        .onAppear { pulse = true }
+    }
+
+    private func onDeviceBody(builder: OnDeviceBuilder, now: Date) -> some View {
+        let pct = min(max(Int((builder.progress * 100).rounded()), 0), 100)
+        let started = builder.buildStartedAt ?? now
+        let elapsedStr = OnDeviceBuilder.formatDuration(now.timeIntervalSince(started))
+        let etaStr: String = {
+            if !builder.etaText.isEmpty { return builder.etaText }
+            let el = now.timeIntervalSince(started)
+            if el >= 4, builder.progress >= 0.04, builder.progress < 0.985 {
+                let proj = el * (1.0 - builder.progress) / builder.progress
+                if proj.isFinite, proj >= 1, proj < 6 * 3600 {
+                    return "~\(OnDeviceBuilder.formatDuration(proj)) left"
+                }
+            }
+            return ""
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(IOSWidgetTheme.cyan)
+                    .frame(width: 7, height: 7)
+                    .opacity(pulse ? 1.0 : 0.35)
+                    .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: pulse)
+
+                if builder.phaseCount > 0 && builder.phaseIndex > 0 {
+                    Text("Stage \(builder.phaseIndex)/\(builder.phaseCount)")
+                        .font(IOSWidgetFont.font(10, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(IOSWidgetTheme.cyan)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(IOSWidgetTheme.cyan.opacity(0.18)))
+                }
+
+                Text(builder.stageText.isEmpty ? "Building on device..." : builder.stageText)
+                    .font(IOSWidgetFont.font(12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.94))
+                    .lineLimit(2)
+
+                Spacer(minLength: 6)
+
+                Text("\(pct)%")
+                    .font(IOSWidgetFont.font(12.5, weight: .bold))
+                    .monospacedDigit()
+                    .foregroundStyle(IOSWidgetTheme.cyan)
+            }
+
+            ProgressView(value: builder.progress)
+                .tint(IOSWidgetTheme.cyan)
+
+            HStack(spacing: 8) {
+                if !builder.metricsText.isEmpty {
+                    Text(builder.metricsText)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(IOSWidgetTheme.cyan.opacity(0.92))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else if builder.liveDiskBytes > 0 {
+                    Text("Disk: \(OnDeviceBuilder.formatBytes(builder.liveDiskBytes))")
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(IOSWidgetTheme.cyan.opacity(0.92))
+                }
+                if !builder.metricsText.isEmpty && builder.liveDiskBytes > 0 {
+                    Text("· Disk \(OnDeviceBuilder.formatBytes(builder.liveDiskBytes))")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Text(etaStr.isEmpty ? "\(elapsedStr) elapsed" : "\(elapsedStr) · \(etaStr)")
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .lineLimit(1)
+            }
+
+            if !builder.completedPhases.isEmpty || !builder.recentActivityLog.isEmpty {
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) { showDetails.toggle() }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: showDetails ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text(showDetails ? "Hide Details" : "Details")
+                            .font(IOSWidgetFont.font(10.5, weight: .semibold))
+                        Spacer()
+                    }
+                    .foregroundStyle(.white.opacity(0.68))
+                }
+                .buttonStyle(.plain)
+
+                if showDetails {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !builder.completedPhases.isEmpty {
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(builder.completedPhases) { phase in
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(IOSWidgetTheme.cyan)
+                                        Text("\(phase.id). \(phase.name)")
+                                            .font(IOSWidgetFont.font(10.5, weight: .medium))
+                                            .foregroundStyle(.white.opacity(0.82))
+                                        Spacer()
+                                        Text(String(format: "%.1fs", phase.duration))
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(.white.opacity(0.58))
+                                    }
+                                }
+                            }
+                        }
+
+                        if !builder.recentActivityLog.isEmpty {
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 2) {
+                                    ForEach(Array(builder.recentActivityLog.enumerated()), id: \.offset) { _, line in
+                                        Text(line)
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundStyle(.white.opacity(0.68))
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+                            }
+                            .frame(maxHeight: 110)
+                        }
+                    }
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.28)))
+                }
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 15, style: .continuous).fill(Color.black.opacity(0.36)))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(IOSWidgetTheme.cyan.opacity(0.38), lineWidth: 1))
+    }
+
+    private func beamLinkBody(transfer: ActiveTransferState, onAction: @escaping () -> Void, now: Date) -> some View {
+        let pct = min(max(Int((transfer.fraction * 100).rounded()), 0), 100)
+        let elapsedStr = OnDeviceBuilder.formatDuration(now.timeIntervalSince(transfer.startedAt))
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(transfer.isFailed ? IOSWidgetTheme.coral : IOSWidgetTheme.cyan)
+                    .frame(width: 7, height: 7)
+                    .opacity(transfer.isFailed ? 1.0 : (pulse ? 1.0 : 0.35))
+                    .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: pulse)
+
+                Text(transfer.operationKind)
+                    .font(IOSWidgetFont.font(10, weight: .bold))
+                    .foregroundStyle(transfer.isFailed ? IOSWidgetTheme.coral : IOSWidgetTheme.cyan)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill((transfer.isFailed ? IOSWidgetTheme.coral : IOSWidgetTheme.cyan).opacity(0.18)))
+
+                Text(transfer.gameTitle)
+                    .font(IOSWidgetFont.font(12.5, weight: .bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+
+                Spacer(minLength: 6)
+
+                Text("\(pct)%")
+                    .font(IOSWidgetFont.font(12.5, weight: .bold))
+                    .monospacedDigit()
+                    .foregroundStyle(transfer.isFailed ? IOSWidgetTheme.coral : IOSWidgetTheme.cyan)
+
+                Button(action: onAction) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(transfer.isFailed ? "Dismiss transfer" : "Cancel transfer")
+            }
+
+            ProgressView(value: transfer.fraction)
+                .tint(transfer.isFailed ? IOSWidgetTheme.coral : IOSWidgetTheme.cyan)
+
+            HStack(spacing: 8) {
+                Text(transfer.stage)
+                    .font(IOSWidgetFont.font(11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.86))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+                let tailParts = [transfer.speedText, transfer.etaText, elapsedStr].filter { !$0.isEmpty }
+                Text(tailParts.joined(separator: " · "))
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(IOSWidgetTheme.cyan.opacity(0.88))
+                    .lineLimit(1)
+            }
+
+            if !transfer.recentLog.isEmpty {
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) { showDetails.toggle() }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: showDetails ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text(showDetails ? "Hide Details" : "Details")
+                            .font(IOSWidgetFont.font(10.5, weight: .semibold))
+                        Spacer()
+                    }
+                    .foregroundStyle(.white.opacity(0.68))
+                }
+                .buttonStyle(.plain)
+
+                if showDetails {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(Array(transfer.recentLog.enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.68))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 100)
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.28)))
+                }
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 15, style: .continuous).fill(Color.black.opacity(0.36)))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .strokeBorder((transfer.isFailed ? IOSWidgetTheme.coral : IOSWidgetTheme.cyan).opacity(0.42), lineWidth: 1)
+        )
     }
 }
 

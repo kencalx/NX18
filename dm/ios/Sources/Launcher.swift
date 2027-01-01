@@ -143,39 +143,6 @@ private func info(_ key: String) -> Any? { Bundle.main.object(forInfoDictionaryK
     return f
 }
 
-/// UIDocumentPickerViewController for a folder, in the two callbacks a SwiftUI sheet wants.
-private struct DocumentPicker: UIViewControllerRepresentable {
-    var types: [UTType] = [.folder]
-    let onPick: (URL) -> Void
-    let onCancel: () -> Void
-
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        // .open (not .import): the folder stays where it is and the bookmark keeps pointing at it.
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: false)
-        picker.allowsMultipleSelection = false
-        picker.delegate = context.coordinator
-        return picker
-    }
-
-    func updateUIViewController(_ vc: UIDocumentPickerViewController, context: Context) {}
-
-    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick, onCancel: onCancel) }
-
-    final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let onPick: (URL) -> Void
-        let onCancel: () -> Void
-        init(onPick: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
-            self.onPick = onPick; self.onCancel = onCancel
-        }
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            if let url = urls.first { onPick(url) } else { onCancel() }
-        }
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { onCancel() }
-    }
-}
-
-
-
 enum LauncherSheet: Identifiable { case guide, about, acknowledgements; var id: Self { self } }
 
 /// Optional host-deck configuration used when `LauncherView` renders a swipable Game Page inside NX 18 Beam.
@@ -1490,16 +1457,28 @@ struct LauncherView: View {
                     ? await Self.playerDocuments(manual: content.manual)
                     : await Self.playerDocuments(manual: content.manual, titleID: gameContext.titleID)
             }
-            .sheet(isPresented: $shared.cloudPicking, onDismiss: guideAfterClosing) {
-                DocumentPicker(types: [.folder]) { url in
-                    cloudPicking = false
-                    if dm_store_cloud_saves(url) {
-                        fputs("launcher: cloud saves folder chosen\n", stderr)
-                        if dm_nx18_cloud_shared() { dm_set_nx18_cloud_shared(false); profileFlow.cloudShared = false }   // a folder picked here is this game's own: its saves leave the NX 18 folder
-                    }
-                    else { fputs("launcher: cloud saves folder could not be remembered\n", stderr) }
-                    refreshCloud()
-                } onCancel: { cloudPicking = false }
+            .onChange(of: shared.cloudPicking) { _, active in
+                if active {
+                    NX18IOSDocumentPicker.presentFolder(
+                        onPick: { url in
+                            cloudPicking = false
+                            if dm_store_cloud_saves(url) {
+                                fputs("launcher: cloud saves folder chosen\n", stderr)
+                                if dm_nx18_cloud_shared() { dm_set_nx18_cloud_shared(false); profileFlow.cloudShared = false }   // a folder picked here is this game's own: its saves leave the NX 18 folder
+                            } else {
+                                fputs("launcher: cloud saves folder could not be remembered\n", stderr)
+                            }
+                            refreshCloud()
+                            NX18IOSDocumentPicker.whenIdle { guideAfterClosing() }
+                        },
+                        onCancel: {
+                            cloudPicking = false
+                            NX18IOSDocumentPicker.whenIdle { guideAfterClosing() }
+                        }
+                    )
+                } else if NX18IOSDocumentPicker.isPresenting {
+                    NX18IOSDocumentPicker.dismissActive()
+                }
             }
             .alert(confirming == .confirmReset ? "Reset all settings?" : "Turn off cloud saves?", isPresented: confirmShown) {
                 Button(confirming == .confirmReset ? "Reset" : "Turn Off", role: .destructive) { confirmYes() }

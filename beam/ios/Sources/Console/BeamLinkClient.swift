@@ -145,6 +145,8 @@ struct ActiveTransferState: Sendable, Equatable {
     var etaText: String
     var isFailed: Bool = false
     var isFinished: Bool = false
+    var startedAt: Date = Date()
+    var recentLog: [String] = []
 }
 
 struct BeamSyncTestResult: Sendable, Equatable {
@@ -3905,6 +3907,22 @@ final class BeamLinkClient {
         speedText: String,
         etaText: String
     ) {
+        let prev = activeTransfer
+        let sameTransfer = prev?.titleID == titleID
+            && prev?.operationKind == operationKind
+            && prev?.isFinished == false
+            && prev?.isFailed == false
+        let startedAt = sameTransfer ? (prev?.startedAt ?? Date()) : Date()
+        var log = sameTransfer ? (prev?.recentLog ?? []) : []
+        let elapsedSec = max(0, Int(Date().timeIntervalSince(startedAt).rounded(.down)))
+        let stamp = String(format: "%02d:%02d", elapsedSec / 60, elapsedSec % 60)
+        let entry = "[\(stamp)] \(stage)"
+        if log.last?.hasSuffix("] \(stage)") != true {
+            log.append(entry)
+            if log.count > 40 {
+                log.removeFirst(log.count - 40)
+            }
+        }
         activeTransfer = ActiveTransferState(
             titleID: titleID,
             gameTitle: gameTitle,
@@ -3912,7 +3930,9 @@ final class BeamLinkClient {
             stage: stage,
             fraction: fraction,
             speedText: speedText,
-            etaText: etaText
+            etaText: etaText,
+            startedAt: startedAt,
+            recentLog: log
         )
 
         let keepAliveTitle = "\(operationKind): \(gameTitle)"

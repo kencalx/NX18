@@ -174,6 +174,7 @@ fn decode_hex_secret(s: &str) -> Option<Vec<u8>> {
 #[derive(Default, Clone)]
 pub struct ProdKeys {
     keys: HashMap<String, Vec<u8>>,
+    encrypted_title_keys: HashMap<[u8; 16], [u8; 16]>,
     title_keys: HashMap<[u8; 16], [u8; 16]>,
 }
 
@@ -195,6 +196,7 @@ impl ProdKeys {
         }
         Ok(Self {
             keys,
+            encrypted_title_keys: HashMap::new(),
             title_keys: HashMap::new(),
         })
     }
@@ -281,18 +283,17 @@ impl ProdKeys {
         Ok(out)
     }
 
-    /// Parse a Switch `.tik` ticket, unwrap its common titlekey with `titlekek_XX`, and register
-    /// it in `self.title_keys` indexed by `rights_id`.
+    /// Parse a Switch `.tik` ticket, retain `(rights_id, encrypted_title_key)` so `NcaReader::open`
+    /// can unwrap it with the NCA header's authoritative `key_generation` (matching Horizon OS &
+    /// LibHac), and eagerly unwrap into `self.title_keys` as a fallback for direct `get_title_key` callers.
     pub fn import_ticket(&mut self, tik: &[u8]) -> Result<[u8; 16]> {
         let parsed = parse_ticket_raw(tik)?;
         if parsed.title_key_type != 0 {
             bail!("personalized ticket is unsupported (expected common ticket)");
         }
-        let master_idx = if parsed.master_key_rev > 0 {
-            parsed.master_key_rev - 1
-        } else {
-            0
-        };
+        self.encrypted_title_keys
+            .insert(parsed.rights_id, parsed.encrypted_title_key);
+        let master_idx = parsed.master_key_rev.saturating_sub(1);
         let tkek = self.titlekek(master_idx)?;
         let mut plain = parsed.encrypted_title_key;
         ffi::aes128_ecb_decrypt(&tkek, &mut plain)?;
@@ -306,6 +307,20 @@ impl ProdKeys {
 
     pub fn get_title_key(&self, rights_id: &[u8; 16]) -> Option<[u8; 16]> {
         self.title_keys.get(rights_id).copied()
+    }
+
+    /// Resolve a title key for an NCA with `HasRightsId`, unwrapping the raw ticket's encrypted
+    /// title key using the NCA header's own `master_idx` (`max(key_generation, 1) - 1`).
+    pub fn resolve_title_key(&self, rights_id: &[u8; 16], nca_master_idx: u8) -> Result<[u8; 16]> {
+        if let Some(&enc_tk) = self.encrypted_title_keys.get(rights_id) {
+            let tkek = self.titlekek(nca_master_idx)?;
+            let mut plain = enc_tk;
+            ffi::aes128_ecb_decrypt(&tkek, &mut plain)?;
+            return Ok(plain);
+        }
+        self.title_keys.get(rights_id).copied().ok_or_else(|| {
+            anyhow!("missing titlekey for rights_id (import .tik from NSP first)")
+        })
     }
 }
 
@@ -341,9 +356,16 @@ pub fn parse_ticket_raw(tik: &[u8]) -> Result<ParsedTicket> {
     encrypted_title_key.copy_from_slice(&tik[body_offset + 0x40..body_offset + 0x50]);
     let format_version = tik[body_offset + 0x140];
     let title_key_type = tik[body_offset + 0x141];
-    let master_key_rev = tik[body_offset + 0x145];
     let mut rights_id = [0u8; 16];
     rights_id.copy_from_slice(&tik[body_offset + 0x160..body_offset + 0x170]);
+    let raw_rev = tik[body_offset + 0x145];
+    let master_key_rev = if raw_rev != 0 {
+        raw_rev
+    } else if rights_id[8..15] == [0u8; 7] && rights_id[15] != 0 {
+        rights_id[15]
+    } else {
+        tik[body_offset + 0x146]
+    };
     Ok(ParsedTicket {
         body_offset,
         format_version,
@@ -791,9 +813,7 @@ impl NcaReader {
         let ctr_key = if is_plain {
             [0u8; 16]
         } else if has_rights {
-            keys.get_title_key(&rights_id).ok_or_else(|| {
-                anyhow!("missing titlekey for rights_id (import .tik from NSP first)")
-            })?
+            keys.resolve_title_key(&rights_id, master_idx)?
         } else {
             let kak = keys.key_area_key(kaek_index, master_idx)?;
             let mut key_area = [0u8; 64];
@@ -1691,7 +1711,8 @@ pub fn parse_cnmt_from_nca(nca: &NcaReader) -> Result<CnmtInfo> {
         .find_section_by_fs_type(1)
         .ok_or_else(|| anyhow!("Meta NCA has no PFS0 section"))?;
     let data = nca.open_section_data(sec)?;
-    let pfs = Pfs0Reader::open(data)?;
+    let pfs = Pfs0Reader::open(data)
+        .context("failed to open Meta NCA PFS0 section (corrupt NCA or wrong decryption key)")?;
     let cnmt_ent = pfs
         .entries
         .iter()
@@ -2234,7 +2255,8 @@ pub fn extract_archive_to_cartridge(
         .find_code_section()
         .ok_or_else(|| anyhow!("Program NCA has no ExeFS (PFS0) section"))?;
     let code_data = exefs_nca.open_section_data(code_sec)?;
-    let exefs_pfs = Pfs0Reader::open(code_data)?;
+    let exefs_pfs = Pfs0Reader::open(code_data)
+        .context("failed to open Program NCA ExeFS PFS0 section (corrupt NCA or wrong titlekey)")?;
     let mut extracted_mods = Vec::new();
     for ent in &exefs_pfs.entries {
         if ent.name.is_empty() || ent.name.contains('/') || ent.name.contains("..") {
@@ -2570,7 +2592,8 @@ pub fn extract_plain_dnca_snapshot(
         .find_code_section()
         .ok_or_else(|| anyhow!("Program DNCA has no ExeFS (PFS0) section"))?;
     let code_data = exefs_nca.open_section_data(code_sec)?;
-    let exefs_pfs = Pfs0Reader::open(code_data)?;
+    let exefs_pfs = Pfs0Reader::open(code_data)
+        .context("failed to open Program NCA ExeFS PFS0 section (corrupt NCA or wrong titlekey)")?;
     let mut extracted_mods = Vec::new();
     for ent in &exefs_pfs.entries {
         if ent.name.is_empty() || ent.name.contains('/') || ent.name.contains("..") {
@@ -3221,5 +3244,90 @@ mod tests {
         assert!(parsed.title.is_empty(), "expected empty title on garbage bytes, got {:?}", parsed.title);
         assert!(parsed.publisher.is_empty());
         assert_eq!(parsed.version, "1.9.0");
+    }
+
+    #[test]
+    fn ticket_zero_0x145_unwraps_with_nca_header_key_generation() {
+        let header_key = [0x61u8; 32];
+        let titlekek_00 = [0x11u8; 16]; // wrong key if ticket +0x145 == 0 were trusted blindly
+        let titlekek_0d = [0x2Du8; 16]; // generation 0x0e -> master_idx 0x0d
+        let ctr_key = [0x88u8; 16];
+        let tid = 0x0100_62B0_1525_C000u64;
+        let mut rights_id = [0u8; 16];
+        rights_id[0..8].copy_from_slice(&tid.to_be_bytes());
+        rights_id[15] = 0x0e;
+
+        let keys_txt = format!(
+            "header_key = {}\ntitlekek_00 = {}\ntitlekek_0d = {}\n",
+            header_key.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            titlekek_00.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            titlekek_0d.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        );
+
+        let mut enc_tk = ctr_key;
+        ffi::aes128_ecb_encrypt(&titlekek_0d, &mut enc_tk).unwrap();
+
+        // Ticket v2 matching Persona 4 Golden Base NSP: +0x145 == 0x00, +0x146 == 0x0e, rights_id[15] == 0x0e
+        let mut tik = vec![0u8; 0x2C0];
+        tik[0..4].copy_from_slice(&0x0001_0004u32.to_le_bytes());
+        tik[0x140 + 0x40..0x140 + 0x50].copy_from_slice(&enc_tk);
+        tik[0x140 + 0x140] = 2; // format_version
+        tik[0x140 + 0x141] = 0; // common
+        tik[0x140 + 0x145] = 0x00;
+        tik[0x140 + 0x146] = 0x0e;
+        tik[0x140 + 0x160..0x140 + 0x170].copy_from_slice(&rights_id);
+
+        let parsed = parse_ticket_raw(&tik).unwrap();
+        assert_eq!(parsed.master_key_rev, 0x0e);
+
+        // Build a titlekey-encrypted NCA3 with key_generation = 0x0e (master_idx = 0x0d)
+        let exefs = build_pfs0(&[("main", b"NSO0_P4G_EXEFS_OK")]);
+        let start = 0xC00u64;
+        let padded_len = ((exefs.len() as u64 + 0x1FF) & !0x1FF).max(0x200);
+        let end = start + padded_len;
+        let mut hdr = vec![0u8; 0xC00];
+        hdr[0x200..0x204].copy_from_slice(b"NCA3");
+        hdr[0x205] = 0; // Program
+        hdr[0x206] = 2; // legacy crypto_type
+        hdr[0x207] = 0; // application
+        hdr[0x208..0x210].copy_from_slice(&end.to_le_bytes());
+        hdr[0x210..0x218].copy_from_slice(&tid.to_le_bytes());
+        hdr[0x220] = 0x0e; // key_gen_new -> master_idx 0x0d
+        hdr[0x230..0x240].copy_from_slice(&rights_id);
+        hdr[0x240..0x244].copy_from_slice(&((start / 0x200) as u32).to_le_bytes());
+        hdr[0x244..0x248].copy_from_slice(&((end / 0x200) as u32).to_le_bytes());
+        let fs = &mut hdr[0x400..0x600];
+        fs[0..2].copy_from_slice(&2u16.to_le_bytes());
+        fs[2] = 1; // PFS0
+        fs[3] = 2; // HierarchicalSha256
+        fs[4] = 3; // AES-CTR
+        fs[0x40..0x48].copy_from_slice(&0u64.to_le_bytes());
+        fs[0x48..0x50].copy_from_slice(&(exefs.len() as u64).to_le_bytes());
+        let ctr_raw = 0x0000_0001_0000_0002u64;
+        fs[0x140..0x148].copy_from_slice(&ctr_raw.to_le_bytes());
+        ffi::aes128_xts_nintendo_encrypt(&header_key, 0, &mut hdr).unwrap();
+        let mut enc_body = vec![0u8; padded_len as usize];
+        enc_body[..exefs.len()].copy_from_slice(&exefs);
+        ffi::aes128_ctr_crypt_offset(&ctr_key, &ctr_raw.to_be_bytes(), start, &mut enc_body).unwrap();
+        let mut nca_bytes = hdr;
+        nca_bytes.extend_from_slice(&enc_body);
+
+        // Case 1: +0x145 == 0x00 (Persona 4 Golden Base ticket layout)
+        let mut keys = ProdKeys::parse_str(&keys_txt).unwrap();
+        keys.import_ticket(&tik).unwrap();
+        let nca = NcaReader::open(Arc::new(VecStorage(nca_bytes.clone())), &keys).unwrap();
+        let code_sec = nca.find_code_section().unwrap();
+        let pfs = Pfs0Reader::open(nca.open_section_data(code_sec).unwrap()).unwrap();
+        assert_eq!(pfs.read_entry(&pfs.entries[0]).unwrap(), b"NSO0_P4G_EXEFS_OK");
+
+        // Case 2: even if +0x145 holds a wrong non-zero generation (0x01), NCA header's 0x0e still wins
+        let mut tik_mismatch = tik.clone();
+        tik_mismatch[0x140 + 0x145] = 0x01;
+        let mut keys2 = ProdKeys::parse_str(&keys_txt).unwrap();
+        keys2.import_ticket(&tik_mismatch).unwrap();
+        let nca2 = NcaReader::open(Arc::new(VecStorage(nca_bytes)), &keys2).unwrap();
+        let code_sec2 = nca2.find_code_section().unwrap();
+        let pfs2 = Pfs0Reader::open(nca2.open_section_data(code_sec2).unwrap()).unwrap();
+        assert_eq!(pfs2.read_entry(&pfs2.entries[0]).unwrap(), b"NSO0_P4G_EXEFS_OK");
     }
 }

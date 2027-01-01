@@ -2,6 +2,7 @@
 // When beam/ios is built standalone (without libnx18_ios_core.a or the linked dynamic host),
 // these weak symbols allow clean compilation and linking. During Phase C integration, strong
 // definitions in the dynamic host and libnx18_ios_core.a automatically override every symbol.
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -602,3 +603,22 @@ int32_t nx18_ios_merge_pso_seed(const char *existing_tsv_path,
     (void)out_tsv_path;
     return -1;
 }
+
+__attribute__((weak))
+void dm_duo_touch_set(const float *pts, int count) {
+    (void)pts;
+    (void)count;
+}
+
+__attribute__((weak))
+void dm_duo_shake_set(bool on) {
+    (void)on;
+}
+
+__attribute__((weak))
+void dm_duo_turbo_mask_set(uint64_t mask) {
+    (void)mask;
+}
+
+__attribute__((weak))
+void dm_duo_screenshot(void) {}
