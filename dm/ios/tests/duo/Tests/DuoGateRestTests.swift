@@ -54,6 +54,27 @@ final class DuoGateRestTests: XCTestCase {
         XCTAssertFalse(pad.waiting, "the wait ends with the screen")
     }
 
+    @MainActor
+    func testLauncherWaitForInputDoesNotClobberHostClaimedController() async throws {
+        let ctrl = GCController.withExtendedGamepad()
+        let gp = try XCTUnwrap(ctrl.extendedGamepad)
+        var hostFired = false
+        gp.valueChangedHandler = nil
+        let pad = LauncherGamepad()
+        let task = Task { await pad.run { _ in } }
+        try await Task.sleep(for: .milliseconds(250))
+        // Simulate DmGamepad claiming the controller while LauncherGamepad is active/waiting.
+        dmLauncherPadClaimed(Unmanaged.passUnretained(gp).toOpaque())
+        gp.valueChangedHandler = { _, _ in hostFired = true }
+        LauncherGamepad.handBack()
+        task.cancel()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertNotNil(gp.valueChangedHandler, "handBack must not clear a handler claimed by DmGamepad")
+        gp.valueChangedHandler?(gp, gp.buttonA)
+        XCTAssertTrue(hostFired, "DmGamepad handler must still fire after LauncherGamepad unwinds")
+        gp.valueChangedHandler = nil
+    }
+
     // VoiceOver: a row's value says "changed from Balanced" where the dot shows; W13 names the first power-costing quick tile while Battery Saver is lit
     @MainActor
     func testChangedFromValueAndBatterySaverHintLine() throws {

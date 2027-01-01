@@ -366,6 +366,8 @@ final class BeamBackgroundDownloadCoordinator: NSObject, URLSessionDownloadDeleg
         var sessionBaseBytes: Int64 = 0
         var hasCapturedSessionBase: Bool = false
         var lastReportTime: CFAbsoluteTime = 0
+        var lastReportedReceived: Int64 = 0
+        var progressHeartbeat: DispatchSourceTimer?
 
         init(
             descriptor: TaskDescriptor,
@@ -375,6 +377,11 @@ final class BeamBackgroundDownloadCoordinator: NSObject, URLSessionDownloadDeleg
             self.descriptor = descriptor
             self.continuation = continuation
             self.onProgress = onProgress
+        }
+
+        func cancelHeartbeat() {
+            progressHeartbeat?.cancel()
+            progressHeartbeat = nil
         }
     }
 
@@ -471,7 +478,15 @@ final class BeamBackgroundDownloadCoordinator: NSObject, URLSessionDownloadDeleg
                     cont.resume(returning: .cancelled)
                     return
                 }
+                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                timer.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(100))
+                timer.setEventHandler { [weak self, weak active] in
+                    guard let self, let active else { return }
+                    self.pollProgressHeartbeat(active: active)
+                }
+                active.progressHeartbeat = timer
                 task.resume()
+                timer.resume()
             }
         } onCancel: { [weak self] in
             self?.cancelDownload(taskIDBox: taskIDBox)
@@ -484,14 +499,15 @@ final class BeamBackgroundDownloadCoordinator: NSObject, URLSessionDownloadDeleg
     }
 
     private func cancelDownload(taskIDBox: LockedTaskID) {
-        let target: (URLSessionDownloadTask?, String?) = lock.withLock {
+        let target: (URLSessionDownloadTask?, String?, ActiveDownload?) = lock.withLock {
             taskIDBox.cancelled = true
             guard let tid = taskIDBox.taskID, let active = activeDownloads[tid] else {
-                return (nil, nil)
+                return (nil, nil, nil)
             }
             active.cancelledByUser = true
-            return (active.task, active.descriptor.resumeDataPath)
+            return (active.task, active.descriptor.resumeDataPath, active)
         }
+        target.2?.cancelHeartbeat()
         guard let task = target.0 else { return }
         let resumePath = target.1
         task.cancel { data in
@@ -544,6 +560,54 @@ final class BeamBackgroundDownloadCoordinator: NSObject, URLSessionDownloadDeleg
         }
     }
 
+    private func emitProgress(active: ActiveDownload, received: Int64, expected: Int64, bytesWrittenDelta: Int64, force: Bool) {
+        let now = CFAbsoluteTimeGetCurrent()
+        let snapshot: ProgressSnapshot? = lock.withLock {
+            if !active.hasCapturedSessionBase && received > 0 {
+                active.hasCapturedSessionBase = true
+                active.startTime = now
+                active.sessionBaseBytes = max(received - bytesWrittenDelta, 0)
+            }
+            let isFirstNonZero = (active.lastReportedReceived == 0 && received > 0)
+            guard force || isFirstNonZero || (now - active.lastReportTime >= 0.25 && received > active.lastReportedReceived) else {
+                return nil
+            }
+            active.lastReportTime = now
+            active.lastReportedReceived = max(active.lastReportedReceived, received)
+            let elapsed = max(now - active.startTime, 0.05)
+            let bytesDelta = max(received - active.sessionBaseBytes, 0)
+            let bytesPerSec = Double(bytesDelta) / elapsed
+            let mbPerSec = bytesPerSec / (1024.0 * 1024.0)
+            let remaining = max(expected - received, 0)
+            let etaSec = bytesPerSec > 1024.0 ? Int(Double(remaining) / bytesPerSec) : 0
+            return ProgressSnapshot(
+                received: received,
+                total: max(expected, 1),
+                mbPerSec: mbPerSec,
+                etaSec: etaSec
+            )
+        }
+        if let snapshot {
+            active.onProgress(snapshot)
+        }
+    }
+
+    private func pollProgressHeartbeat(active: ActiveDownload) {
+        guard let task = active.task else { return }
+        let desc = active.descriptor
+        let baseOffset: Int64 = desc.usedResumeData ? 0 : desc.existingBytes
+        let taskBytes = max(task.countOfBytesReceived, task.progress.completedUnitCount)
+        let received = baseOffset + taskBytes
+        let expected: Int64
+        if task.countOfBytesExpectedToReceive > 0 {
+            expected = baseOffset + task.countOfBytesExpectedToReceive
+        } else {
+            expected = max(desc.fallbackExpectedBytes, received + 1)
+        }
+        guard received > 0 else { return }
+        emitProgress(active: active, received: received, expected: expected, bytesWrittenDelta: 0, force: false)
+    }
+
     // MARK: - URLSessionDownloadDelegate
 
     func urlSession(
@@ -563,29 +627,7 @@ final class BeamBackgroundDownloadCoordinator: NSObject, URLSessionDownloadDeleg
         } else {
             expected = max(desc.fallbackExpectedBytes, received + 1)
         }
-
-        if !active.hasCapturedSessionBase {
-            active.hasCapturedSessionBase = true
-            active.startTime = CFAbsoluteTimeGetCurrent()
-            active.sessionBaseBytes = max(received - bytesWritten, 0)
-        }
-
-        let now = CFAbsoluteTimeGetCurrent()
-        if now - active.lastReportTime >= 0.25 {
-            active.lastReportTime = now
-            let elapsed = max(now - active.startTime, 0.05)
-            let bytesDelta = max(received - active.sessionBaseBytes, 0)
-            let bytesPerSec = Double(bytesDelta) / elapsed
-            let mbPerSec = bytesPerSec / (1024.0 * 1024.0)
-            let remaining = max(expected - received, 0)
-            let etaSec = bytesPerSec > 1024.0 ? Int(Double(remaining) / bytesPerSec) : 0
-            active.onProgress(ProgressSnapshot(
-                received: received,
-                total: max(expected, 1),
-                mbPerSec: mbPerSec,
-                etaSec: etaSec
-            ))
-        }
+        emitProgress(active: active, received: received, expected: expected, bytesWrittenDelta: bytesWritten, force: false)
     }
 
     /// Synchronously moves/appends/reads `location` BEFORE returning because URLSession deletes `location` immediately on return.
@@ -651,6 +693,7 @@ final class BeamBackgroundDownloadCoordinator: NSObject, URLSessionDownloadDeleg
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let active = lock.withLock { activeDownloads.removeValue(forKey: task.taskIdentifier) }
+        active?.cancelHeartbeat()
         let descriptor: TaskDescriptor? = active?.descriptor ?? Self.decodeDescriptor(from: task.taskDescription)
 
         if let nsErr = error as NSError?,

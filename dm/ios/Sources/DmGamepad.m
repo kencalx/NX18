@@ -1319,7 +1319,12 @@ static void touch_quad_at(touch_frame *f, CGRect pt, CGRect canvas, CGRect uv) {
 // no player until one of its buttons is pressed, then it is the lowest player free (pad_slot_take_lowest), as on the Mac: the players choose their order
 static pad_slots g_slots;
 static GCController *g_held[DM_PLAYERS];   // the controller of each slot, kept alive while it holds it (the slot table keys on its pointer)
+static uint64_t g_slot_joined_ns[DM_PLAYERS];   // monotonic uptime ns when slot p was taken
+static uint64_t g_slot_input_ns[DM_PLAYERS];    // monotonic uptime ns of last non-zero input on slot p
+static NSHashTable<GCController *> *g_listening;   // controllers currently bound to DmGamepad's read_pad handler
 static int g_merge, g_press_to_join;
+extern void dm_launcher_pad_wake(void) __attribute__((weak));
+extern void dm_launcher_pad_claimed(const void *pad_ptr) __attribute__((weak));
 static int32_t axis(float v) { return (int32_t)(fmaxf(-1.f, fminf(1.f, v)) * 32767); }
 static const char *pad_name(GCController *c);
 static void pad_lights(GCController *c, int p);
@@ -1463,6 +1468,7 @@ static void read_pad(GCController *c) {
     int p = g_merge ? 0 : pad_slot_of(&g_slots, (__bridge const void *)c); if (p < 0 && !g_press_to_join) return;
     if (g && pad_home(g)) return;   // a lone Joy-Con's Home stays with the system (pad_listen)
     uint64_t info_mask = g ? pad_info_bar_toggle(g) : 0;
+    if (g_menu_block == 1 && dm_launcher_pad_wake) dm_launcher_pad_wake();
     if (g_menu_block == 1 || (g_menu_block == 2 && pads_any_pressed())) return;   // the panel has the controllers, or a button that closed it is still down
     if (g_menu_block == 2) {   // all let go: each controller read as it is now (a stick held over the close)
         g_menu_block = 0;
@@ -1477,8 +1483,12 @@ static void read_pad(GCController *c) {
         char nb[16];
         if (!m) return;
         if ((p = pad_slot_take_lowest(&g_slots, (__bridge const void *)c, pad_name(c))) < 0) { LOG("controller '%s': a button pressed, but all %d players are taken", pad_name(c), DM_PLAYERS); return; }
-        g_held[p] = c; pad_lights(c, p); dm_motion_attach(c, p); dm_pad_players(pad_slot_mask(&g_slots));
+        g_held[p] = c; g_slot_joined_ns[p] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); g_slot_input_ns[p] = 0;
+        pad_lights(c, p); dm_motion_attach(c, p); dm_pad_players(pad_slot_mask(&g_slots));
         npad_name(p, nb, sizeof nb); LOG("controller '%s': a button pressed: player %d (npad %s)", pad_name(c), p + 1, nb);
+    }
+    if (p >= 0 && p < DM_PLAYERS && (m != 0 || fabsf(lx) > 0.15f || fabsf(ly) > 0.15f || fabsf(rx) > 0.15f || fabsf(ry) > 0.15f)) {
+        g_slot_input_ns[p] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     }
     if (cp_poll()) return;   // the controller applet's prompt has the controllers (front_ctrl_support)
     if (g_merge_s2_rumble && m) merge_rumble_to_s2(0);   // DM_PAD_MERGE: a button on this controller takes player 1's rumble back from a Switch 2 pad
@@ -1528,23 +1538,35 @@ static void pad_claim_buttons(GCController *c) {
         cap ? (cap.localizedName ?: [cap.aliases.allObjects componentsJoinedByString:@"/"]).UTF8String : "none");
 }
 static BOOL pad_listen(GCController *c) {
+    if (!g_listening) g_listening = [NSHashTable weakObjectsHashTable];
     GCExtendedGamepad *g = c.extendedGamepad;
     if (g) {
         pad_claim_buttons(c);
-        if (g.valueChangedHandler) return NO;
+        if ([c respondsToSelector:@selector(setHandlerQueue:)]) c.handlerQueue = dispatch_get_main_queue();
+        if (dm_launcher_pad_claimed) dm_launcher_pad_claimed((__bridge const void *)g);
+        BOOL fresh = ![g_listening containsObject:c];
+        [g_listening addObject:c];
         g.valueChangedHandler = ^(GCExtendedGamepad *profile, GCControllerElement *el) { (void)el; if (profile.valueChangedHandler) read_pad(profile.controller); };
-        return YES;
+        return fresh;
     }
     GCControllerLiveInput *input = pad_live_input(c);
-    if (!input || input.elementValueDidChangeHandler) return NO;
+    if (!input) return NO;
+    if ([c respondsToSelector:@selector(setHandlerQueue:)]) c.handlerQueue = dispatch_get_main_queue();
+    BOOL fresh = ![g_listening containsObject:c];
+    [g_listening addObject:c];
     __weak GCController *weak = c;
     input.elementValueDidChangeHandler = ^(id<GCDevicePhysicalInput> state, id<GCPhysicalInputElement> el) {
         (void)el; GCController *controller = weak;
         if (controller && state.elementValueDidChangeHandler) read_pad(controller);
     };
-    return YES;
+    return fresh;
 }
 static void pad_unlisten(GCController *c) {
+    [g_listening removeObject:c];
+    [g_home_down removeObject:c];
+    [g_info_chord_down removeObject:c];
+    [g_chord removeObjectForKey:c];
+    [g_edit_b removeObject:c];
     if (c.extendedGamepad) c.extendedGamepad.valueChangedHandler = nil;
     else pad_live_input(c).elementValueDidChangeHandler = nil;
 }
@@ -1560,6 +1582,14 @@ static void npad_name(int p, char *out, size_t cap) { uint32_t id = dm_player_np
 static const dm_switch2_front g_s2front;
 static int g_s2_off;   // the app is in the background or resigning: no Switch 2 input reaches the game
 static void pads_start(void) {
+    [g_listening removeAllObjects];
+    [g_home_down removeAllObjects];
+    [g_info_chord_down removeAllObjects];
+    [g_chord removeAllObjects];
+    [g_edit_b removeAllObjects];
+    g_menu_block = 0;
+    memset(g_slot_joined_ns, 0, sizeof g_slot_joined_ns);
+    memset(g_slot_input_ns, 0, sizeof g_slot_input_ns);
     const char *e = getenv("DM_PAD_MERGE"); g_merge = e && atoi(e);
     e = getenv("DM_PAD_PRESS_TO_JOIN"); g_press_to_join = !g_merge && e && atoi(e);
     LOG("front end: %s", g_merge ? "every controller is player 1 (DM_PAD_MERGE)" : "each controller is a player of its own, the touch gamepad plays with player 1");
@@ -1637,13 +1667,22 @@ static BOOL pads_merged(GCController *gone) {
 }
 static BOOL pads_slotted(GCController *gone) {
     NSArray<GCController *> *now = GCController.controllers; char nb[16]; BOOL waiting = NO;
+    NSString *freedP1Vendor = nil; uint64_t freedP1LastInput = 0;
+    if (g_held[0] && (g_held[0] == gone || ![now containsObject:g_held[0]])) {
+        freedP1Vendor = g_held[0].vendorName;
+        freedP1LastInput = g_slot_input_ns[0];
+    }
     for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p] && (g_held[p] == gone || ![now containsObject:g_held[p]])) {
         npad_name(p, nb, sizeof nb); LOG("controller '%s' disconnected: player %d (npad %s) is free", pad_name(g_held[p]), p + 1, nb);
         pad_unlisten(g_held[p]); pad_lights(g_held[p], -1);
         dm_motion_detach(g_held[p], p);   // player 1's: the phone's gyro (if on) takes over from its next sample
         dm_haptics_apple_controller(p, nil);
         pad_slot_free(&g_slots, (__bridge const void *)g_held[p]); g_held[p] = nil;
+        g_slot_joined_ns[p] = 0; g_slot_input_ns[p] = 0;
         dm_pad_set_player(p, 0, 0, 0, 0, 0);   // nothing stays pressed
+    }
+    for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p] && ![g_listening containsObject:g_held[p]]) {
+        pad_listen(g_held[p]);
     }
     for (GCController *c in now) if (c != gone && pad_usable(c) && pad_slot_of(&g_slots, (__bridge const void *)c) < 0) {
         if (g_press_to_join) {   // a player at its first button (read_pad)
@@ -1660,20 +1699,56 @@ static BOOL pads_slotted(GCController *gone) {
             LOG("controller '%s' connected: all %d players are taken, not used", pad_name(c), DM_PLAYERS);
             continue;
         }
-        g_held[p] = c; pad_listen(c); pad_lights(c, p);
+        g_held[p] = c; g_slot_joined_ns[p] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); g_slot_input_ns[p] = 0;
+        pad_listen(c); pad_lights(c, p);
         dm_motion_attach(c, p);
         npad_name(p, nb, sizeof nb); LOG("controller '%s' connected: player %d (npad %s)%s", pad_name(c), p + 1, nb, c.motion.hasRotationRate ? ", with motion (gyro)" : "");
         read_pad(c);
+    }
+    // Bluetooth power-cycle ghost-overlap recovery: if P1 disconnected after producing zero input since a same-vendor
+    // controller reconnected into an overflow slot q > 0 and q is now the sole connected controller, promote it back to P1.
+    if (!g_held[0] && freedP1Vendor.length > 0) {
+        uint32_t mask = pad_slot_mask(&g_slots);
+        if (mask != 0 && (mask & (mask - 1)) == 0) {
+            int q = __builtin_ctz(mask);
+            GCController *reconn = (q > 0 && q < DM_PLAYERS) ? g_held[q] : nil;
+            if (reconn && [reconn.vendorName isEqualToString:freedP1Vendor] && freedP1LastInput < g_slot_joined_ns[q]) {
+                dm_motion_detach(reconn, q);
+                dm_haptics_apple_controller(q, nil);
+                dm_pad_set_player(q, 0, 0, 0, 0, 0);
+                pad_slot_free(&g_slots, (__bridge const void *)reconn);
+                g_slots.last[q][0] = 0;
+                g_held[q] = nil;
+                uint64_t joinedNs = g_slot_joined_ns[q], inputNs = g_slot_input_ns[q];
+                g_slot_joined_ns[q] = 0; g_slot_input_ns[q] = 0;
+                int p0 = pad_slot_take(&g_slots, (__bridge const void *)reconn, pad_name(reconn));
+                if (p0 >= 0) {
+                    g_held[p0] = reconn;
+                    g_slot_joined_ns[p0] = joinedNs;
+                    g_slot_input_ns[p0] = inputNs;
+                    pad_listen(reconn);
+                    pad_lights(reconn, p0);
+                    dm_motion_attach(reconn, p0);
+                    LOG("controller '%s' reconnected before old Bluetooth link closed: player %d -> player %d", pad_name(reconn), q + 1, p0 + 1);
+                    read_pad(reconn);
+                }
+            }
+        }
     }
     dm_pad_players(pad_slot_mask(&g_slots));
     dispatch_async(dispatch_get_main_queue(), ^{ cp_poll(); });   // a controller came or went while the controller applet's prompt is up
     return waiting || pad_slot_mask(&g_slots) != 0;   // a controller waiting for its first press hides the touch gamepad too
 }
 - (void)padsChanged:(NSNotification *)note {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self padsChanged:note]; });
+        return;
+    }
     GCController *c = note.object, *gone = [note.name isEqual:GCControllerDidDisconnectNotification] ? c : nil;
     if (gone) pad_unlisten(gone);   // even a controller still waiting for its first press can have a handler
     if (c) { BOOL usable = pad_usable(c); if (!usable || g_merge) LOG("controller %s: %s%s", gone ? "disconnected" : "connected", pad_name(c), usable ? "" : " (no supported gamepad profile: not used)"); }
     BOOL any = g_merge ? pads_merged(gone) : pads_slotted(gone);
+    if (gone && g_menu_block == 2 && !pads_any_pressed()) g_menu_block = 0;
     dispatch_async(dispatch_get_main_queue(), ^{   // the touch gamepad hides while any controller is in use; the front end lays the game view out again (with them hidden, as it was before the controls were drawn into its frame)
         self->_padOff = any; self->_controls.hidden = any || (self->_touchDraw && self->_inFrame); if (self->_editing) self->_controls.hidden = YES;   // the editor draws its own
         [self reset]; [self.superview setNeedsLayout];

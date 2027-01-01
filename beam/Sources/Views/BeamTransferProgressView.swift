@@ -29,9 +29,14 @@ struct BeamTransferProgressCard: View {
         self.stage = "Sending to \(outgoing.peerLabel)"
         self.badgeText = "Wireless"
         self.fraction = outgoing.fraction
-        let sent = ByteCountFormatter.string(fromByteCount: min(outgoing.sentBytes, outgoing.totalBytes), countStyle: .file)
         let total = ByteCountFormatter.string(fromByteCount: outgoing.totalBytes, countStyle: .file)
-        var parts = ["\(sent) / \(total)"]
+        var parts: [String]
+        if outgoing.sentBytes > 0 {
+            let sent = ByteCountFormatter.string(fromByteCount: min(outgoing.sentBytes, outgoing.totalBytes), countStyle: .file)
+            parts = ["\(sent) / \(total)"]
+        } else {
+            parts = ["Starting · \(total)"]
+        }
         if outgoing.bytesPerSecond >= 1024 {
             let mbps = outgoing.bytesPerSecond / (1024.0 * 1024.0)
             parts.append(mbps >= 1.0 ? String(format: "%.1f MB/s", mbps) : String(format: "%.0f KB/s", outgoing.bytesPerSecond / 1024.0))

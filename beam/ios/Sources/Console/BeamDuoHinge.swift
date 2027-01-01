@@ -277,6 +277,7 @@ struct BeamDuoConsoleSplitView: View {
 // MARK: - In-Game Beam Stream Duo Companion Deck
 
 private enum BeamStreamDeckTab: String, CaseIterable, Identifiable {
+    case gamepad = "Gamepad"
     case touch = "Touch"
     case vitals = "Vitals"
     case notes = "Notes"
@@ -288,17 +289,18 @@ struct BeamStreamDuoDeckView: View {
     let client: BeamStreamClient
     let titleID: String
     let gameTitle: String
+    var onToggleHUD: (() -> Void)? = nil
     let onOverview: () -> Void
     let onEndStream: () -> Void
 
-    @State private var activeTab: BeamStreamDeckTab = .touch
+    @State private var activeTab: BeamStreamDeckTab = .gamepad
     @State private var relativeMode = UserDefaults.standard.bool(forKey: "NX18DuoRelativeTrackpad")
     @State private var copiedJoinCode = false
 
     var body: some View {
         Group {
             if activeTab == .dark {
-                DuoBlackoutView { activeTab = .touch }
+                DuoBlackoutView { activeTab = client.hasPhysicalController ? .touch : .gamepad }
             } else {
                 VStack(spacing: 8) {
                     HStack(spacing: 6) {
@@ -325,6 +327,7 @@ struct BeamStreamDuoDeckView: View {
 
                     Group {
                         switch activeTab {
+                        case .gamepad: streamGamepadTab
                         case .touch: streamTouchTab
                         case .vitals: streamVitalsTab
                         case .notes: DuoNotesSketchView(titleID: titleID, gameTitle: gameTitle)
@@ -338,11 +341,71 @@ struct BeamStreamDuoDeckView: View {
                 .background(MenuColor.slab.ignoresSafeArea())
             }
         }
+        .onAppear {
+            activeTab = client.hasPhysicalController ? .touch : .gamepad
+        }
+        .onChange(of: activeTab) { oldTab, newTab in
+            if oldTab == .gamepad && newTab != .gamepad {
+                client.resetVirtualInput()
+            }
+            if oldTab == .touch && newTab != .touch {
+                client.updateTouches([])
+            }
+        }
         .onChange(of: relativeMode) { _, val in
             UserDefaults.standard.set(val, forKey: "NX18DuoRelativeTrackpad")
         }
         .onDisappear {
+            client.resetVirtualInput()
             client.updateTouches([])
+        }
+    }
+
+    private var streamGamepadTab: some View {
+        VStack(spacing: 6) {
+            BeamStreamTouchGamepadView(
+                isSeparatedDeck: true,
+                showsTopMenuButton: false,
+                onButtonsMask: { client.setVirtualButtonsMask($0) },
+                onLeftStick: { x, y in client.setVirtualLeftStick(x: x, y: y) },
+                onRightStick: { x, y in client.setVirtualRightStick(x: x, y: y) },
+                onTapMenu: { onToggleHUD?() }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            HStack(spacing: 8) {
+                if let onToggleHUD {
+                    Button(action: onToggleHUD) {
+                        Label("Menu", systemImage: "line.3.horizontal")
+                            .nxFont(.caption, weight: .bold)
+                            .foregroundStyle(MenuColor.text)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 36)
+                            .background(MenuColor.tile, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button(action: onOverview) {
+                    Label("Overview", systemImage: "square.grid.2x2.fill")
+                        .nxFont(.caption, weight: .bold)
+                        .foregroundStyle(MenuColor.text)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 36)
+                        .background(MenuColor.tile, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onEndStream) {
+                    Label("End Stream", systemImage: "xmark.circle.fill")
+                        .nxFont(.caption, weight: .bold)
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 36)
+                        .background(IOSWidgetTheme.coral, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 

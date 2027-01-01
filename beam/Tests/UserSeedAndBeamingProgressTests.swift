@@ -358,4 +358,80 @@ import Testing
         #expect(BeamLinkServer.buildPairingQRURL(host: "192.168.1.42", port: 0, code: "123456") == nil)
         #expect(BeamLinkServer.buildPairingQRURL(host: "192.168.1.42", port: 41818, code: "") == nil)
     }
+
+    @Test func deviceCtlProgressParserHandlesANSIAndDecimalAndMonotonicity() {
+        var parser = DeviceCtlProgressParser()
+        // Split ANSI + decimal + trailing dots across arbitrary chunk boundaries
+        let c1 = Data("\u{1B}[32m12".utf8)
+        let c2 = Data(".5%\u{1B}[0m copying ".utf8)
+        let c3 = Data("42%... 30%... ".utf8)
+        let c4 = Data("65% ".utf8)
+        let c5 = Data("Comp".utf8)
+        let c6 = Data("lete!\n".utf8)
+
+        let r1 = parser.consume(c1)
+        let r2 = parser.consume(c2)
+        let r3 = parser.consume(c3)
+        let r4 = parser.consume(c4)
+        let r5 = parser.consume(c5)
+        let r6 = parser.consume(c6)
+
+        #expect(r1.isEmpty)
+        #expect(r2.count == 1 && abs(r2[0] - 0.125) < 0.0001)
+        // 30% must be ignored because 42% was already emitted (monotonicity)
+        #expect(r3.count == 1 && abs(r3[0] - 0.42) < 0.0001)
+        #expect(r4.count == 1 && abs(r4[0] - 0.65) < 0.0001)
+        #expect(r5.isEmpty)
+        #expect(r6.count == 1 && abs(r6[0] - 1.0) < 0.0001)
+
+        let cleaned = DeviceCtlProgressParser.stripProgressText("\u{1B}[36m42.5%\u{1B}[0m 50%... Complete! Error: timed out")
+        #expect(cleaned == "Error: timed out")
+    }
+
+    @Test func beamTransferTelemetryHidesZeroKBOnStart() {
+        let startingZero = BeamTransferTelemetry(
+            kind: .pushCartridge,
+            title: "Beaming Mario",
+            stage: "Sending…",
+            stepIndex: 3,
+            stepCount: 4,
+            fraction: 0.18,
+            transferredBytes: 0,
+            totalBytes: 1_000_000_000,
+            startedAt: Date.now
+        )
+        let startText = startingZero.byteRangeText ?? ""
+        #expect(startText.hasPrefix("Starting · "))
+        #expect(!startText.localizedCaseInsensitiveContains("Zero KB"))
+
+        let startingNil = BeamTransferTelemetry(
+            kind: .pushCartridge,
+            title: "Beaming Mario",
+            stage: "Sending…",
+            stepIndex: 3,
+            stepCount: 4,
+            fraction: 0.18,
+            transferredBytes: nil,
+            totalBytes: 1_000_000_000,
+            startedAt: Date.now
+        )
+        let nilText = startingNil.byteRangeText ?? ""
+        #expect(nilText.hasPrefix("Starting · "))
+        #expect(!nilText.localizedCaseInsensitiveContains("Zero KB"))
+
+        let active = BeamTransferTelemetry(
+            kind: .pushCartridge,
+            title: "Beaming Mario",
+            stage: "Sending…",
+            stepIndex: 3,
+            stepCount: 4,
+            fraction: 0.50,
+            transferredBytes: 500_000_000,
+            totalBytes: 1_000_000_000,
+            startedAt: Date.now
+        )
+        let activeText = active.byteRangeText ?? ""
+        #expect(activeText.contains(" / "))
+        #expect(!activeText.hasPrefix("Starting"))
+    }
 }

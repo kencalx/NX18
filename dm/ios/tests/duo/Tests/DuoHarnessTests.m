@@ -27,6 +27,8 @@ void dm_gamepad_hint(void);   // DmGamepad.m: the menu button shows for 5 s
 
 static NSArray<GCController *> *gDuoHarnessControllers;
 static BOOL gDuoHarnessControllerSwizzleInstalled;
+static const void *kDuoHarnessVendorNameKey = &kDuoHarnessVendorNameKey;
+static BOOL gDuoHarnessVendorSwizzleInstalled;
 static UIView *gDuoHarnessReservedRegionView;
 static id gDuoHarnessReservedRegion;
 static BOOL gDuoHarnessSawIncludeInactiveDivisionQuery;
@@ -42,6 +44,8 @@ static BOOL DuoRectsMatch(CGRect a, CGRect b) {
 
 @interface GCController (DuoHarnessControllerList)
 + (NSArray<GCController *> *)duo_harness_controllers;
+- (NSString *)duo_harness_vendorName;
+- (void)duo_setVendorNameOverride:(NSString * _Nullable)name;
 @end
 
 @implementation GCController (DuoHarnessControllerList)
@@ -50,6 +54,24 @@ static BOOL DuoRectsMatch(CGRect a, CGRect b) {
         if (gDuoHarnessControllers) return gDuoHarnessControllers;
     }
     return [self duo_harness_controllers];
+}
+- (NSString *)duo_harness_vendorName {
+    NSString *override = objc_getAssociatedObject(self, kDuoHarnessVendorNameKey);
+    if (override) return override;
+    return [self duo_harness_vendorName];
+}
+- (void)duo_setVendorNameOverride:(NSString * _Nullable)name {
+    @synchronized (GCController.class) {
+        if (!gDuoHarnessVendorSwizzleInstalled) {
+            Method orig = class_getInstanceMethod(GCController.class, @selector(vendorName));
+            Method repl = class_getInstanceMethod(GCController.class, @selector(duo_harness_vendorName));
+            if (orig && repl) {
+                method_exchangeImplementations(orig, repl);
+                gDuoHarnessVendorSwizzleInstalled = YES;
+            }
+        }
+    }
+    objc_setAssociatedObject(self, kDuoHarnessVendorNameKey, name, OBJC_ASSOCIATION_COPY_NONATOMIC);
 }
 @end
 
@@ -1887,6 +1909,66 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         XCTAssertEqual(state.players[1].buttons, 0);
         XCTAssertEqual(state.controller_motion_mask & (1u << 1), 0,
                        @"Disconnecting player two clears its motion source");
+    }
+}
+
+- (void)testControllerWorksWhenLauncherWaitForInputUnwindsAfterGamepadInit {
+    if (@available(iOS 13.0, *)) {
+        GCController *ctrl = [GCController controllerWithExtendedGamepad];
+        __block BOOL staleCalled = NO;
+        // Simulate LauncherGamepad.waitForInput() holding a valueChangedHandler when DmGamepad boots.
+        ctrl.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *g, GCControllerElement *el) {
+            (void)g; (void)el;
+            staleCalled = YES;
+        };
+        [self setHarnessControllers:@[ctrl] notification:GCControllerDidConnectNotification];
+        CGRect bounds = CGRectMake(0, 0, 844, 390);
+        [self padForLayout:dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9) bounds:bounds];
+
+        [self deliverSnapshotChangeFor:ctrl button:ctrl.extendedGamepad.buttonB value:1];
+        XCTAssertFalse(staleCalled, @"DmGamepad pad_listen must take over valueChangedHandler unconditionally");
+        XCTAssertEqual(duo_harness_state().players[0].buttons, DM_BTN_A,
+                       @"Controller must drive player one even when an idle wait handler was previously installed");
+
+        [self setHarnessControllers:@[] notification:GCControllerDidDisconnectNotification];
+    }
+}
+
+- (void)testBluetoothGhostOverlapReconnectPromotesBackToPlayerOne {
+    if (@available(iOS 13.0, *)) {
+        GCController *oldLink = [GCController controllerWithExtendedGamepad];
+        GCController *reconnLink = [GCController controllerWithExtendedGamepad];
+        [oldLink duo_setVendorNameOverride:@"Xbox Wireless Controller"];
+        [reconnLink duo_setVendorNameOverride:@"Xbox Wireless Controller"];
+
+        CGRect bounds = CGRectMake(0, 0, 844, 390);
+        [self padForLayout:dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9) bounds:bounds];
+
+        // Player 1 plays on oldLink.
+        [self setHarnessControllers:@[oldLink] notification:GCControllerDidConnectNotification];
+        XCTAssertEqual(oldLink.playerIndex, GCControllerPlayerIndex1);
+        [self deliverSnapshotChangeFor:oldLink button:oldLink.extendedGamepad.buttonB value:1];
+        XCTAssertEqual(duo_harness_state().players[0].buttons, DM_BTN_A);
+        [self deliverSnapshotChangeFor:oldLink button:oldLink.extendedGamepad.buttonB value:0];
+
+        // Controller power-cycles and reconnects as reconnLink before oldLink's BLE supervision timeout expires.
+        [self setHarnessControllers:@[oldLink, reconnLink] notification:GCControllerDidConnectNotification];
+        XCTAssertEqual(duo_harness_state().connected_players, 0x3);
+        XCTAssertEqual(reconnLink.playerIndex, GCControllerPlayerIndex2);
+
+        // oldLink finally times out and disconnects with zero input since reconnLink joined: reconnLink promotes to P1.
+        [self setHarnessControllers:@[reconnLink] notification:GCControllerDidDisconnectNotification];
+        XCTAssertEqual(duo_harness_state().connected_players, 0x1,
+                       @"Sole same-vendor reconnected controller must promote back to player 1");
+        XCTAssertEqual(reconnLink.playerIndex, GCControllerPlayerIndex1);
+        [self deliverSnapshotChangeFor:reconnLink button:reconnLink.extendedGamepad.buttonB value:1];
+        XCTAssertEqual(duo_harness_state().players[0].buttons, DM_BTN_A,
+                       @"Promoted controller must drive player 1");
+        XCTAssertEqual(duo_harness_state().players[1].buttons, 0u);
+
+        [self setHarnessControllers:@[] notification:GCControllerDidDisconnectNotification];
+        [oldLink duo_setVendorNameOverride:nil];
+        [reconnLink duo_setVendorNameOverride:nil];
     }
 }
 

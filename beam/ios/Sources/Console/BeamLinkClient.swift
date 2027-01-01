@@ -2716,7 +2716,7 @@ final class BeamLinkClient {
                                 gameTitle: game.title,
                                 operationKind: "Install Cart",
                                 packagingMode: packagingLabel,
-                                stage: "Pulling .nx \(ByteCountFormatter.string(fromByteCount: snap.received, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: snap.total, countStyle: .file))",
+                                stage: "Pulling .nx \(Self.formatTransferBytePair(received: snap.received, total: snap.total))",
                                 fraction: mappedFrac,
                                 speedText: String(format: "%.1f MB/s", snap.mbPerSec),
                                 etaText: Self.formatETA(snap.etaSec)
@@ -3179,7 +3179,7 @@ final class BeamLinkClient {
                         gameTitle: game.title,
                         operationKind: "Pull Virtual Cart",
                         packagingMode: "NX .nx",
-                        stage: "Pulling .nx \(ByteCountFormatter.string(fromByteCount: snap.received, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: snap.total, countStyle: .file))",
+                        stage: "Pulling .nx \(Self.formatTransferBytePair(received: snap.received, total: snap.total))",
                         fraction: frac,
                         speedText: String(format: "%.1f MB/s", snap.mbPerSec),
                         etaText: Self.formatETA(snap.etaSec)
@@ -3415,7 +3415,7 @@ final class BeamLinkClient {
                         gameTitle: game.title,
                         operationKind: "Wi-Fi Transfer",
                         packagingMode: packagingLabel,
-                        stage: "Transferring \(ByteCountFormatter.string(fromByteCount: snap.received, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: snap.total, countStyle: .file))",
+                        stage: "Transferring \(Self.formatTransferBytePair(received: snap.received, total: snap.total))",
                         fraction: frac,
                         speedText: String(format: "%.1f MB/s", snap.mbPerSec),
                         etaText: Self.formatETA(snap.etaSec)
@@ -4121,6 +4121,15 @@ final class BeamLinkClient {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         return req
+    }
+
+    private static func formatTransferBytePair(received: Int64, total: Int64) -> String {
+        let safeTotal = max(total, 1)
+        let totalStr = ByteCountFormatter.string(fromByteCount: safeTotal, countStyle: .file)
+        guard received > 0 else { return "Starting · \(totalStr)" }
+        let clamped = min(received, safeTotal)
+        let doneStr = ByteCountFormatter.string(fromByteCount: clamped, countStyle: .file)
+        return "\(doneStr) / \(totalStr)"
     }
 
     private static func formatETA(_ seconds: Int) -> String {

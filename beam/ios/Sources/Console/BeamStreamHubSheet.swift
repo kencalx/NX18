@@ -75,7 +75,7 @@ struct BeamStreamHubSheet: View {
     @AppStorage("nx18.stream.codec") private var preferredCodec: String = "auto"
     @AppStorage("nx18.stream.hdr") private var hdrEnabled: Bool = false
     @AppStorage("nx18.stream.muteMacAudio") private var muteMacAudio: Bool = true
-    @AppStorage("nx18.stream.hostPlaysP1") private var hostPlaysP1: Bool = true
+    @AppStorage("nx18.stream.gameShareHostP1") private var hostPlaysP1: Bool = false
     @AppStorage("nx18.gameshare.lastHost") private var guestHost: String = ""
     @AppStorage("nx18.gameshare.lastPort") private var guestPortText: String = "41818"
 
@@ -544,7 +544,7 @@ struct BeamStreamHubSheet: View {
             }
             .tint(StreamHubPalette.cyan)
 
-            Toggle("Host Plays P1 (GameShare)", isOn: $hostPlaysP1)
+            Toggle("Mac Host Plays P1 (Co-op — You Play P2)", isOn: $hostPlaysP1)
                 .nxFont(.caption, weight: .semibold)
                 .foregroundStyle(StreamHubPalette.textPrimary)
                 .tint(StreamHubPalette.cyan)

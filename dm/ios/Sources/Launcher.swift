@@ -187,6 +187,7 @@ struct Switch2CollapsibleToolsChip: View {
     var iconSize: CGFloat = 14
     var showLabels: Bool = false
     var large: Bool = false
+    var alwaysExpanded: Bool = false
     var focusedItemID: String? = nil
     var collapsedFocused: Bool = false
     var darkSurfaceOnly: Bool = false
@@ -194,13 +195,16 @@ struct Switch2CollapsibleToolsChip: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let expanded = alwaysExpanded || isExpanded
         HStack(spacing: large ? 8 : 6) {
-            if isExpanded {
+            if expanded {
                 ForEach(items) { item in
                     let isItemFocused = focusedItemID == item.id
                     Button {
-                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
-                            isExpanded = false
+                        if !alwaysExpanded {
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
+                                isExpanded = false
+                            }
                         }
                         item.action()
                     } label: {
@@ -229,21 +233,23 @@ struct Switch2CollapsibleToolsChip: View {
                     .transition(reduceMotion ? .opacity : .scale(scale: 0.84, anchor: .leading).combined(with: .opacity))
                 }
 
-                Button {
-                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
-                        isExpanded = false
+                if !alwaysExpanded {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
+                            isExpanded = false
+                        }
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: max(11, iconSize - 2), weight: .bold))   // system: symbol
+                            .foregroundStyle(darkSurfaceOnly ? .white.opacity(0.82) : GateColor.muted)
+                            .frame(width: max(28, pillHeight - 6), height: pillHeight)
+                            .modifier(ToolChipSurface(isCapsule: false, darkSurfaceOnly: darkSurfaceOnly, focused: false))
+                            .contentShape(Circle())
                     }
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: max(11, iconSize - 2), weight: .bold))   // system: symbol
-                        .foregroundStyle(darkSurfaceOnly ? .white.opacity(0.82) : GateColor.muted)
-                        .frame(width: max(28, pillHeight - 6), height: pillHeight)
-                        .modifier(ToolChipSurface(isCapsule: false, darkSurfaceOnly: darkSurfaceOnly, focused: false))
-                        .contentShape(Circle())
+                    .buttonStyle(NX18PressStyle())
+                    .accessibilityLabel("Collapse tools")
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.8, anchor: .leading).combined(with: .opacity))
                 }
-                .buttonStyle(NX18PressStyle())
-                .accessibilityLabel("Collapse tools")
-                .transition(reduceMotion ? .opacity : .scale(scale: 0.8, anchor: .leading).combined(with: .opacity))
             } else {
                 Button {
                     withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
@@ -367,6 +373,7 @@ struct LauncherView: View {
     @State private var dockFocus: Int = 0         // controller focus on Switch2DockBar: 0 = Play, 1... = dock tab
     @State private var deckFocusZone: DeckFocusZone = .hero("play")
     @State private var toolsChipExpanded: Bool = false
+    @State private var topBarAlwaysExpanded: Bool = false
     @State private var filesFocusIndex: Int = 0
     @State private var filesActionTrigger: Int = 0
     @State private var filesRowCount: Int = 0
@@ -468,12 +475,13 @@ struct LauncherView: View {
         GeometryReader { g in
             let wide = g.size.width > g.size.height * 1.15 && g.size.width >= 560
             let isPad = !tv && (UIDevice.current.userInterfaceIdiom == .pad || Swift.min(g.size.width, g.size.height) >= 680)
+            let expandToolbar = !tv && (g.size.width >= 560 || isPad)
             let islandRight = wide && !tv && housingTrailing && g.safeAreaInsets.trailing > 20
             ZStack {
                 VStack(spacing: 0) {
-                    switch2TopBar(wide: wide, isPad: isPad)
-                        .padding(.leading, wide ? (islandRight ? 36 : (isPad ? 28 : 22)) : (isPad ? 24 : 16))
-                        .padding(.trailing, wide ? (islandRight ? 72 : (isPad ? 28 : 22)) : (isPad ? 24 : 16))
+                    switch2TopBar(wide: wide, isPad: isPad, availableWidth: g.size.width)
+                        .padding(.leading, wide ? (islandRight ? 36 : (isPad ? 28 : 18)) : (expandToolbar ? 18 : 16))
+                        .padding(.trailing, wide ? (islandRight ? 72 : (isPad ? 28 : 18)) : (expandToolbar ? 18 : 16))
                         .padding(.top, wide ? (isPad ? 16 : 10) : (isPad ? 14 : 4))
                         .ignoresSafeArea(.container, edges: islandRight ? .leading : [])
                         .opacity(launching ? 0 : 1)
@@ -576,6 +584,7 @@ struct LauncherView: View {
             .background { switch2Backdrop.ignoresSafeArea() }
             .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: dockTab)
             .onChange(of: g.size, initial: true) {
+                topBarAlwaysExpanded = !tv && (g.size.width >= 560 || isPad)
                 if !tv {
                     m.refreshFacts()
                     housingTrailing = Self.housingOnTrailing()
@@ -642,19 +651,19 @@ struct LauncherView: View {
     private var topBarToolItems: [Switch2ToolChipItem] {
         guard let deck = deckChrome, !tv else { return [] }
         var items: [Switch2ToolChipItem] = [
-            Switch2ToolChipItem(id: "tool.add", systemImage: "plus", title: nil, accessibilityLabel: "Add or Build Virtual Cart", action: deck.onOpenAddCart)
+            Switch2ToolChipItem(id: "tool.add", systemImage: "plus", title: "Add", accessibilityLabel: "Add or Build Virtual Cart", action: deck.onOpenAddCart)
         ]
         if let openStream = deck.onOpenStream {
             items.append(Switch2ToolChipItem(id: "tool.stream", systemImage: "play.display", title: "Stream", accessibilityLabel: "Beam Stream", action: openStream))
         }
         if let openAlbum = deck.onOpenAlbum {
-            items.append(Switch2ToolChipItem(id: "tool.album", systemImage: "photo.on.rectangle.angled", title: nil, accessibilityLabel: "Captures Album", action: openAlbum))
+            items.append(Switch2ToolChipItem(id: "tool.album", systemImage: "photo.on.rectangle.angled", title: "Album", accessibilityLabel: "Captures Album", action: openAlbum))
         }
         if let openSettings = deck.onOpenSettings {
-            items.append(Switch2ToolChipItem(id: "tool.settings", systemImage: "gearshape.fill", title: nil, accessibilityLabel: "System Settings", action: openSettings))
+            items.append(Switch2ToolChipItem(id: "tool.settings", systemImage: "gearshape.fill", title: "Settings", accessibilityLabel: "System Settings", action: openSettings))
         }
         if let openQuickHub = deck.onOpenQuickHub {
-            items.append(Switch2ToolChipItem(id: "tool.search", systemImage: "magnifyingglass", title: nil, accessibilityLabel: "Quick Jump", action: openQuickHub))
+            items.append(Switch2ToolChipItem(id: "tool.search", systemImage: "magnifyingglass", title: "Search", accessibilityLabel: "Quick Jump", action: openQuickHub))
         }
         return items
     }
@@ -676,7 +685,7 @@ struct LauncherView: View {
         if let deck = deckChrome, !tv {
             ids.append("overview")
             if deck.onOpenFriends != nil { ids.append("friends") }
-            if toolsChipExpanded {
+            if topBarAlwaysExpanded || toolsChipExpanded {
                 ids.append(contentsOf: topBarToolItems.map(\.id))
             } else {
                 ids.append("tools.collapsed")
@@ -693,12 +702,13 @@ struct LauncherView: View {
         return ids
     }
 
-    private func switch2TopBar(wide: Bool, isPad: Bool) -> some View {
-        let avatarSize: CGFloat = isPad ? 48 : (wide ? 38 : 34)
-        let pillHeight: CGFloat = isPad ? 46 : (wide ? 36 : 32)
-        let iconSize: CGFloat = isPad ? 17 : (wide ? 14 : 13)
-        let clusterSpacing: CGFloat = isPad ? 10 : (wide ? 8 : 6)
-        let showPillLabels = wide || isPad
+    private func switch2TopBar(wide: Bool, isPad: Bool, availableWidth: CGFloat) -> some View {
+        let isUnfoldedOrWide = !tv && (availableWidth >= 560 || wide || isPad)
+        let avatarSize: CGFloat = isPad ? 48 : (isUnfoldedOrWide ? 38 : 34)
+        let pillHeight: CGFloat = isPad ? 46 : (isUnfoldedOrWide ? 36 : 32)
+        let iconSize: CGFloat = isPad ? 17 : (isUnfoldedOrWide ? 14 : 13)
+        let clusterSpacing: CGFloat = isPad ? 10 : (isUnfoldedOrWide ? 8 : 6)
+        let showPillLabels = isUnfoldedOrWide
         let topFocus = activeTopBarFocusID
 
         let profileButton = Button {
@@ -747,40 +757,18 @@ struct LauncherView: View {
         }
         .accessibilityHidden(true)
 
-        let leadingCluster = HStack(spacing: clusterSpacing) {
-            profileButton
-            if let deck = deckChrome, !tv {
-                Button(action: deck.onOpenOverview) {
-                    HStack(spacing: isPad ? 8 : 6) {
-                        Image(systemName: "square.grid.2x2.fill")
-                            .font(.system(size: iconSize, weight: .semibold))   // system: symbol
-                        if showPillLabels {
-                            Text("All Games")
-                                .nxFont(isPad ? .callout : .caption, weight: .semibold)
-                        }
-                    }
-                    .foregroundStyle(GateColor.text)
-                    .padding(.horizontal, showPillLabels ? (isPad ? 15 : 12) : 9)
-                    .frame(height: pillHeight)
-                    .nx18Surface(Capsule(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
-                    .overlay {
-                        if topFocus == "overview" {
-                            Capsule().strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
-                        }
-                    }
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(NX18PressStyle())
-                .accessibilityLabel("All Games")
-
-                if let openFriends = deck.onOpenFriends {
-                    Button(action: openFriends) {
+        func makeLeadingCluster(toolLabels: Bool, alwaysExpandTools: Bool) -> some View {
+            HStack(spacing: clusterSpacing) {
+                profileButton
+                if let deck = deckChrome, !tv {
+                    Button(action: deck.onOpenOverview) {
                         HStack(spacing: isPad ? 8 : 6) {
-                            Image(systemName: "person.2.fill")
+                            Image(systemName: "square.grid.2x2.fill")
                                 .font(.system(size: iconSize, weight: .semibold))   // system: symbol
                             if showPillLabels {
-                                Text("Friends")
+                                Text("All Games")
                                     .nxFont(isPad ? .callout : .caption, weight: .semibold)
+                                    .lineLimit(1)
                             }
                         }
                         .foregroundStyle(GateColor.text)
@@ -788,50 +776,78 @@ struct LauncherView: View {
                         .frame(height: pillHeight)
                         .nx18Surface(Capsule(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
                         .overlay {
-                            if topFocus == "friends" {
+                            if topFocus == "overview" {
                                 Capsule().strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
-                            }
-                        }
-                        .overlay(alignment: .topTrailing) {
-                            if deck.friendsUnreadCount > 0 {
-                                Text(deck.friendsUnreadCount > 9 ? "9+" : "\(deck.friendsUnreadCount)")
-                                    .nxFont(.caption2, weight: .bold)
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, isPad ? 5.5 : 4.5)
-                                    .padding(.vertical, isPad ? 2 : 1.5)
-                                    .background(Capsule().fill(Color(red: 0xFF / 255.0, green: 0x5A / 255.0, blue: 0x52 / 255.0)))
-                                    .offset(x: 6, y: -5)
-                            } else if deck.friendsOnlineCount > 0 {
-                                Circle()
-                                    .fill(Color.green)
-                                    .frame(width: isPad ? 9 : 7, height: isPad ? 9 : 7)
-                                    .overlay(Circle().strokeBorder(Color.white, lineWidth: 1))
-                                    .offset(x: 2, y: -2)
                             }
                         }
                         .contentShape(Capsule())
                     }
                     .buttonStyle(NX18PressStyle())
-                    .accessibilityLabel(deck.friendsUnreadCount > 0 ? "Friends (\(deck.friendsUnreadCount) unread)" : "Friends")
-                }
+                    .accessibilityLabel("All Games")
 
-                Switch2CollapsibleToolsChip(
-                    items: topBarToolItems,
-                    isExpanded: $toolsChipExpanded,
-                    pillHeight: pillHeight,
-                    iconSize: iconSize,
-                    showLabels: showPillLabels,
-                    large: isPad,
-                    focusedItemID: topFocus,
-                    collapsedFocused: topFocus == "tools.collapsed"
-                )
-                .onChange(of: toolsChipExpanded) { _, expanded in
-                    if expanded {
-                        if case .topBar("tools.collapsed") = deckFocusZone, let firstTool = topBarToolItems.first {
-                            deckFocusZone = .topBar(firstTool.id)
+                    if let openFriends = deck.onOpenFriends {
+                        Button(action: openFriends) {
+                            HStack(spacing: isPad ? 8 : 6) {
+                                Image(systemName: "person.2.fill")
+                                    .font(.system(size: iconSize, weight: .semibold))   // system: symbol
+                                if showPillLabels {
+                                    Text("Friends")
+                                        .nxFont(isPad ? .callout : .caption, weight: .semibold)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .foregroundStyle(GateColor.text)
+                            .padding(.horizontal, showPillLabels ? (isPad ? 15 : 12) : 9)
+                            .frame(height: pillHeight)
+                            .nx18Surface(Capsule(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
+                            .overlay {
+                                if topFocus == "friends" {
+                                    Capsule().strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+                                }
+                            }
+                            .overlay(alignment: .topTrailing) {
+                                if deck.friendsUnreadCount > 0 {
+                                    Text(deck.friendsUnreadCount > 9 ? "9+" : "\(deck.friendsUnreadCount)")
+                                        .nxFont(.caption2, weight: .bold)
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, isPad ? 5.5 : 4.5)
+                                        .padding(.vertical, isPad ? 2 : 1.5)
+                                        .background(Capsule().fill(Color(red: 0xFF / 255.0, green: 0x5A / 255.0, blue: 0x52 / 255.0)))
+                                        .offset(x: 6, y: -5)
+                                } else if deck.friendsOnlineCount > 0 {
+                                    Circle()
+                                        .fill(Color.green)
+                                        .frame(width: isPad ? 9 : 7, height: isPad ? 9 : 7)
+                                        .overlay(Circle().strokeBorder(Color.white, lineWidth: 1))
+                                        .offset(x: 2, y: -2)
+                                }
+                            }
+                            .contentShape(Capsule())
                         }
-                    } else if case .topBar(let id) = deckFocusZone, id.hasPrefix("tool.") {
-                        deckFocusZone = .topBar("tools.collapsed")
+                        .buttonStyle(NX18PressStyle())
+                        .accessibilityLabel(deck.friendsUnreadCount > 0 ? "Friends (\(deck.friendsUnreadCount) unread)" : "Friends")
+                    }
+
+                    Switch2CollapsibleToolsChip(
+                        items: topBarToolItems,
+                        isExpanded: $toolsChipExpanded,
+                        pillHeight: pillHeight,
+                        iconSize: iconSize,
+                        showLabels: toolLabels,
+                        large: isPad,
+                        alwaysExpanded: alwaysExpandTools,
+                        focusedItemID: topFocus,
+                        collapsedFocused: topFocus == "tools.collapsed"
+                    )
+                    .onChange(of: toolsChipExpanded) { _, expanded in
+                        guard !alwaysExpandTools else { return }
+                        if expanded {
+                            if case .topBar("tools.collapsed") = deckFocusZone, let firstTool = topBarToolItems.first {
+                                deckFocusZone = .topBar(firstTool.id)
+                            }
+                        } else if case .topBar(let id) = deckFocusZone, id.hasPrefix("tool.") {
+                            deckFocusZone = .topBar("tools.collapsed")
+                        }
                     }
                 }
             }
@@ -852,13 +868,24 @@ struct LauncherView: View {
         }()
 
         return Group {
-            if wide {
-                HStack(alignment: .center, spacing: 12) {
-                    leadingCluster
-                    Spacer()
-                    if let deckCounter { deckCounter }
-                    statusCluster
+            if isUnfoldedOrWide {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 10) {
+                        makeLeadingCluster(toolLabels: true, alwaysExpandTools: true)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 10)
+                        if let deckCounter { deckCounter.fixedSize(horizontal: true, vertical: false) }
+                        statusCluster.fixedSize(horizontal: true, vertical: false)
+                    }
+                    HStack(alignment: .center, spacing: 8) {
+                        makeLeadingCluster(toolLabels: false, alwaysExpandTools: true)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 8)
+                        if let deckCounter { deckCounter.fixedSize(horizontal: true, vertical: false) }
+                        statusCluster.fixedSize(horizontal: true, vertical: false)
+                    }
                 }
+                .frame(maxWidth: .infinity)
             } else {
                 // Portrait: clock/link/battery cleanly within safe area; profile + deck controls (left) and NX 18 logo (right)
                 VStack(spacing: isPad ? 10 : 6) {
@@ -869,7 +896,7 @@ struct LauncherView: View {
                     }
 
                     HStack(alignment: .center) {
-                        leadingCluster
+                        makeLeadingCluster(toolLabels: false, alwaysExpandTools: false)
                         Spacer()
                         NX18Mark(height: isPad ? 24 : 16, light: scheme == .light)
                             .frame(height: avatarSize, alignment: .center)
@@ -2037,7 +2064,7 @@ struct LauncherView: View {
                 }
                 return
             case .b:
-                if toolsChipExpanded {
+                if !topBarAlwaysExpanded && toolsChipExpanded {
                     withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
                         toolsChipExpanded = false
                     }
@@ -2057,7 +2084,7 @@ struct LauncherView: View {
                 case .left:
                     let nextIdx = Swift.max(0, curIdx - 1)
                     let nextID = topIDs[nextIdx]
-                    if !nextID.hasPrefix("tool.") && toolsChipExpanded {
+                    if !topBarAlwaysExpanded && !nextID.hasPrefix("tool.") && toolsChipExpanded {
                         withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
                             toolsChipExpanded = false
                         }
@@ -2080,7 +2107,7 @@ struct LauncherView: View {
                         deckFocusZone = .topBar(nextID)
                     }
                 case .down:
-                    if toolsChipExpanded {
+                    if !topBarAlwaysExpanded && toolsChipExpanded {
                         withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
                             toolsChipExpanded = false
                         }
@@ -2252,8 +2279,10 @@ struct LauncherView: View {
             }
         default:
             if let tool = topBarToolItems.first(where: { $0.id == id }) {
-                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
-                    toolsChipExpanded = false
+                if !topBarAlwaysExpanded {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
+                        toolsChipExpanded = false
+                    }
                 }
                 tool.action()
             }

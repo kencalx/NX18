@@ -828,35 +828,48 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
             var rx: Int32 = 0
             var ry: Int32 = 0
 
-            if let pad = GCController.controllers().first(where: { $0.extendedGamepad != nil })?.extendedGamepad {
-                // Match dm/host/pad_apple.h: Nintendo pads map by label; all others by physical Switch position.
-                let cat = pad.controller?.productCategory ?? ""
-                let isNintendo = cat == "Switch Pro Controller" || cat.contains("Joy-Con")
-                let pressA = isNintendo ? pad.buttonA.isPressed : pad.buttonB.isPressed
-                let pressB = isNintendo ? pad.buttonB.isPressed : pad.buttonA.isPressed
-                let pressX = isNintendo ? pad.buttonX.isPressed : pad.buttonY.isPressed
-                let pressY = isNintendo ? pad.buttonY.isPressed : pad.buttonX.isPressed
-                if pressA { buttons |= (1 << 0) }
-                if pressB { buttons |= (1 << 1) }
-                if pressX { buttons |= (1 << 2) }
-                if pressY { buttons |= (1 << 3) }
-                if pad.leftThumbstickButton?.isPressed == true { buttons |= (1 << 4) }
-                if pad.rightThumbstickButton?.isPressed == true { buttons |= (1 << 5) }
-                if pad.leftShoulder.isPressed { buttons |= (1 << 6) }
-                if pad.rightShoulder.isPressed { buttons |= (1 << 7) }
-                if pad.leftTrigger.value > 0.25 { buttons |= (1 << 8) }
-                if pad.rightTrigger.value > 0.25 { buttons |= (1 << 9) }
-                if pad.buttonMenu.isPressed { buttons |= (1 << 10) }
-                if pad.buttonOptions?.isPressed == true { buttons |= (1 << 11) }
-                if pad.dpad.left.isPressed { buttons |= (1 << 12) }
-                if pad.dpad.up.isPressed { buttons |= (1 << 13) }
-                if pad.dpad.right.isPressed { buttons |= (1 << 14) }
-                if pad.dpad.down.isPressed { buttons |= (1 << 15) }
+            let pads = GCController.controllers().compactMap(\.extendedGamepad)
+            if !pads.isEmpty {
+                func dz(_ v: Float) -> Int32 { abs(v) < 0.08 ? 0 : Int32(max(-1, min(1, v)) * 32767.0) }
+                func pickAxis(_ a: Int32, _ b: Int32) -> Int32 { abs(b) > abs(a) ? b : a }
+                var comboActive = false
+                for pad in pads {
+                    // Match dm/host/pad_apple.h: Nintendo pads map by label; all others by physical Switch position.
+                    let cat = pad.controller?.productCategory ?? ""
+                    let isNintendo = cat == "Switch Pro Controller" || cat.contains("Joy-Con")
+                    let pressA = isNintendo ? pad.buttonA.isPressed : pad.buttonB.isPressed
+                    let pressB = isNintendo ? pad.buttonB.isPressed : pad.buttonA.isPressed
+                    let pressX = isNintendo ? pad.buttonX.isPressed : pad.buttonY.isPressed
+                    let pressY = isNintendo ? pad.buttonY.isPressed : pad.buttonX.isPressed
+                    if pressA { buttons |= (1 << 0) }
+                    if pressB { buttons |= (1 << 1) }
+                    if pressX { buttons |= (1 << 2) }
+                    if pressY { buttons |= (1 << 3) }
+                    if pad.leftThumbstickButton?.isPressed == true { buttons |= (1 << 4) }
+                    if pad.rightThumbstickButton?.isPressed == true { buttons |= (1 << 5) }
+                    if pad.leftShoulder.isPressed { buttons |= (1 << 6) }
+                    if pad.rightShoulder.isPressed { buttons |= (1 << 7) }
+                    if pad.leftTrigger.value > 0.25 { buttons |= (1 << 8) }
+                    if pad.rightTrigger.value > 0.25 { buttons |= (1 << 9) }
+                    if pad.buttonMenu.isPressed { buttons |= (1 << 10) }
+                    if pad.buttonOptions?.isPressed == true { buttons |= (1 << 11) }
+                    if pad.dpad.left.isPressed { buttons |= (1 << 12) }
+                    if pad.dpad.up.isPressed { buttons |= (1 << 13) }
+                    if pad.dpad.right.isPressed { buttons |= (1 << 14) }
+                    if pad.dpad.down.isPressed { buttons |= (1 << 15) }
 
-                let l3r3 = (pad.leftThumbstickButton?.isPressed == true && pad.rightThumbstickButton?.isPressed == true)
-                let selStart = (pad.buttonOptions?.isPressed == true && pad.buttonMenu.isPressed)
-                let homeBtn = (pad.buttonHome?.isPressed == true)
-                let comboActive = l3r3 || selStart || homeBtn
+                    let l3r3 = (pad.leftThumbstickButton?.isPressed == true && pad.rightThumbstickButton?.isPressed == true)
+                    let selStart = (pad.buttonOptions?.isPressed == true && pad.buttonMenu.isPressed)
+                    let homeBtn = (pad.buttonHome?.isPressed == true)
+                    if l3r3 || selStart || homeBtn {
+                        comboActive = true
+                    }
+
+                    lx = pickAxis(lx, dz(pad.leftThumbstick.xAxis.value))
+                    ly = pickAxis(ly, dz(pad.leftThumbstick.yAxis.value))
+                    rx = pickAxis(rx, dz(pad.rightThumbstick.xAxis.value))
+                    ry = pickAxis(ry, dz(pad.rightThumbstick.yAxis.value))
+                }
                 if comboActive {
                     buttons &= ~UInt64((1 << 4) | (1 << 5) | (1 << 10) | (1 << 11))
                     if !hudComboLatched {
@@ -866,12 +879,6 @@ private final class IOSRayStreamWorker: @unchecked Sendable {
                 } else {
                     hudComboLatched = false
                 }
-
-                func dz(_ v: Float) -> Int32 { abs(v) < 0.08 ? 0 : Int32(max(-1, min(1, v)) * 32767.0) }
-                lx = dz(pad.leftThumbstick.xAxis.value)
-                ly = dz(pad.leftThumbstick.yAxis.value)
-                rx = dz(pad.rightThumbstick.xAxis.value)
-                ry = dz(pad.rightThumbstick.yAxis.value)
             } else {
                 hudComboLatched = false
             }

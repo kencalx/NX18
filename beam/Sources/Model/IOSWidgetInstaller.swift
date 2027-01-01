@@ -2045,12 +2045,12 @@ struct BeamTransferTelemetry: Sendable, Equatable {
     var byteRangeText: String? {
         guard let total = totalBytes, total > 0 else { return nil }
         let totalStr = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
-        if let done = transferredBytes, done >= 0 {
+        if let done = transferredBytes, done > 0 {
             let clamped = min(done, total)
             let doneStr = ByteCountFormatter.string(fromByteCount: clamped, countStyle: .file)
             return "\(doneStr) / \(totalStr)"
         }
-        return totalStr
+        return "Starting · \(totalStr)"
     }
 
     var speedText: String? {
@@ -2108,10 +2108,11 @@ private final class TransferRateEstimator: @unchecked Sendable {
         let clamped = min(max(fraction, 0), 1)
         let now = ProcessInfo.processInfo.systemUptime
         return lock.withLock {
-            if !force && clamped < 0.999 && (now - lastPublishUptime) < 0.10 {
+            let done = Int64((Double(totalBytes) * clamped).rounded())
+            let isFirstNonZero = (lastSampleBytes == 0 && done > 0)
+            if !force && !isFirstNonZero && clamped < 0.999 && (now - lastPublishUptime) < 0.10 {
                 return nil
             }
-            let done = Int64((Double(totalBytes) * clamped).rounded())
             let dt = now - lastSampleUptime
             if dt >= 0.05 && done > lastSampleBytes {
                 let inst = Double(done - lastSampleBytes) / dt
@@ -2955,7 +2956,7 @@ private final class TransferRateEstimator: @unchecked Sendable {
                             kind: .pushCartridge, title: opTitle,
                             stage: "Sending \(nxURL.lastPathComponent) to \(device.name)…",
                             stepIndex: 3, stepCount: 4, fraction: 0.18,
-                            transferredBytes: 0, totalBytes: nxBytes > 0 ? nxBytes : nil,
+                            transferredBytes: nil, totalBytes: nxBytes > 0 ? nxBytes : nil,
                             startedAt: startedAt, gameID: gameID, titleID: titleID, deviceName: device.name
                         )
                     }
@@ -2992,7 +2993,7 @@ private final class TransferRateEstimator: @unchecked Sendable {
                             kind: .pushCartridge, title: opTitle,
                             stage: "Installing \(gameTitle) cartridge metadata on \(device.name)…",
                             stepIndex: 4, stepCount: 4, fraction: 0.92,
-                            transferredBytes: 0, totalBytes: metaBytes > 0 ? metaBytes : nil,
+                            transferredBytes: nil, totalBytes: metaBytes > 0 ? metaBytes : nil,
                             startedAt: startedAt, gameID: gameID, titleID: titleID, deviceName: device.name
                         )
                     }
@@ -3079,7 +3080,7 @@ private final class TransferRateEstimator: @unchecked Sendable {
                         kind: .pushCartridge, title: opTitle,
                         stage: "Sending \(gameTitle) to \(device.name)…",
                         stepIndex: 3, stepCount: 4, fraction: 0.18,
-                        transferredBytes: 0, totalBytes: stageBytes > 0 ? stageBytes : nil,
+                        transferredBytes: nil, totalBytes: stageBytes > 0 ? stageBytes : nil,
                         startedAt: startedAt, gameID: gameID, titleID: titleID, deviceName: device.name
                     )
                 }

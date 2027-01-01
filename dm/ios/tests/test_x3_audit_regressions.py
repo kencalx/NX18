@@ -374,6 +374,82 @@ class X3AuditRegressions(unittest.TestCase):
         signing = read('beam/ios/Sources/Console/SigningEnvironment.swift')
         self.assertIn('Fix File Import', signing)
 
+    def test_i_stream_p1_default_touch_gamepad_and_controller_reconnect(self):
+        hub = read('beam/ios/Sources/Console/BeamStreamHubSheet.swift')
+        self.assertIn('@AppStorage("nx18.stream.gameShareHostP1") private var hostPlaysP1: Bool = false', hub)
+        self.assertNotIn('@AppStorage("nx18.stream.hostPlaysP1") private var hostPlaysP1: Bool = true', hub)
+
+        stream_view = read('beam/ios/Sources/Console/BeamStreamView.swift')
+        self.assertIn('struct BeamStreamTouchGamepadView: UIViewRepresentable', stream_view)
+        self.assertIn('try? await Task.sleep(for: .seconds(5))', stream_view)
+        self.assertIn('private func fittedVideoRect() -> CGRect', stream_view)
+        self.assertNotIn('guard touchEnabled', stream_view)
+
+        duo_hinge = read('beam/ios/Sources/Console/BeamDuoHinge.swift')
+        self.assertIn('case gamepad = "Gamepad"', duo_hinge)
+
+        stream_client = read('beam/ios/Sources/Console/BeamStreamClient.swift')
+        self.assertIn('let pads = GCController.controllers().compactMap(\\.extendedGamepad)', stream_client)
+        self.assertIn('func setVirtualRightStick(x: Int32, y: Int32)', stream_client)
+        self.assertIn('func resetVirtualInput()', stream_client)
+
+        ray_player = read('ray/ios/Sources/IOSRayStreamPlayer.swift')
+        self.assertIn('let pads = GCController.controllers().compactMap(\\.extendedGamepad)', ray_player)
+
+        pad = read('dm/ios/Sources/DmGamepad.m')
+        listen_body = body(pad, 'static BOOL pad_listen(GCController *c) {')
+        self.assertIn('g_listening', listen_body)
+        self.assertNotIn('if (g.valueChangedHandler) return NO;', listen_body)
+        changed_body = body(pad, '- (void)padsChanged:(NSNotification *)note {')
+        self.assertIn('if (!NSThread.isMainThread)', changed_body)
+
+        launcher_ctrl = read('dm/ios/Sources/LauncherController.swift')
+        self.assertIn('@_cdecl("dm_launcher_pad_wake")', launcher_ctrl)
+        self.assertIn('@_cdecl("dm_launcher_pad_claimed")', launcher_ctrl)
+
+        panel = read('dm/ios/Sources/GameMenuPanel.swift')
+        self.assertIn('LauncherGamepad.handBack()', body(panel, '@MainActor func gameMenuPanelClose() {'))
+
+        root = read('beam/ios/Sources/Console/BeamIOSConsoleRootView.swift')
+        self.assertIn('LauncherGamepad.handBack()', body(root, 'private func releaseAllUIResourcesForGameplay() {'))
+
+        cart_lib = read('beam/ios/Sources/Console/CartridgeLibrary.swift')
+        self.assertIn('LauncherGamepad.handBack()', body(cart_lib, 'private func performCartridgeLaunch('))
+
+    def test_j_beaming_progress_streaming_and_unfolded_duo_toolbar(self):
+        devctl = read('beam/Sources/Model/DeviceCtl.swift')
+        self.assertIn('usePTYForProgress: Bool = false', devctl)
+        self.assertIn('Darwin.openpty(', devctl)
+        self.assertIn('PROC_PIDFDVNODEPATHINFO', devctl)
+        self.assertIn('DeviceCtl.listFiles(of: bundleID, on: device, subdirectory: destParentDir)', devctl)
+
+        bg = read('beam/ios/Sources/Console/BeamBackgroundTransfer.swift')
+        self.assertIn('var progressHeartbeat: DispatchSourceTimer?', bg)
+        self.assertIn('private func pollProgressHeartbeat(active: ActiveDownload)', bg)
+        self.assertIn('max(task.countOfBytesReceived, task.progress.completedUnitCount)', bg)
+
+        link_client = read('beam/ios/Sources/Console/BeamLinkClient.swift')
+        self.assertIn('private static func formatTransferBytePair(received: Int64, total: Int64) -> String', link_client)
+        self.assertIn('Starting · ', link_client)
+
+        launcher = read('dm/ios/Sources/Launcher.swift')
+        self.assertIn('var alwaysExpanded: Bool = false', launcher)
+        self.assertIn('let expanded = alwaysExpanded || isExpanded', launcher)
+        self.assertIn('@State private var topBarAlwaysExpanded: Bool = false', launcher)
+        self.assertIn('ViewThatFits(in: .horizontal)', launcher)
+
+        overview = read('beam/ios/Sources/Console/BeamOverviewGridView.swift')
+        self.assertIn('@State private var toolsAlwaysExpanded: Bool = false', overview)
+        self.assertIn('alwaysExpanded: expandAlways', overview)
+
+        root = read('beam/ios/Sources/Console/BeamIOSConsoleRootView.swift')
+        self.assertIn('@State private var emptyToolsAlwaysExpanded: Bool = false', root)
+        self.assertIn('alwaysExpanded: expandAlways', root)
+
+        stream_view = read('beam/ios/Sources/Console/BeamStreamView.swift')
+        self.assertIn('private func streamHUDRow(', stream_view)
+        self.assertIn('let isUnfolded = hudGeo.size.width >= 660', stream_view)
+
 
 if __name__ == '__main__':
     unittest.main()

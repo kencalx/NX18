@@ -9,10 +9,14 @@
 // when a controller connects or goes (its buttons vanish with it) or while the app is not active (input then reads as nothing) counts only once it was released after that.
 // A Nintendo pad's buttons go by their labels and any other pad's by position, as in the game (dm/host/pad_apple.h): Switch A is the right button.
 import GameController
+import os
 import SwiftUI
 import UIKit
 
 // LauncherFocus, LauncherFocusMap and LauncherPadEvent are in LauncherFocus.swift, shared with the Mac's Gate
+
+// Thread-safe wake continuation so DmGamepad.m's read_pad wakes an idle GameMenuPanel wait without touching valueChangedHandler.
+private let launcherPadWakeState = OSAllocatedUnfairLock<(gen: UInt64, cont: AsyncStream<Void>.Continuation)?>(initialState: nil)
 
 @MainActor final class LauncherGamepad: ObservableObject {
     @Published private(set) var connected = false   // a controller with an extended gamepad profile is connected: the focus ring shows
@@ -90,28 +94,61 @@ import UIKit
     }
     private(set) var idleWaits = 0   // the Duo harness's check: how often the loop went to sleep
     private(set) var waiting = false
+    private static var wakeGen: UInt64 = 0
+    // Pads whose valueChangedHandler waitForInput() temporarily installed while idle on the Gate/Console.
+    // Claimed pads (dm_launcher_pad_claimed, called by DmGamepad.m pad_listen) are removed so handBack() never clobbers the game's handler.
+    private static var wrappedPads: [ObjectIdentifier: GCExtendedGamepad] = [:]
     // The waiting loop's handlers, to put back (waitForInput); nil when none is out. One loop waits at a time: the Gate's, or the in-game menu panel's
     private static var restore: (() -> Void)?
     // Puts the controllers' handlers back now, before the Gate starts the game (Launcher.swift), so DmGamepad.m sets its own on pads that have none
     static func handBack() { let r = restore; restore = nil; r?() }
+    nonisolated static func wakeFromHost() {
+        let cont = launcherPadWakeState.withLock { $0?.cont }
+        cont?.yield()
+    }
+    static func noteHostClaimed(_ padPtr: UnsafeRawPointer?) {
+        guard let padPtr else { return }
+        let pad = Unmanaged<GCExtendedGamepad>.fromOpaque(padPtr).takeUnretainedValue()
+        wrappedPads.removeValue(forKey: ObjectIdentifier(pad))
+    }
     // Until a connected pad's input changes, a controller connects or goes, or the app becomes active again; a pad's handler is set only for this wait
     private func waitForInput() async {
         idleWaits += 1; waiting = true
         defer { waiting = false }
         let (stream, cont) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        Self.wakeGen &+= 1
+        let myGen = Self.wakeGen
+        launcherPadWakeState.withLock { $0 = (myGen, cont) }
+
         let pads = GCController.controllers().compactMap(\.extendedGamepad)
-        // The handler each pad had (the game's read_pad while the in-game menu's panel waits, DmGamepad.m): put back after the wait, never cleared, or the game's controllers
-        // stop answering once the panel closes (owner, 2026-11-17: after a pause in the menu, e.g. switching Vitals)
-        let previous = pads.map(\.valueChangedHandler)
-        for g in pads { let before = g.valueChangedHandler; g.valueChangedHandler = { p, e in before?(p, e); cont.yield() } }
-        let names: [Notification.Name] = [.GCControllerDidConnect, .GCControllerDidDisconnect, UIApplication.didBecomeActiveNotification]
+        // Only install a temporary wake handler on pads that have NO handler (Gate / Console Mode).
+        // During gameplay (GameMenuPanel), DmGamepad.m already owns valueChangedHandler and calls dm_launcher_pad_wake() directly,
+        // so waitForInput() never wraps or overwrites DmGamepad's handler across disconnects or reconnects.
+        Self.wrappedPads.removeAll()
+        for g in pads where g.valueChangedHandler == nil {
+            let oid = ObjectIdentifier(g)
+            Self.wrappedPads[oid] = g
+            g.valueChangedHandler = { _, _ in cont.yield() }
+        }
+        let names: [Notification.Name] = [
+            .GCControllerDidConnect,
+            .GCControllerDidDisconnect,
+            UIApplication.didBecomeActiveNotification,
+            Notification.Name("NX18BeamWillEnterGameplay"),
+        ]
         let obs = names.map { NotificationCenter.default.addObserver(forName: $0, object: nil, queue: .main) { _ in cont.yield() } }
-        // The handlers go back once: at the end of the wait, or earlier through handBack when the Gate starts the game. A Play tapped on the screen came while the loop waited
-        // here, and the view's task is cancelled only after done() has started the game: DmGamepad.m's pad_listen found this wait's handler on each pad and set none of its own,
-        // and this defer then put back the Gate's empty one, so the controller did nothing until it reconnected (owner, 2026-12-01). A Play pressed with A came while polling
-        Self.restore = { for (g, h) in zip(pads, previous) { g.valueChangedHandler = h } }   // as before the wait: none on the Gate, the game's own while its menu is open
+        Self.restore = {
+            let owned = Self.wrappedPads
+            Self.wrappedPads.removeAll()
+            for g in owned.values {
+                g.valueChangedHandler = nil
+            }
+        }
         defer {
             Self.handBack()
+            launcherPadWakeState.withLock { state in
+                if state?.gen == myGen { state = nil }
+            }
             obs.forEach(NotificationCenter.default.removeObserver)
             cont.finish()
         }
@@ -187,5 +224,22 @@ extension UIScrollView {
     func nudge(by dy: CGFloat) {
         let top = -adjustedContentInset.top, bottom = Swift.max(top, contentSize.height + adjustedContentInset.bottom - bounds.height)
         setContentOffset(CGPoint(x: contentOffset.x, y: Swift.min(Swift.max(contentOffset.y + dy, top), bottom)), animated: !UIAccessibility.isReduceMotionEnabled)
+    }
+}
+
+@_cdecl("dm_launcher_pad_wake")
+public func dmLauncherPadWake() {
+    LauncherGamepad.wakeFromHost()
+}
+
+@_cdecl("dm_launcher_pad_claimed")
+public func dmLauncherPadClaimed(_ padPtr: UnsafeRawPointer?) {
+    nonisolated(unsafe) let padPtr = padPtr
+    if Thread.isMainThread {
+        MainActor.assumeIsolated { LauncherGamepad.noteHostClaimed(padPtr) }
+    } else {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { LauncherGamepad.noteHostClaimed(padPtr) }
+        }
     }
 }

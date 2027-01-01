@@ -10,19 +10,86 @@ enum Tool {
     /// xcodebuild signing, codesign and devicectl leave the game the performance cores, as a build does (code check 2026-11-28 #31)
     static func run(_ exe: String, _ args: [String], directory: URL? = nil, environment: [String: String]? = nil,
                     log: URL? = nil, logFilter: (@Sendable (String) -> String)? = nil,
-                    onStdoutChunk: (@Sendable (Data) -> Void)? = nil) async throws -> Result {
+                    onStdoutChunk: (@Sendable (Data) -> Void)? = nil,
+                    usePTYForProgress: Bool = false,
+                    onSpawn: (@Sendable (pid_t) -> Void)? = nil) async throws -> Result {
         let p = Process(); p.executableURL = URL(fileURLWithPath: exe); p.arguments = args
         if let directory { p.currentDirectoryURL = directory }
         if let environment { p.environment = environment }
         p.qualityOfService = .userInitiated
-        let o = Pipe(), e = Pipe(); p.standardOutput = o; p.standardError = e; p.standardInput = FileHandle.nullDevice
-        let outHandle = o.fileHandleForReading
+
+        let e = Pipe()
+        p.standardError = e
+        p.standardInput = FileHandle.nullDevice
         let errHandle = e.fileHandleForReading
+
+        var ptyMasterFD: Int32 = -1
+        var ptySlaveHandle: FileHandle? = nil
+        var outPipe: Pipe? = nil
+        let outHandle: FileHandle
+
+        if usePTYForProgress, onStdoutChunk != nil {
+            var master: Int32 = -1
+            var slave: Int32 = -1
+            var ws = winsize(ws_row: 24, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0)
+            if Darwin.openpty(&master, &slave, nil, nil, &ws) == 0 {
+                var tio = termios()
+                if tcgetattr(slave, &tio) == 0 {
+                    tio.c_lflag &= ~tcflag_t(ECHO | ECHONL | ICANON)
+                    tio.c_oflag &= ~tcflag_t(OPOST)
+                    _ = tcsetattr(slave, TCSANOW, &tio)
+                }
+                ptyMasterFD = master
+                let slaveH = FileHandle(fileDescriptor: slave, closeOnDealloc: true)
+                ptySlaveHandle = slaveH
+                p.standardOutput = slaveH
+                outHandle = FileHandle(fileDescriptor: master, closeOnDealloc: true)
+            } else {
+                let o = Pipe()
+                outPipe = o
+                p.standardOutput = o
+                outHandle = o.fileHandleForReading
+            }
+        } else {
+            let o = Pipe()
+            outPipe = o
+            p.standardOutput = o
+            outHandle = o.fileHandleForReading
+        }
+
         let outTask = Task.detached { () -> Data in
             guard let onStdoutChunk else { return outHandle.readDataToEndOfFile() }
             var acc = Data()
             var buf = [UInt8](repeating: 0, count: 4096)
             let fd = outHandle.fileDescriptor
+            let isPTY = (ptyMasterFD >= 0)
+            while true {
+                let n = buf.withUnsafeMutableBytes { ptr -> Int in
+                    guard let base = ptr.baseAddress else { return 0 }
+                    return Darwin.read(fd, base, ptr.count)
+                }
+                if n > 0 {
+                    let chunk = Data(buf[0..<n])
+                    acc.append(chunk)
+                    onStdoutChunk(chunk)
+                } else if n == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else if isPTY && errno == EIO {
+                    // On macOS, reading a PTY master returns EIO once the slave exits.
+                    break
+                } else {
+                    break
+                }
+            }
+            return withExtendedLifetime(outHandle) { acc }
+        }
+        let errTask = Task.detached { () -> Data in
+            guard let onStdoutChunk else { return errHandle.readDataToEndOfFile() }
+            var acc = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            let fd = errHandle.fileDescriptor
             while true {
                 let n = buf.withUnsafeMutableBytes { ptr -> Int in
                     guard let base = ptr.baseAddress else { return 0 }
@@ -40,20 +107,36 @@ enum Tool {
                     break
                 }
             }
-            return withExtendedLifetime(outHandle) { acc }
+            return withExtendedLifetime(errHandle) { acc }
         }
-        let errTask = Task.detached { errHandle.readDataToEndOfFile() }
         let box = ProcessBox(p)
         let code: Int32
         do {
             code = try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { c in
                     p.terminationHandler = { BuildPriority.running.remove($0.processIdentifier); c.resume(returning: $0.terminationStatus) }
-                    do { if try box.start() { BuildPriority.started(p.processIdentifier); return }; throw CancellationError() }   // cancelled before it started: it never runs
-                    catch { p.terminationHandler = nil; try? o.fileHandleForWriting.close(); try? e.fileHandleForWriting.close(); c.resume(throwing: error) }
+                    do {
+                        if try box.start() {
+                            try? ptySlaveHandle?.close()
+                            ptySlaveHandle = nil
+                            let pid = p.processIdentifier
+                            BuildPriority.started(pid)
+                            onSpawn?(pid)
+                            return
+                        }
+                        throw CancellationError()   // cancelled before it started: it never runs
+                    } catch {
+                        p.terminationHandler = nil
+                        try? ptySlaveHandle?.close()
+                        ptySlaveHandle = nil
+                        try? outPipe?.fileHandleForWriting.close()
+                        try? e.fileHandleForWriting.close()
+                        c.resume(throwing: error)
+                    }
                 }
             } onCancel: { box.terminate() }
         } catch {
+            try? ptySlaveHandle?.close()
             _ = await outTask.value
             _ = await errTask.value
             throw error
@@ -156,14 +239,19 @@ struct DeviceApp: Sendable, Equatable, Codable {
     }
 }
 
-/// Incremental byte-level parser for CoreDevice `devicectl` stdout progress tokens (`"1%... 2%... Complete!\n"`).
-/// Keeps at most 9 bytes of rolling tail state so tokens split across arbitrary `read(2)` boundaries reassemble cleanly in O(1) memory.
+/// Incremental byte-level parser for CoreDevice `devicectl` stdout/stderr progress tokens
+/// (`"1%... 2%... Complete!\n"`, ANSI-styled `"42%"`, or decimal `"42.5%"`).
+/// Strips ANSI CSI escapes and keeps rolling tail state so tokens split across arbitrary `read(2)` boundaries reassemble cleanly.
 struct DeviceCtlProgressParser: Sendable {
-    private(set) var lastPercent: Int = -1
+    private(set) var lastFraction: Double = -1
+    var lastPercent: Int {
+        lastFraction < 0 ? -1 : Int((lastFraction * 100.0).rounded())
+    }
     private var rawTail: [UInt8] = []
     private var hasSentinel = false
+    private var inEscape = false
+    private var inCSI = false
 
-    private static let percentDots: [UInt8] = [0x25, 0x2E, 0x2E, 0x2E]   // "%..."
     private static let completeToken: [UInt8] = Array("Complete!".utf8)  // 9 bytes
 
     init() {}
@@ -178,10 +266,39 @@ struct DeviceCtlProgressParser: Sendable {
         return 0x20                     // ' '
     }
 
+    private mutating func stripANSI(_ chunk: Data) -> [UInt8] {
+        var clean: [UInt8] = []
+        clean.reserveCapacity(chunk.count)
+        for b in chunk {
+            if inCSI {
+                // CSI final byte is in 0x40...0x7E
+                if b >= 0x40 && b <= 0x7E { inCSI = false }
+                continue
+            }
+            if inEscape {
+                if b == 0x5B { // '['
+                    inEscape = false
+                    inCSI = true
+                } else {
+                    inEscape = false
+                }
+                continue
+            }
+            if b == 0x1B { // ESC
+                inEscape = true
+                continue
+            }
+            clean.append(b)
+        }
+        return clean
+    }
+
     mutating func consume(_ chunk: Data) -> [Double] {
         guard !chunk.isEmpty else { return [] }
+        let stripped = stripANSI(chunk)
+        guard !stripped.isEmpty else { return [] }
         var buf = rawTail
-        buf.append(contentsOf: chunk)
+        buf.append(contentsOf: stripped)
         let startOffset = hasSentinel ? 1 : 0
         var out: [Double] = []
         var i = startOffset
@@ -192,32 +309,47 @@ struct DeviceCtlProgressParser: Sendable {
             if Self.isDigit(b), (i == 0 || !Self.isDigit(buf[i - 1])) {
                 var j = i
                 while j < buf.count && Self.isDigit(buf[j]) { j += 1 }
-                let digitCount = j - i
-                if digitCount > 3 {
+                let intDigits = j - i
+                if intDigits > 3 {
                     i = j
                     continue
                 }
-                let avail = buf.count - j
-                if avail < 4 {
-                    if avail == 0 || Array(buf[j..<buf.count]) == Array(Self.percentDots[0..<avail]) {
+                var fracEnd = j
+                var hasDot = false
+                if j < buf.count && buf[j] == 0x2E { // '.'
+                    var k = j + 1
+                    while k < buf.count && Self.isDigit(buf[k]) { k += 1 }
+                    if k > j + 1 && (k - (j + 1)) <= 2 {
+                        hasDot = true
+                        fracEnd = k
+                    } else if k == buf.count && (k - (j + 1)) <= 2 {
                         keepFrom = i
                         break
                     }
-                    i = j
-                    continue
                 }
-                if buf[j] == 0x25 && buf[j + 1] == 0x2E && buf[j + 2] == 0x2E && buf[j + 3] == 0x2E {
-                    var val = 0
-                    for k in i..<j { val = val * 10 + Int(buf[k] - 0x30) }
-                    let clamped = min(max(val, 0), 99)
-                    if clamped > lastPercent {
-                        lastPercent = clamped
-                        out.append(Double(clamped) / 100.0)
+                if fracEnd == buf.count {
+                    keepFrom = i
+                    break
+                }
+                if buf[fracEnd] == 0x25 { // '%'
+                    let numBytes = buf[i..<fracEnd]
+                    let numStr = String(decoding: numBytes, as: UTF8.self)
+                    if let parsed = Double(numStr), parsed >= 0, parsed <= 100.0 || (!hasDot && parsed <= 100.0) {
+                        let frac = min(max(parsed / 100.0, 0.0), 1.0)
+                        if frac > lastFraction + 1e-6 {
+                            lastFraction = frac
+                            out.append(frac)
+                        }
                     }
-                    i = j + 4
+                    // Skip optional trailing "..." after '%'
+                    var next = fracEnd + 1
+                    if next + 2 < buf.count && buf[next] == 0x2E && buf[next + 1] == 0x2E && buf[next + 2] == 0x2E {
+                        next += 3
+                    }
+                    i = next
                     continue
                 }
-                i = j
+                i = hasDot ? fracEnd : j
                 continue
             }
 
@@ -229,9 +361,9 @@ struct DeviceCtlProgressParser: Sendable {
                         break
                     }
                 } else if Array(buf[i..<(i + Self.completeToken.count)]) == Self.completeToken {
-                    if 99 > lastPercent {
-                        lastPercent = 99
-                        out.append(0.99)
+                    if 1.0 > lastFraction + 1e-6 {
+                        lastFraction = 1.0
+                        out.append(1.0)
                     }
                     i += Self.completeToken.count
                     continue
@@ -256,7 +388,8 @@ struct DeviceCtlProgressParser: Sendable {
     }
 
     static func stripProgressText(_ raw: String) -> String {
-        var s = raw.replacingOccurrences(of: #"(?<!\d)\d{1,3}%\.\.\.[ \t]*"#, with: "", options: .regularExpression)
+        var s = raw.replacingOccurrences(of: "\u{1B}\\[[0-9;?]*[ -/]*[@-~]", with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?<!\d)\d{1,3}(?:\.\d{1,2})?%(?:\.\.\.)?[ \t]*"#, with: "", options: .regularExpression)
         s = s.replacingOccurrences(of: #"\bComplete![ \t]*"#, with: "", options: .regularExpression)
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -350,8 +483,11 @@ enum DeviceCtl {
     }
 
     /// devicectl's --json-output of one command: (its result object, the run). Throws when the command fails, with devicectl's own message.
-    /// When `progress` is provided, omits `--quiet` so `devicectl` streams `N%... ` progress tokens on stdout while writing JSON to `out`.
-    static func json(_ args: [String], progress: (@Sendable (Double) -> Void)? = nil) async throws -> [String: Any] {
+    /// When `progress` is provided, omits `--quiet` so `devicectl` streams progress tokens on stdout/stderr while writing JSON to `out`.
+    static func json(_ args: [String],
+                     progress: (@Sendable (Double) -> Void)? = nil,
+                     usePTYForProgress: Bool = false,
+                     onSpawn: (@Sendable (pid_t) -> Void)? = nil) async throws -> [String: Any] {
         let out = FileManager.default.temporaryDirectory.appending(path: "beam-devicectl-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: out) }
         let inv = currentInvocation()
@@ -367,7 +503,13 @@ enum DeviceCtl {
             fullArgs.append("--quiet")
             onChunk = nil
         }
-        let r = try await Tool.run(inv.executable, fullArgs, onStdoutChunk: onChunk)
+        let r = try await Tool.run(
+            inv.executable,
+            fullArgs,
+            onStdoutChunk: onChunk,
+            usePTYForProgress: usePTYForProgress,
+            onSpawn: onSpawn
+        )
         let obj = (try? JSONSerialization.jsonObject(with: Data(contentsOf: out))) as? [String: Any] ?? [:]
         if r.code != 0 { throw DeviceError.failed(failureMessage(jsonObject: obj, stdout: r.out, stderr: r.err)) }
         return obj["result"] as? [String: Any] ?? [:]
@@ -464,10 +606,156 @@ enum DeviceCtl {
         _ = try await json(["device", "copy", "from", "--device", device, "--domain-type", "appDataContainer", "--domain-identifier", bundleID,
                             "--source", "Documents/save", "--destination", folder.path])
     }
+    private final class CopyProgressState: @unchecked Sendable {
+        let lock = NSLock()
+        var maxReportedFraction: Double = 0
+        var lastOutputTick: Date = .distantPast
+        var lastAdvanceTick: Date = .now
+        var childPID: pid_t = 0
+        var remotePollInFlight: Bool = false
+        var lastRemotePoll: Date = .distantPast
+        var stopped: Bool = false
+    }
+
+    /// Tier 1 local byte-offset probe via `libproc`: inspects open vnode FDs of `pid` and its direct children
+    /// matching either target path and returns the greatest current read offset.
+    private static func probeLocalReadOffset(pid: pid_t, targetPaths: Set<String>) -> Int64? {
+        guard pid > 0, !targetPaths.isEmpty else { return nil }
+        var pids: [pid_t] = [pid]
+        var childBuf = [pid_t](repeating: 0, count: 64)
+        let childBytes = proc_listchildpids(pid, &childBuf, Int32(childBuf.count * MemoryLayout<pid_t>.stride))
+        if childBytes > 0 {
+            let count = Int(childBytes) / MemoryLayout<pid_t>.stride
+            for i in 0..<min(count, childBuf.count) where childBuf[i] > 0 {
+                pids.append(childBuf[i])
+            }
+        }
+        var bestOffset: Int64? = nil
+        for p in pids {
+            let listSize = proc_pidinfo(p, PROC_PIDLISTFDS, 0, nil, 0)
+            guard listSize > 0 else { continue }
+            let cap = max(Int(listSize) / MemoryLayout<proc_fdinfo>.stride + 16, 32)
+            var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: cap)
+            let got = fds.withUnsafeMutableBytes { ptr in
+                proc_pidinfo(p, PROC_PIDLISTFDS, 0, ptr.baseAddress, Int32(ptr.count))
+            }
+            guard got > 0 else { continue }
+            let fdCount = Int(got) / MemoryLayout<proc_fdinfo>.stride
+            for i in 0..<min(fdCount, fds.count) {
+                guard fds[i].proc_fdtype == UInt32(PROX_FDTYPE_VNODE) else { continue }
+                var info = vnode_fdinfowithpath()
+                let n = withUnsafeMutablePointer(to: &info) { ptr in
+                    proc_pidfdinfo(p, fds[i].proc_fd, PROC_PIDFDVNODEPATHINFO, ptr, Int32(MemoryLayout<vnode_fdinfowithpath>.stride))
+                }
+                guard n == MemoryLayout<vnode_fdinfowithpath>.stride else { continue }
+                let path = withUnsafeBytes(of: &info.pvip.vip_path) { raw -> String in
+                    let bytes = raw.prefix(while: { $0 != 0 })
+                    return String(decoding: bytes, as: UTF8.self)
+                }
+                guard targetPaths.contains(path) else { continue }
+                let offset = Int64(info.pfi.fi_offset)
+                if offset > 0 {
+                    bestOffset = max(bestOffset ?? 0, offset)
+                }
+            }
+        }
+        return bestOffset
+    }
+
     /// A file copied into the app's Documents folder (My files: Documents/Companion/<name>, or RomFS parts)
     static func copyFile(_ file: URL, of bundleID: String, on device: String, to destination: String, progress: (@Sendable (Double) -> Void)? = nil) async throws {
-        _ = try await json(["device", "copy", "to", "--device", device, "--domain-type", "appDataContainer", "--domain-identifier", bundleID,
-                            "--source", file.path, "--destination", destination], progress: progress)
+        guard let progress else {
+            _ = try await json(["device", "copy", "to", "--device", device, "--domain-type", "appDataContainer", "--domain-identifier", bundleID,
+                                "--source", file.path, "--destination", destination])
+            return
+        }
+
+        let attrs = try? FileManager.default.attributesOfItem(atPath: file.path)
+        let isDir = (attrs?[.type] as? FileAttributeType) == .typeDirectory
+        let totalBytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let shouldPoll = !isDir && totalBytes >= 1_048_576
+
+        let state = CopyProgressState()
+        let emitMonotonic: @Sendable (Double, Bool) -> Void = { frac, fromToolOutput in
+            let clamped = min(max(frac, 0), 0.99)
+            let shouldEmit = state.lock.withLock { () -> Bool in
+                if state.stopped { return false }
+                let now = Date()
+                if fromToolOutput { state.lastOutputTick = now }
+                guard clamped > state.maxReportedFraction + 1e-4 else { return false }
+                state.maxReportedFraction = clamped
+                state.lastAdvanceTick = now
+                return true
+            }
+            if shouldEmit { progress(clamped) }
+        }
+
+        let targetPaths: Set<String> = [file.standardizedFileURL.path, file.resolvingSymlinksInPath().path]
+        let destURL = URL(fileURLWithPath: destination)
+        let destFilename = destURL.lastPathComponent
+        let destParentDir = destination.contains("/") ? (destination as NSString).deletingLastPathComponent : ""
+        let destExt = destURL.pathExtension.lowercased()
+
+        var pollTimer: DispatchSourceTimer? = nil
+        if shouldPoll {
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            timer.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(100))
+            timer.setEventHandler {
+                let snapshot = state.lock.withLock {
+                    (stopped: state.stopped, lastOutput: state.lastOutputTick, lastAdvance: state.lastAdvanceTick,
+                     pid: state.childPID, remoteInFlight: state.remotePollInFlight, lastRemote: state.lastRemotePoll)
+                }
+                guard !snapshot.stopped else { return }
+                let now = Date()
+                if now.timeIntervalSince(snapshot.lastOutput) < 1.2 { return }
+
+                // Tier 1: local open FD read offset (zero device traffic)
+                if let offset = probeLocalReadOffset(pid: snapshot.pid, targetPaths: targetPaths), offset > 0, offset <= totalBytes {
+                    emitMonotonic(min(0.99, Double(offset) / Double(totalBytes)), false)
+                    return
+                }
+
+                // Tier 2: remote destination size poll for CoreDevice XPC transfers
+                if now.timeIntervalSince(snapshot.lastAdvance) >= 2.0,
+                   !snapshot.remoteInFlight,
+                   now.timeIntervalSince(snapshot.lastRemote) >= 2.5,
+                   !destParentDir.isEmpty {
+                    state.lock.withLock {
+                        state.remotePollInFlight = true
+                        state.lastRemotePoll = now
+                    }
+                    Task.detached(priority: .utility) {
+                        defer { state.lock.withLock { state.remotePollInFlight = false } }
+                        guard let files = try? await DeviceCtl.listFiles(of: bundleID, on: device, subdirectory: destParentDir) else { return }
+                        var remoteBytes: Int64 = files[destFilename] ?? 0
+                        if remoteBytes == 0 {
+                            for (name, sz) in files where sz > 0 && sz <= totalBytes {
+                                if name.contains(destFilename) || (!destExt.isEmpty && name.lowercased().hasSuffix(".\(destExt)")) {
+                                    remoteBytes = max(remoteBytes, sz)
+                                }
+                            }
+                        }
+                        if remoteBytes > 0 {
+                            emitMonotonic(min(0.99, Double(remoteBytes) / Double(totalBytes)), false)
+                        }
+                    }
+                }
+            }
+            timer.resume()
+            pollTimer = timer
+        }
+        defer {
+            state.lock.withLock { state.stopped = true }
+            pollTimer?.cancel()
+        }
+
+        _ = try await json(
+            ["device", "copy", "to", "--device", device, "--domain-type", "appDataContainer", "--domain-identifier", bundleID,
+             "--source", file.path, "--destination", destination],
+            progress: { f in emitMonotonic(f, true) },
+            usePTYForProgress: true,
+            onSpawn: { pid in state.lock.withLock { state.childPID = pid } }
+        )
     }
     /// A save folder copied back into the app's Documents/save, merging into what is there (never --remove-existing-content: it empties the whole container, docs/reference/packing.md)
     static func restoreSave(_ folder: URL, of bundleID: String, on device: String) async throws {

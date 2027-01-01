@@ -756,6 +756,7 @@ final class CartridgeLibrary {
                 }.value
             }
             await Task.yield()
+            LauncherGamepad.handBack()
             let rc = tid.withCString { tidPtr in
                 beam_ios_launch_cartridge_now(tidPtr, skipGate ? 1 : 0, Int32(program))
             }

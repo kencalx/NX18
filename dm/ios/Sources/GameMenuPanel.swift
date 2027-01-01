@@ -980,6 +980,7 @@ private let gameMenuPanelShownAtomic = Atomic<Bool>(false)
     gameMenuPanel = nil
     gameMenuPanelShownAtomic.store(false, ordering: .releasing)
     host.model.closed = true
+    LauncherGamepad.handBack()
     dm_gamepad_panel_closed()   // at once: the game has its controllers back while the panel fades (it takes no touch meanwhile)
     parentView?.setNeedsLayout()
     host.hide()

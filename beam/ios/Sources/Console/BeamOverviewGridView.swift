@@ -57,6 +57,7 @@ struct BeamOverviewGridView: View {
     @State private var focusedIndex: Int = 0
     @State private var headerFocusID: String? = nil
     @State private var toolsChipExpanded: Bool = false
+    @State private var toolsAlwaysExpanded: Bool = false
     @State private var padToken: UUID?
     @State private var padActive: Bool = false
     @State private var currentCols: Int = 3
@@ -118,7 +119,7 @@ struct BeamOverviewGridView: View {
                 gridBackdrop.ignoresSafeArea()
 
                 VStack(spacing: 0) {
-                    headerBar(wide: wide)
+                    headerBar(wide: wide, availableWidth: geo.size.width)
                         .padding(.horizontal, hPad)
                         .padding(.top, 12)
                         .padding(.bottom, 10)
@@ -157,12 +158,16 @@ struct BeamOverviewGridView: View {
             }
             .onAppear {
                 currentCols = cols
+                toolsAlwaysExpanded = wide
                 if let sel = selectedGameID, let idx = filteredGames.firstIndex(where: { $0.id == sel }) {
                     focusedIndex = idx
                 }
                 padToken = BeamConsoleGamepad.shared.pushHandler { action in
                     handlePadAction(action)
                 }
+            }
+            .onChange(of: wide) { _, nextWide in
+                toolsAlwaysExpanded = nextWide
             }
             .onChange(of: cols) { _, nextCols in
                 currentCols = nextCols
@@ -282,7 +287,7 @@ struct BeamOverviewGridView: View {
         var ids = ["profile"]
         if hasExternalRefresh { ids.append("refresh") }
         ids.append("friends")
-        if toolsChipExpanded {
+        if toolsAlwaysExpanded || toolsChipExpanded {
             ids.append(contentsOf: overviewToolItems.map(\.id))
         } else {
             ids.append("tools.collapsed")
@@ -297,68 +302,88 @@ struct BeamOverviewGridView: View {
         designerGame != nil || showcaseGame != nil || pendingDeleteGame != nil || exportedCartImageURL != nil
     }
 
-    private func headerBar(wide: Bool) -> some View {
+    private func headerBar(wide: Bool, availableWidth: CGFloat) -> some View {
         let activeHeader = padActive ? headerFocusID : nil
-        return HStack(spacing: 10) {
-            Button(action: onOpenSettings) {
-                NX18ProfilePictureView(
-                    version: profile.pictureVersion,
-                    has: profile.hasPicture,
-                    url: profile.pictureURL
-                )
-                .frame(width: 36, height: 36)
-                .clipShape(Circle())
-                .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 1.5))
-                .beamControllerCircleFocus(activeHeader == "profile")
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Profile and System Settings")
+        let expandAlways = availableWidth >= 560
 
-            HStack(spacing: 8) {
-                Text("All Games")
-                    .nxFont(.title3, weight: .bold)
-                    .foregroundStyle(GateColor.text)
-                Text("\(games.count)")
-                    .nxFont(.caption, weight: .bold)
-                    .monospacedDigit()
-                    .foregroundStyle(GateColor.ink)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(GateColor.chosen))
-            }
-
-            Spacer(minLength: 8)
-
-            HStack(spacing: 8) {
-                if games.contains(where: { $0.isExternalNX && !$0.isExternalNXConnected }), let onRefresh {
-                    headerPill(title: wide ? "Refresh" : nil, systemImage: "arrow.clockwise") {
-                        Task { await onRefresh() }
-                    }
-                    .beamControllerCapsuleFocus(activeHeader == "refresh")
-                    .accessibilityLabel("Refresh External Drives")
+        func makeHeaderRow(showToolLabels: Bool) -> some View {
+            HStack(spacing: 10) {
+                Button(action: onOpenSettings) {
+                    NX18ProfilePictureView(
+                        version: profile.pictureVersion,
+                        has: profile.hasPicture,
+                        url: profile.pictureURL
+                    )
+                    .frame(width: 36, height: 36)
+                    .clipShape(Circle())
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.25), lineWidth: 1.5))
+                    .beamControllerCircleFocus(activeHeader == "profile")
                 }
-                friendsHeaderPill(wide: wide)
-                    .beamControllerCapsuleFocus(activeHeader == "friends")
-                Switch2CollapsibleToolsChip(
-                    items: overviewToolItems,
-                    isExpanded: $toolsChipExpanded,
-                    pillHeight: 36,
-                    iconSize: 13.5,
-                    showLabels: wide,
-                    focusedItemID: activeHeader,
-                    collapsedFocused: activeHeader == "tools.collapsed"
-                )
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 14, weight: .bold))
+                .buttonStyle(.plain)
+                .accessibilityLabel("Profile and System Settings")
+
+                HStack(spacing: 8) {
+                    Text("All Games")
+                        .nxFont(.title3, weight: .bold)
                         .foregroundStyle(GateColor.text)
-                        .frame(width: 36, height: 36)
-                        .nx18Surface(Circle(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
-                        .beamControllerCircleFocus(activeHeader == "close")
-                        .contentShape(Circle())
+                        .lineLimit(1)
+                    Text("\(games.count)")
+                        .nxFont(.caption, weight: .bold)
+                        .monospacedDigit()
+                        .foregroundStyle(GateColor.ink)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(GateColor.chosen))
                 }
-                .buttonStyle(NX18PressStyle())
-                .accessibilityLabel("Close All Games")
+                .fixedSize(horizontal: true, vertical: false)
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 8) {
+                    if games.contains(where: { $0.isExternalNX && !$0.isExternalNXConnected }), let onRefresh {
+                        headerPill(title: wide ? "Refresh" : nil, systemImage: "arrow.clockwise") {
+                            Task { await onRefresh() }
+                        }
+                        .beamControllerCapsuleFocus(activeHeader == "refresh")
+                        .accessibilityLabel("Refresh External Drives")
+                    }
+                    friendsHeaderPill(wide: wide)
+                        .beamControllerCapsuleFocus(activeHeader == "friends")
+                    Switch2CollapsibleToolsChip(
+                        items: overviewToolItems,
+                        isExpanded: $toolsChipExpanded,
+                        pillHeight: 36,
+                        iconSize: 13.5,
+                        showLabels: showToolLabels,
+                        alwaysExpanded: expandAlways,
+                        focusedItemID: activeHeader,
+                        collapsedFocused: activeHeader == "tools.collapsed"
+                    )
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(GateColor.text)
+                            .frame(width: 36, height: 36)
+                            .nx18Surface(Circle(), fill: GateColor.slab.opacity(0.75), hairline: GateColor.hairline, tint: Color.black.opacity(0.18), interactive: true, art: true)
+                            .beamControllerCircleFocus(activeHeader == "close")
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(NX18PressStyle())
+                    .accessibilityLabel("Close All Games")
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+
+        return Group {
+            if expandAlways {
+                ViewThatFits(in: .horizontal) {
+                    makeHeaderRow(showToolLabels: true)
+                    makeHeaderRow(showToolLabels: false)
+                }
+                .frame(maxWidth: .infinity)
+            } else {
+                makeHeaderRow(showToolLabels: false)
             }
         }
     }
@@ -579,7 +604,7 @@ struct BeamOverviewGridView: View {
 
         switch action {
         case .cancel:
-            if toolsChipExpanded {
+            if !toolsAlwaysExpanded && toolsChipExpanded {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { toolsChipExpanded = false }
                 if headerFocusID?.hasPrefix("tool.") == true { headerFocusID = "friends" }
             } else {
@@ -606,7 +631,7 @@ struct BeamOverviewGridView: View {
             switch action {
             case .left:
                 let nextID = rowIDs[max(0, cur - 1)]
-                if !nextID.hasPrefix("tool.") && toolsChipExpanded {
+                if !toolsAlwaysExpanded && !nextID.hasPrefix("tool.") && toolsChipExpanded {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { toolsChipExpanded = false }
                 }
                 headerFocusID = nextID
@@ -621,7 +646,7 @@ struct BeamOverviewGridView: View {
                         headerFocusID = nextID
                     }
                 } else {
-                    if !nextID.hasPrefix("tool.") && toolsChipExpanded {
+                    if !toolsAlwaysExpanded && !nextID.hasPrefix("tool.") && toolsChipExpanded {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { toolsChipExpanded = false }
                     }
                     headerFocusID = nextID
@@ -631,7 +656,7 @@ struct BeamOverviewGridView: View {
                     headerFocusID = "friends"
                 }
             case .down:
-                if toolsChipExpanded {
+                if !toolsAlwaysExpanded && toolsChipExpanded {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { toolsChipExpanded = false }
                 }
                 if !inSubRow {

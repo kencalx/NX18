@@ -201,6 +201,7 @@ struct BeamIOSConsoleRootView: View {
     @State private var connectedPadCount: Int = 0
     @State private var pendingPairPrompt: (host: String, port: UInt16, code: String)?
     @State private var emptyToolsExpanded: Bool = false
+    @State private var emptyToolsAlwaysExpanded: Bool = false
     @State private var emptyPadToken: UUID?
     @State private var emptyPadActive: Bool = false
     @State private var emptyFocusID: String = "addCart"
@@ -468,6 +469,7 @@ struct BeamIOSConsoleRootView: View {
         deckStore.purgeAllForGameplay()
         NX18MiiStore.shared.purgeMemoryForGameplay()
         LauncherLinkMonitor.shared.pauseForGameplay()
+        LauncherGamepad.handBack()
         BeamConsoleGamepad.shared.stopForGameplay()
         LauncherTV.gate(nil)
         backdropImage = nil
@@ -953,7 +955,7 @@ struct BeamIOSConsoleRootView: View {
 
     private var emptyFocusOrder: [String] {
         var ids = ["profile", "friends"]
-        if emptyToolsExpanded {
+        if emptyToolsAlwaysExpanded || emptyToolsExpanded {
             ids.append(contentsOf: emptyToolItems.map(\.id))
         } else {
             ids.append("tools.collapsed")
@@ -977,7 +979,7 @@ struct BeamIOSConsoleRootView: View {
         case .left, .up:
             emptyPadActive = true
             let nextID = order[max(0, cur - 1)]
-            if !nextID.hasPrefix("tool.") && emptyToolsExpanded {
+            if !emptyToolsAlwaysExpanded && !nextID.hasPrefix("tool.") && emptyToolsExpanded {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { emptyToolsExpanded = false }
             }
             emptyFocusID = nextID
@@ -988,13 +990,13 @@ struct BeamIOSConsoleRootView: View {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { emptyToolsExpanded = true }
                 emptyFocusID = emptyToolItems[0].id
             } else {
-                if !nextID.hasPrefix("tool.") && emptyToolsExpanded {
+                if !emptyToolsAlwaysExpanded && !nextID.hasPrefix("tool.") && emptyToolsExpanded {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { emptyToolsExpanded = false }
                 }
                 emptyFocusID = nextID
             }
         case .cancel:
-            if emptyToolsExpanded {
+            if !emptyToolsAlwaysExpanded && emptyToolsExpanded {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) { emptyToolsExpanded = false }
                 if emptyFocusID.hasPrefix("tool.") { emptyFocusID = "friends" }
             }
@@ -1025,81 +1027,95 @@ struct BeamIOSConsoleRootView: View {
     }
 
     private var emptyConsoleDeck: some View {
-        ZStack {
-            ConsoleAmbientBackdrop(image: nil)
+        GeometryReader { geo in
+            let expandAlways = geo.size.width >= 560
+            let showToolLabels = geo.size.width >= 700
+            ZStack {
+                ConsoleAmbientBackdrop(image: nil)
 
-            VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    Button {
-                        showSettingsSheet = true
-                    } label: {
-                        NX18ProfilePictureView(
-                            version: profile.pictureVersion,
-                            has: profile.hasPicture,
-                            url: profile.pictureURL
-                        )
-                        .frame(width: 38, height: 38)
-                        .clipShape(Circle())
-                        .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 1.5))
-                        .beamControllerCircleFocus(emptyPadActive && emptyFocusID == "profile")
-                    }
-                    .buttonStyle(.plain)
-
-                    Image("BeamTitle")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(height: 22)
-                        .accessibilityLabel("NX 18 Beam X3")
-                    Spacer()
-
-                    Button {
-                        showFriendsSheet = true
-                    } label: {
-                        let social = ConsoleSocialManager.shared
-                        let unread = social.totalUnreadCount
-                        let online = social.onlineFriendsCount
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: "person.2.fill")
-                                .font(.system(size: 15, weight: .semibold))
-                            if unread > 0 {
-                                Text(unread > 9 ? "9+" : "\(unread)")
-                                    .font(.system(size: 8.5, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 1)
-                                    .background(Capsule().fill(IOSWidgetTheme.coral))
-                                    .offset(x: 9, y: -7)
-                            } else if online > 0 {
-                                Circle()
-                                    .fill(Color.green)
-                                    .frame(width: 7, height: 7)
-                                    .overlay(Circle().strokeBorder(Color.white, lineWidth: 1))
-                                    .offset(x: 5, y: -4)
-                            }
+                VStack(spacing: 0) {
+                    HStack(spacing: 12) {
+                        Button {
+                            showSettingsSheet = true
+                        } label: {
+                            NX18ProfilePictureView(
+                                version: profile.pictureVersion,
+                                has: profile.hasPicture,
+                                url: profile.pictureURL
+                            )
+                            .frame(width: 38, height: 38)
+                            .clipShape(Circle())
+                            .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 1.5))
+                            .beamControllerCircleFocus(emptyPadActive && emptyFocusID == "profile")
                         }
-                        .foregroundStyle(.white)
-                        .frame(width: 38, height: 38)
-                        .background(Circle().fill(Color.white.opacity(0.12)))
-                        .beamControllerCircleFocus(emptyPadActive && emptyFocusID == "friends")
+                        .buttonStyle(.plain)
+
+                        Image("BeamTitle")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(height: 22)
+                            .accessibilityLabel("NX 18 Beam X3")
+                        Spacer(minLength: 8)
+
+                        Button {
+                            showFriendsSheet = true
+                        } label: {
+                            let social = ConsoleSocialManager.shared
+                            let unread = social.totalUnreadCount
+                            let online = social.onlineFriendsCount
+                            HStack(spacing: 6) {
+                                Image(systemName: "person.2.fill")
+                                    .font(.system(size: 15, weight: .semibold))
+                                if expandAlways {
+                                    Text("Friends")
+                                        .nxFont(.caption, weight: .semibold)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, expandAlways ? 12 : 0)
+                            .frame(minWidth: 38, minHeight: 38)
+                            .frame(height: 38)
+                            .background(Color.white.opacity(0.12), in: expandAlways ? AnyShape(Capsule()) : AnyShape(Circle()))
+                            .overlay(alignment: .topTrailing) {
+                                if unread > 0 {
+                                    Text(unread > 9 ? "9+" : "\(unread)")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(IOSWidgetTheme.coral))
+                                        .offset(x: 6, y: -5)
+                                } else if online > 0 {
+                                    Circle()
+                                        .fill(Color.green)
+                                        .frame(width: 7, height: 7)
+                                        .overlay(Circle().strokeBorder(Color.white, lineWidth: 1))
+                                        .offset(x: 3, y: -2)
+                                }
+                            }
+                            .beamControllerCapsuleFocus(emptyPadActive && emptyFocusID == "friends")
+                        }
+                        .buttonStyle(NX18PressStyle())
+                        .accessibilityLabel("Friends")
+
+                        Switch2CollapsibleToolsChip(
+                            items: emptyToolItems,
+                            isExpanded: $emptyToolsExpanded,
+                            pillHeight: 38,
+                            iconSize: 15,
+                            showLabels: showToolLabels,
+                            alwaysExpanded: expandAlways,
+                            focusedItemID: emptyPadActive ? emptyFocusID : nil,
+                            collapsedFocused: emptyPadActive && emptyFocusID == "tools.collapsed",
+                            darkSurfaceOnly: true
+                        )
                     }
-                    .buttonStyle(NX18PressStyle())
-                    .accessibilityLabel("Friends")
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, expandAlways ? 18 : 22)
+                    .padding(.top, 14)
 
-                    Switch2CollapsibleToolsChip(
-                        items: emptyToolItems,
-                        isExpanded: $emptyToolsExpanded,
-                        pillHeight: 38,
-                        iconSize: 15,
-                        showLabels: false,
-                        focusedItemID: emptyPadActive ? emptyFocusID : nil,
-                        collapsedFocused: emptyPadActive && emptyFocusID == "tools.collapsed",
-                        darkSurfaceOnly: true
-                    )
-                }
-                .padding(.horizontal, 22)
-                .padding(.top, 14)
-
-                Spacer()
+                    Spacer()
 
                 VStack(spacing: 14) {
                     Image("BeamTitle")
@@ -1211,6 +1227,10 @@ struct BeamIOSConsoleRootView: View {
                 .padding(.horizontal, 20)
 
                 Spacer()
+            }
+            }
+            .onChange(of: expandAlways, initial: true) { _, next in
+                emptyToolsAlwaysExpanded = next
             }
         }
         .onAppear {

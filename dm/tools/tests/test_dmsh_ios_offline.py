@@ -767,6 +767,44 @@ class IosCanonicalAndPsoSeedTests(unittest.TestCase):
             self.assertTrue(prov_data.get('presets'))
             self.assertTrue(prov_data.get('moves'))
 
+    def test_run_script_in_process_execve_rerun_preserves_argv(self):
+        sys.path.insert(0, str(ROOT / 'dm/tools'))
+        import ios_canonical_pipeline as icp
+
+        with tempfile.TemporaryDirectory(prefix='nx18-execve-rerun-') as td:
+            root = Path(td)
+            # 1. Exact patch_nso.py convention: os.execve(sys.executable, [sys.executable] + sys.argv, env)
+            script_a = root / 'patch_sim_a.py'
+            out_a = root / 'out_a.json'
+            script_a.write_text(
+                'import json, os, sys\n'
+                'if "DM_PATCH_FRONT" not in os.environ:\n'
+                '    os.execve(sys.executable, [sys.executable] + sys.argv, dict(os.environ, DM_PATCH_FRONT="0x400000"))\n'
+                'open(sys.argv[4], "w", encoding="utf-8").write(json.dumps({"argv": sys.argv, "front": os.environ.get("DM_PATCH_FRONT")}))\n',
+                encoding='utf-8',
+            )
+            rc_a = icp._run_script_in_process(script_a, ['fake_main', 'out_dir', 'main', str(out_a)], {})
+            self.assertEqual(rc_a, 0)
+            res_a = json.loads(out_a.read_text(encoding='utf-8'))
+            self.assertEqual(res_a['front'], '0x400000')
+            self.assertEqual(res_a['argv'], [str(script_a), 'fake_main', 'out_dir', 'main', str(out_a)])
+
+            # 2. Direct script convention: os.execve(str(script), [str(script), arg1, ...], env)
+            script_b = root / 'patch_sim_b.py'
+            out_b = root / 'out_b.json'
+            script_b.write_text(
+                'import json, os, sys\n'
+                'if "DM_PATCH_FRONT" not in os.environ:\n'
+                '    os.execve(sys.argv[0], list(sys.argv), dict(os.environ, DM_PATCH_FRONT="0x800000"))\n'
+                'open(sys.argv[4], "w", encoding="utf-8").write(json.dumps({"argv": sys.argv, "front": os.environ.get("DM_PATCH_FRONT")}))\n',
+                encoding='utf-8',
+            )
+            rc_b = icp._run_script_in_process(script_b, ['fake_main', 'out_dir', 'main', str(out_b)], {})
+            self.assertEqual(rc_b, 0)
+            res_b = json.loads(out_b.read_text(encoding='utf-8'))
+            self.assertEqual(res_b['front'], '0x800000')
+            self.assertEqual(res_b['argv'], [str(script_b), 'fake_main', 'out_dir', 'main', str(out_b)])
+
 
 if __name__ == '__main__':
     unittest.main()

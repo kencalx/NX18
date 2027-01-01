@@ -42,6 +42,8 @@ final class BeamStreamClient {
     var connectFraction: Double = 0.20
     var connectStage: String = "Opening low-latency stream transport…"
     var resolutionText: String = ""
+    var videoWidth: Int = 1920
+    var videoHeight: Int = 1080
     var codecLabel: String = "HEVC 10-bit"
     var fpsText: String = "—"
     var rttText: String = "—"
@@ -58,6 +60,7 @@ final class BeamStreamClient {
     var joinCode: String? = nil
     @ObservationIgnored var onToggleHUD: (@MainActor () -> Void)?
     @ObservationIgnored var onHUDPadAction: (@MainActor (BeamPadAction) -> Bool)?
+    @ObservationIgnored var onPhysicalControllersGone: (@MainActor () -> Void)?
     @ObservationIgnored private var hudNavActive: Bool = false
 
     func setHUDNavActive(_ active: Bool) {
@@ -94,6 +97,8 @@ final class BeamStreamClient {
             ? "Connecting encrypted stream tunnel…"
             : "Opening low-latency UDP stream transport…"
         resolutionText = "\(session.width)×\(session.height)"
+        videoWidth = max(16, session.width)
+        videoHeight = max(16, session.height)
         codecLabel = session.codec.uppercased()
         isHDR10 = session.hdr
         targetFPS = max(30, min(120, session.fps))
@@ -160,6 +165,8 @@ final class BeamStreamClient {
                 self.fecRecoveredCount = s.fecRecovered
                 if s.width > 0 && s.height > 0 {
                     self.resolutionText = "\(s.width)×\(s.height)"
+                    self.videoWidth = s.width
+                    self.videoHeight = s.height
                 }
                 if s.streamFPS >= 30 && s.streamFPS <= 120 && s.streamFPS != self.targetFPS {
                     self.targetFPS = s.streamFPS
@@ -215,9 +222,26 @@ final class BeamStreamClient {
         worker?.updateVirtualInput(virtualInput)
     }
 
+    func setVirtualButtonsMask(_ mask: UInt64) {
+        virtualInput.buttons = mask
+        worker?.updateVirtualInput(virtualInput)
+    }
+
     func setVirtualLeftStick(x: Int32, y: Int32) {
         virtualInput.lx = x
         virtualInput.ly = y
+        worker?.updateVirtualInput(virtualInput)
+    }
+
+    func setVirtualRightStick(x: Int32, y: Int32) {
+        virtualInput.rx = x
+        virtualInput.ry = y
+        worker?.updateVirtualInput(virtualInput)
+    }
+
+    func resetVirtualInput() {
+        virtualInput = BeamStreamInputPacket()
+        virtualInput.playerIdx = UInt8(assignedPlayer)
         worker?.updateVirtualInput(virtualInput)
     }
 
@@ -235,7 +259,12 @@ final class BeamStreamClient {
     }
 
     private func updateControllerPresence() {
-        hasPhysicalController = GCController.controllers().contains { $0.extendedGamepad != nil }
+        let nowHasPad = GCController.controllers().contains { $0.extendedGamepad != nil }
+        hasPhysicalController = nowHasPad
+        if !nowHasPad && hudNavActive {
+            setHUDNavActive(false)
+            onPhysicalControllersGone?()
+        }
     }
 
     private func installControllerObservers() {
@@ -246,7 +275,10 @@ final class BeamStreamClient {
         let t2 = nc.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in self?.updateControllerPresence() }
         }
-        controllerObserverTokens = [t1, t2]
+        let t3 = nc.addObserver(forName: .GCControllerDidBecomeCurrent, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.updateControllerPresence() }
+        }
+        controllerObserverTokens = [t1, t2, t3]
     }
 
     private func prepareHaptics() {
@@ -2047,25 +2079,37 @@ private final class BeamStreamWorker: @unchecked Sendable {
                 return p
             }
             let interceptHUD = lock.withLock { hudInterceptsInput }
-            if let gp = GCController.controllers().first(where: { $0.extendedGamepad != nil })?.extendedGamepad {
-                let infoChord = (gp.leftThumbstickButton?.isPressed == true && gp.rightThumbstickButton?.isPressed == true)
-                    || (gp.buttonOptions?.isPressed == true && gp.buttonMenu.isPressed)
-                    || (gp.buttonOptions?.isPressed == true && gp.leftShoulder.isPressed)
+            let pads = GCController.controllers().compactMap(\.extendedGamepad)
+            if !pads.isEmpty {
+                var infoChord = false
+                var homeNow = false
+                var dl = false
+                var dr = false
+                var ba = false
+                var bb = false
+                for gp in pads {
+                    if (gp.leftThumbstickButton?.isPressed == true && gp.rightThumbstickButton?.isPressed == true)
+                        || (gp.buttonOptions?.isPressed == true && gp.buttonMenu.isPressed)
+                        || (gp.buttonOptions?.isPressed == true && gp.leftShoulder.isPressed) {
+                        infoChord = true
+                    }
+                    if gp.buttonHome?.isPressed == true { homeNow = true }
+                    if gp.dpad.left.isPressed { dl = true }
+                    if gp.dpad.right.isPressed { dr = true }
+                    if gp.buttonA.isPressed { ba = true }
+                    if gp.buttonB.isPressed { bb = true }
+                }
+
                 if infoChord && !lastInfoChord {
                     onShortcutToggleHUD?()
                 }
                 lastInfoChord = infoChord
 
-                let homeNow = gp.buttonHome?.isPressed == true
                 if homeNow && !lastHome {
                     onShortcutToggleHUD?()
                 }
                 lastHome = homeNow
 
-                let dl = gp.dpad.left.isPressed
-                let dr = gp.dpad.right.isPressed
-                let ba = gp.buttonA.isPressed
-                let bb = gp.buttonB.isPressed
                 if interceptHUD {
                     if dl && !lastHudLeft { onHUDPadAction?(.left) }
                     if dr && !lastHudRight { onHUDPadAction?(.right) }
@@ -2075,37 +2119,53 @@ private final class BeamStreamWorker: @unchecked Sendable {
                 lastHudLeft = dl; lastHudRight = dr; lastHudA = ba; lastHudB = bb
 
                 // Match dm/host/pad_apple.h: Nintendo pads map by label; all others by physical Switch position.
+                // Merge across all connected extended gamepads so a stale Bluetooth ghost at index 0 never blocks a reconnected pad.
                 if !interceptHUD && !infoChord && !homeNow {
-                    let cat = gp.controller?.productCategory ?? ""
-                    let isNintendo = cat == "Switch Pro Controller" || cat.contains("Joy-Con")
-                    let pressA = isNintendo ? gp.buttonA.isPressed : gp.buttonB.isPressed
-                    let pressB = isNintendo ? gp.buttonB.isPressed : gp.buttonA.isPressed
-                    let pressX = isNintendo ? gp.buttonX.isPressed : gp.buttonY.isPressed
-                    let pressY = isNintendo ? gp.buttonY.isPressed : gp.buttonX.isPressed
-                    if pressA { pkt.buttons |= 1 << 0 }       // A
-                    if pressB { pkt.buttons |= 1 << 1 }       // B
-                    if pressX { pkt.buttons |= 1 << 2 }       // X
-                    if pressY { pkt.buttons |= 1 << 3 }       // Y
-                    if gp.leftThumbstickButton?.isPressed == true { pkt.buttons |= 1 << 4 }
-                    if gp.rightThumbstickButton?.isPressed == true { pkt.buttons |= 1 << 5 }
-                    if gp.leftShoulder.isPressed { pkt.buttons |= 1 << 6 }  // L
-                    if gp.rightShoulder.isPressed { pkt.buttons |= 1 << 7 } // R
-                    if gp.leftTrigger.value > 0.35 { pkt.buttons |= 1 << 8 }  // ZL
-                    if gp.rightTrigger.value > 0.35 { pkt.buttons |= 1 << 9 } // ZR
-                    if gp.buttonMenu.isPressed { pkt.buttons |= 1 << 10 }     // Plus
-                    if gp.buttonOptions?.isPressed == true { pkt.buttons |= 1 << 11 } // Minus
-                    if gp.dpad.left.isPressed { pkt.buttons |= 1 << 12 }
-                    if gp.dpad.up.isPressed { pkt.buttons |= 1 << 13 }
-                    if gp.dpad.right.isPressed { pkt.buttons |= 1 << 14 }
-                    if gp.dpad.down.isPressed { pkt.buttons |= 1 << 15 }
-                    pkt.lx = Int32(max(-32767, min(32767, gp.leftThumbstick.xAxis.value * 32767)))
-                    pkt.ly = Int32(max(-32767, min(32767, gp.leftThumbstick.yAxis.value * 32767)))
-                    pkt.rx = Int32(max(-32767, min(32767, gp.rightThumbstick.xAxis.value * 32767)))
-                    pkt.ry = Int32(max(-32767, min(32767, gp.rightThumbstick.yAxis.value * 32767)))
+                    func physAxis(_ v: Float) -> Int32 {
+                        abs(v) < 0.06 ? 0 : Int32(max(-32767, min(32767, v * 32767)))
+                    }
+                    func pickAxis(_ a: Int32, _ b: Int32) -> Int32 {
+                        abs(b) > abs(a) ? b : a
+                    }
+                    for gp in pads {
+                        let cat = gp.controller?.productCategory ?? ""
+                        let isNintendo = cat == "Switch Pro Controller" || cat.contains("Joy-Con")
+                        let pressA = isNintendo ? gp.buttonA.isPressed : gp.buttonB.isPressed
+                        let pressB = isNintendo ? gp.buttonB.isPressed : gp.buttonA.isPressed
+                        let pressX = isNintendo ? gp.buttonX.isPressed : gp.buttonY.isPressed
+                        let pressY = isNintendo ? gp.buttonY.isPressed : gp.buttonX.isPressed
+                        if pressA { pkt.buttons |= 1 << 0 }       // A
+                        if pressB { pkt.buttons |= 1 << 1 }       // B
+                        if pressX { pkt.buttons |= 1 << 2 }       // X
+                        if pressY { pkt.buttons |= 1 << 3 }       // Y
+                        if gp.leftThumbstickButton?.isPressed == true { pkt.buttons |= 1 << 4 }
+                        if gp.rightThumbstickButton?.isPressed == true { pkt.buttons |= 1 << 5 }
+                        if gp.leftShoulder.isPressed { pkt.buttons |= 1 << 6 }  // L
+                        if gp.rightShoulder.isPressed { pkt.buttons |= 1 << 7 } // R
+                        if gp.leftTrigger.value > 0.35 { pkt.buttons |= 1 << 8 }  // ZL
+                        if gp.rightTrigger.value > 0.35 { pkt.buttons |= 1 << 9 } // ZR
+                        if gp.buttonMenu.isPressed { pkt.buttons |= 1 << 10 }     // Plus
+                        if gp.buttonOptions?.isPressed == true { pkt.buttons |= 1 << 11 } // Minus
+                        if gp.dpad.left.isPressed { pkt.buttons |= 1 << 12 }
+                        if gp.dpad.up.isPressed { pkt.buttons |= 1 << 13 }
+                        if gp.dpad.right.isPressed { pkt.buttons |= 1 << 14 }
+                        if gp.dpad.down.isPressed { pkt.buttons |= 1 << 15 }
+                        pkt.lx = pickAxis(pkt.lx, physAxis(gp.leftThumbstick.xAxis.value))
+                        pkt.ly = pickAxis(pkt.ly, physAxis(gp.leftThumbstick.yAxis.value))
+                        pkt.rx = pickAxis(pkt.rx, physAxis(gp.rightThumbstick.xAxis.value))
+                        pkt.ry = pickAxis(pkt.ry, physAxis(gp.rightThumbstick.yAxis.value))
+                    }
                 } else {
                     pkt.buttons = 0
                     pkt.lx = 0; pkt.ly = 0; pkt.rx = 0; pkt.ry = 0
                 }
+            } else {
+                lastInfoChord = false
+                lastHome = false
+                lastHudLeft = false
+                lastHudRight = false
+                lastHudA = false
+                lastHudB = false
             }
             if let dm = motion.deviceMotion {
                 pkt.hasMotion = true

@@ -272,8 +272,21 @@ def _run_script_in_process(script_path: Path, argv: list[str], extra_env: dict[s
                 runpy.run_path(str(script_path), run_name='__main__')
                 return 0
             except _ExecveRerun as rerun:
-                # Re-enter script cleanly with updated argv/env (e.g. DM_PATCH_FRONT=0x...)
-                cur_argv = [str(script_path), *rerun.argv[1:]]
+                # Re-enter script cleanly with updated argv/env (e.g. DM_PATCH_FRONT=0x...).
+                # os.execve(sys.executable, [sys.executable] + sys.argv, env) passes
+                # [executable, script_path, arg1, ...], so strip the leading script_path
+                # rather than duplicating it into sys.argv[1].
+                raw_argv = list(rerun.argv)
+                if len(raw_argv) >= 2 and (
+                    raw_argv[1] == str(script_path) or Path(raw_argv[1]).name == script_path.name
+                ):
+                    cur_argv = [str(script_path), *raw_argv[2:]]
+                elif raw_argv and (
+                    raw_argv[0] == str(script_path) or Path(raw_argv[0]).name == script_path.name
+                ):
+                    cur_argv = [str(script_path), *raw_argv[1:]]
+                else:
+                    cur_argv = [str(script_path), *raw_argv[1:]]
                 cur_env = dict(rerun.env)
                 continue
             except SystemExit as exc:
