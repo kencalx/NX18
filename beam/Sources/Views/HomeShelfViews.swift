@@ -16,6 +16,8 @@ struct HomeHero: View {
     let anyPlaying: Bool
     let canFrame: Bool          // there is key art the game will be built with (Adjust Framing frames only that)
     var videoActive: Bool = true
+    var videoPaused: Bool = false
+    var videoRevision: UInt64 = 0
     var isLaunching: Bool = false
     var windowSize: CGSize = .zero
     var settingsSource: GameSettingsSource? = nil
@@ -32,8 +34,9 @@ struct HomeHero: View {
     var onBadgeAction: ((BadgeAction) -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var videoState: (url: URL, exists: Bool, failed: Bool)?
+    @State private var videoState: (url: URL, revision: UInt64, exists: Bool, failed: Bool)?
     @State private var showInvitePopover = false
+    private struct VideoCheckKey: Equatable { let url: URL?; let revision: UInt64; let active: Bool }
     private var look: HomeLook { HomeLook(scheme) }
 
     enum BadgeAction: Hashable {
@@ -127,7 +130,7 @@ struct HomeHero: View {
             let logoHeight = min(max(geo.size.height * 0.26, 44), 96)
             let showVideo = game.artVideo != nil && videoActive && !reduceMotion && !playing
             let videoURL = game.artVideo
-            let canShowVideo = showVideo && videoURL != nil && videoState?.url == videoURL && videoState?.exists == true && videoState?.failed == false
+            let canShowVideo = showVideo && videoURL != nil && videoState?.url == videoURL && videoState?.revision == videoRevision && videoState?.exists == true && videoState?.failed == false
             let cardInWin = geo.frame(in: .named("homeWindow"))
             let expandFull = isLaunching && !reduceMotion && windowSize.width > 0 && windowSize.height > 0
             let targetW = expandFull ? windowSize.width : geo.size.width
@@ -137,13 +140,16 @@ struct HomeHero: View {
 
             ZStack(alignment: .bottomLeading) {
                 HomeKeyArt(game: game)
+                    .zIndex(0)
                 if let videoURL, canShowVideo {
-                    HomeHeroVideoView(url: videoURL, focus: game.artFocus ?? .centre, isPaused: anyPlaying, onFailed: {
-                        if videoState?.url == videoURL {
-                            videoState = (videoURL, true, true)
+                    HomeHeroVideoView(url: videoURL, revision: videoRevision, focus: game.artFocus ?? .centre, isPaused: anyPlaying || videoPaused, onFailed: {
+                        if videoState?.url == videoURL && videoState?.revision == videoRevision {
+                            videoState = (videoURL, videoRevision, true, true)
                         }
                     })
+                    .id("\(videoURL.path)#\(videoRevision)")
                     .allowsHitTesting(false)
+                    .zIndex(1)
                 }
 
                 // Top-left toast notice (controller connect/disconnect, Renew All result, etc.)
@@ -165,6 +171,7 @@ struct HomeHero: View {
                     }
                     .padding(16)
                     .allowsHitTesting(false)
+                    .zIndex(2)
                 }
 
                 // Bottom overlay: Logo + platform pill on left, Manual & Play glass pills on right
@@ -288,6 +295,7 @@ struct HomeHero: View {
                 .padding(20)
                 .opacity(isLaunching ? 0 : 1)
                 .allowsHitTesting(!isLaunching && !settingsOpen)
+                .zIndex(2)
 
                 if settingsOpen {
                     Color.black.opacity(0.24)
@@ -295,6 +303,7 @@ struct HomeHero: View {
                         .onTapGesture { closeSettings?() }
                         .transition(.opacity)
                         .accessibilityLabel("Close game settings")
+                        .zIndex(3)
                 }
             }
             .frame(width: targetW, height: targetH)
@@ -346,11 +355,13 @@ struct HomeHero: View {
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Key art: \(game.title)")
             .accessibilityActions { if canFrame { Button(game.artVideo != nil ? "Adjust Video Framing" : "Adjust Framing") { adjustFraming() } } }
-            .task(id: game.artVideo) {
+            .task(id: VideoCheckKey(url: game.artVideo, revision: videoRevision, active: videoActive)) {
                 guard let url = game.artVideo else { videoState = nil; return }
+                guard videoActive else { return }
+                let rev = videoRevision
                 let exists = await Task.detached(priority: .utility) { FileManager.default.fileExists(atPath: url.path) }.value
                 if !Task.isCancelled {
-                    videoState = (url, exists, false)
+                    videoState = (url, rev, exists, false)
                 }
             }
         }
@@ -500,6 +511,7 @@ private struct HomeActionDock: View {
 /// Uses `AVQueuePlayer` + `AVPlayerLooper`, applies `ArtFocus` framing, and tears down cleanly on disappear so idle/in-game cost is zero.
 struct HomeHeroVideoView: NSViewRepresentable {
     let url: URL
+    var revision: UInt64 = 0
     var focus: ArtFocus = .centre
     var isPaused: Bool = false
     var onNaturalSize: ((CGSize) -> Void)? = nil
@@ -507,12 +519,12 @@ struct HomeHeroVideoView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> VideoContainer {
         let v = VideoContainer()
-        v.configure(url: url, focus: focus, isPaused: isPaused, onNaturalSize: onNaturalSize, onFailed: onFailed)
+        v.configure(url: url, revision: revision, focus: focus, isPaused: isPaused, onNaturalSize: onNaturalSize, onFailed: onFailed)
         return v
     }
 
     func updateNSView(_ nsView: VideoContainer, context: Context) {
-        nsView.configure(url: url, focus: focus, isPaused: isPaused, onNaturalSize: onNaturalSize, onFailed: onFailed)
+        nsView.configure(url: url, revision: revision, focus: focus, isPaused: isPaused, onNaturalSize: onNaturalSize, onFailed: onFailed)
     }
 
     static func dismantleNSView(_ nsView: VideoContainer, coordinator: ()) {
@@ -520,10 +532,12 @@ struct HomeHeroVideoView: NSViewRepresentable {
     }
 
     final class VideoContainer: NSView {
-        private let playerLayer = AVPlayerLayer()
+        private let hostLayer = CALayer()
+        let playerLayer = AVPlayerLayer()
         private var player: AVQueuePlayer?
         private var looper: AVPlayerLooper?
         private var currentURL: URL?
+        private var currentRevision: UInt64 = 0
         private var naturalSize: CGSize = .zero
         private var focus: ArtFocus = .centre
         private var isPausedExternally = false
@@ -532,6 +546,8 @@ struct HomeHeroVideoView: NSViewRepresentable {
         private var sizeTask: Task<Void, Never>?
         private var statusObs: NSKeyValueObservation?
         private var looperStatusObs: NSKeyValueObservation?
+        private var readyDisplayObs: NSKeyValueObservation?
+        private var timeControlObs: NSKeyValueObservation?
         private var failObserver: NSObjectProtocol?
         private var occlusionObserver: NSObjectProtocol?
         private var appActiveObserver: NSObjectProtocol?
@@ -540,16 +556,20 @@ struct HomeHeroVideoView: NSViewRepresentable {
 
         override init(frame frameRect: NSRect) {
             super.init(frame: frameRect)
-            wantsLayer = true
-            layer?.masksToBounds = true
+            hostLayer.masksToBounds = true
             playerLayer.videoGravity = .resizeAspectFill
-            layer?.addSublayer(playerLayer)
+            hostLayer.addSublayer(playerLayer)
+            // Layer-hosting NSView: assign custom layer before wantsLayer = true so AppKit doesn't own/reorder sublayers.
+            layer = hostLayer
+            wantsLayer = true
         }
 
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            playerLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            updatePlayerLayerFrame()
             bindOcclusionObserver()
             updatePlaybackState()
         }
@@ -588,13 +608,17 @@ struct HomeHeroVideoView: NSViewRepresentable {
             }
         }
 
+        private var shouldPausePlayback: Bool {
+            let occluded = window.map { !$0.occlusionState.contains(.visible) } ?? false
+            let appActive = NSApp?.isActive ?? true
+            return isPausedExternally || !appActive || occluded || ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
+
         private func updatePlaybackState() {
             guard let player else { return }
-            let occluded = window.map { !$0.occlusionState.contains(.visible) } ?? false
-            let shouldPause = isPausedExternally || !NSApp.isActive || occluded || ProcessInfo.processInfo.isLowPowerModeEnabled
-            if shouldPause {
+            if shouldPausePlayback {
                 player.pause()
-            } else {
+            } else if player.timeControlStatus != .playing {
                 player.play()
             }
         }
@@ -624,7 +648,7 @@ struct HomeHeroVideoView: NSViewRepresentable {
             }
         }
 
-        func configure(url: URL, focus: ArtFocus, isPaused: Bool, onNaturalSize: ((CGSize) -> Void)?, onFailed: (() -> Void)?) {
+        func configure(url: URL, revision: UInt64 = 0, focus: ArtFocus, isPaused: Bool, onNaturalSize: ((CGSize) -> Void)?, onFailed: (() -> Void)?) {
             self.onNaturalSize = onNaturalSize
             self.onFailed = onFailed
             self.isPausedExternally = isPaused
@@ -632,47 +656,81 @@ struct HomeHeroVideoView: NSViewRepresentable {
                 self.focus = focus
                 updatePlayerLayerFrame()
             }
-            guard currentURL != url else {
+            guard currentURL != url || currentRevision != revision else {
                 updatePlaybackState()
                 return
             }
             teardown()
             currentURL = url
+            currentRevision = revision
             installLifecycleObserversIfNeeded()
             bindOcclusionObserver()
             let asset = AVURLAsset(url: url)
             let item = AVPlayerItem(asset: asset)
             let q = AVQueuePlayer()
             q.isMuted = true
+            q.preventsDisplaySleepDuringVideoPlayback = false
             let loop = AVPlayerLooper(player: q, templateItem: item)
             looper = loop
             player = q
             playerLayer.player = q
+            playerLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
             updatePlayerLayerFrame()
 
             statusObs = q.observe(\.currentItem?.status, options: [.initial, .new]) { [weak self] queue, _ in
-                guard queue.currentItem?.status == .failed else { return }
+                let st = queue.currentItem?.status
+                guard st == .failed || st == .readyToPlay else { return }
                 Task { @MainActor [weak self] in
-                    guard let self, self.currentURL == url else { return }
-                    let cb = self.onFailed
-                    self.teardown()
-                    cb?()
+                    guard let self, self.currentURL == url, self.currentRevision == revision else { return }
+                    if st == .failed {
+                        let cb = self.onFailed
+                        self.teardown()
+                        cb?()
+                    } else {
+                        self.updatePlaybackState()
+                    }
                 }
             }
             looperStatusObs = loop.observe(\.status, options: [.initial, .new]) { [weak self] l, _ in
-                guard l.status == .failed else { return }
+                let st = l.status
+                guard st == .failed || st == .ready else { return }
                 Task { @MainActor [weak self] in
-                    guard let self, self.currentURL == url else { return }
-                    let cb = self.onFailed
-                    self.teardown()
-                    cb?()
+                    guard let self, self.currentURL == url, self.currentRevision == revision else { return }
+                    if st == .failed {
+                        let cb = self.onFailed
+                        self.teardown()
+                        cb?()
+                    } else {
+                        self.updatePlaybackState()
+                    }
+                }
+            }
+            readyDisplayObs = playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
+                let ready = layer.isReadyForDisplay
+                guard ready else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.currentURL == url, self.currentRevision == revision else { return }
+                    self.updatePlayerLayerFrame()
+                    self.updatePlaybackState()
+                }
+            }
+            timeControlObs = q.observe(\.timeControlStatus, options: [.new]) { [weak self] queue, _ in
+                guard queue.timeControlStatus == .paused else { return }
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.currentURL == url,
+                          self.currentRevision == revision,
+                          !self.shouldPausePlayback,
+                          self.looper?.status == .ready,
+                          self.player?.currentItem?.status == .readyToPlay else { return }
+                    self.player?.play()
                 }
             }
             failObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
                 guard let failedItem = note.object as? AVPlayerItem else { return }
                 let failedID = ObjectIdentifier(failedItem)
                 Task { @MainActor [weak self] in
-                    guard let self, self.currentURL == url else { return }
+                    guard let self, self.currentURL == url, self.currentRevision == revision else { return }
                     let matchesCurrent = self.player?.currentItem.map(ObjectIdentifier.init) == failedID
                     let matchesLooper = self.looper?.loopingPlayerItems.contains(where: { ObjectIdentifier($0) == failedID }) == true
                     if matchesCurrent || matchesLooper {
@@ -693,7 +751,7 @@ struct HomeHeroVideoView: NSViewRepresentable {
                 let sz = CGSize(width: abs(rect.width), height: abs(rect.height))
                 guard !Task.isCancelled, sz.width > 0, sz.height > 0 else { return }
                 await MainActor.run {
-                    guard let self, self.currentURL == url else { return }
+                    guard let self, self.currentURL == url, self.currentRevision == revision else { return }
                     self.naturalSize = sz
                     self.updatePlayerLayerFrame()
                     self.onNaturalSize?(sz)
@@ -708,6 +766,10 @@ struct HomeHeroVideoView: NSViewRepresentable {
             statusObs = nil
             looperStatusObs?.invalidate()
             looperStatusObs = nil
+            readyDisplayObs?.invalidate()
+            readyDisplayObs = nil
+            timeControlObs?.invalidate()
+            timeControlObs = nil
             if let failObserver {
                 NotificationCenter.default.removeObserver(failObserver)
                 self.failObserver = nil
@@ -734,6 +796,7 @@ struct HomeHeroVideoView: NSViewRepresentable {
             looper = nil
             player = nil
             currentURL = nil
+            currentRevision = 0
         }
 
         deinit { teardown() }

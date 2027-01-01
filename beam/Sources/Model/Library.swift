@@ -259,6 +259,7 @@ enum GameDetailTab: String, CaseIterable, Identifiable, Sendable, Equatable {
     var renewingAll = false
     var statusClock: Date = .now
     var statusRevision: UInt64 = 0
+    var artVideoRevision: UInt64 = 0
     var lastJobFinishedAt: Date?
     @ObservationIgnored var lastDeviceRefreshAt: Date?
     @ObservationIgnored var devicePresenceTask: Task<Void, Never>?

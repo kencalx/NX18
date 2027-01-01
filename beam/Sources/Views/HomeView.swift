@@ -403,10 +403,11 @@ struct HomeView: View {
         let mac = appURL != nil, playing = library.playing == g.id
         let canInvite = BeamMultiplayerCapability.shared.supportsMultiplayer(game: g, macApp: appURL, settings: settings)
         let line = HomeShelf.subtitle(lastPlayed: HomeShelf.lastPlayed(g, installs: library.installs), playing: playing, preset: mac ? presets[g.id] : nil, now: clock)
-        let videoLive = active && !resting && !album.isOpen && !showingProfile && preview == nil && framing == nil && library.settingsRequest == nil && library.cartDesignerRequest == nil && library.cart3DRequest == nil && library.playing == nil
+        let videoLive = !resting && !album.isOpen && !showingProfile && preview == nil && framing == nil && library.settingsRequest == nil && library.cartDesignerRequest == nil && library.cart3DRequest == nil && library.playing == nil
         let inlineSource = (activeSettings?.id == g.id) ? activeSettings?.source : nil
         return HomeHero(game: g, subtitle: line, status: status(g), focused: focus.focusedAction, playable: mac, playing: playing, anyPlaying: library.playing != nil,
                         canFrame: g.artVideo != nil || g.art != nil || g.builtArt != nil, videoActive: videoLive,
+                        videoPaused: library.playing != nil || !active, videoRevision: library.artVideoRevision,
                         isLaunching: launchingGameID == g.id, windowSize: homeWindowSize,
                         settingsSource: inlineSource,
                         settingsController: inlineSource != nil ? settingsController : nil,

@@ -347,6 +347,8 @@ struct LauncherView: View {
     @State private var report: SaveSyncReport?
     @State private var artSize: CGSize = .zero      // the art layer's size, for the pad's steps in the framing mode
     @State private var videoNaturalSize: CGSize = CGSize(width: 16, height: 9)   // natural dimensions of hero video clip for framing math
+    @State private var videoReadyForDisplay = false
+    @State private var videoFailedURL: URL? = nil
     @State private var launching = false
     @State private var launchVeil: Double = 0
     private var isPageActive: Bool { deckChrome?.isActivePage ?? true }
@@ -360,7 +362,7 @@ struct LauncherView: View {
         (dockTabs.firstIndex(of: tab) ?? 0) + (showsDockPlay ? 1 : 0)
     }
     private var heroImage: UIImage? { artwork.art ?? artwork.icon }
-    private var heroVideoActive: Bool { content.artVideo != nil && isPageActive && !reduceMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled }
+    private var heroVideoActive: Bool { content.artVideo != nil && videoFailedURL != content.artVideo && isPageActive && !reduceMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dockFocus: Int = 0         // controller focus on Switch2DockBar: 0 = Play, 1... = dock tab
     @State private var deckFocusZone: DeckFocusZone = .hero("play")
@@ -919,22 +921,37 @@ struct LauncherView: View {
 
                 ZStack(alignment: .bottomLeading) {
                     if let videoURL = content.artVideo, heroVideoActive {
-                        // Render video on a solid black backdrop with no still image underneath so nothing bleeds through when drawers dim the card.
+                        // Render video on a solid black backdrop with no still image underneath once ready so nothing bleeds through when drawers dim the card.
                         Color.black
                             .frame(width: targetW, height: targetH)
+                        if !videoReadyForDisplay, framing == nil, let img = heroImage {
+                            FramedArt(image: Image(uiImage: img), natural: img.size, focus: artFocus)
+                                .frame(width: targetW, height: targetH)
+                                .allowsHitTesting(false)
+                        }
                         if let f = framing {
                             VideoFramingSurface(
                                 url: videoURL,
                                 natural: videoNaturalSize,
                                 focus: Binding(get: { f }, set: { framing = $0 }),
-                                onNaturalSize: { videoNaturalSize = $0 }
+                                onNaturalSize: { videoNaturalSize = $0 },
+                                onReadyForDisplay: { videoReadyForDisplay = $0 },
+                                onFailed: {
+                                    videoFailedURL = videoURL
+                                    videoReadyForDisplay = false
+                                }
                             )
                             .frame(width: targetW, height: targetH)
                         } else {
                             HeroVideoLoopView(
                                 url: videoURL,
                                 focus: artFocus,
-                                onNaturalSize: { videoNaturalSize = $0 }
+                                onNaturalSize: { videoNaturalSize = $0 },
+                                onReadyForDisplay: { videoReadyForDisplay = $0 },
+                                onFailed: {
+                                    videoFailedURL = videoURL
+                                    videoReadyForDisplay = false
+                                }
                             )
                             .frame(width: targetW, height: targetH)
                             .allowsHitTesting(false)
@@ -1356,6 +1373,17 @@ struct LauncherView: View {
                     NX18TouchLayout.activeTitleIDOverride = tid.uppercased()
                 }
                 await pad.run { handle($0) }
+            }
+            .onChange(of: content.artVideo) { _, _ in
+                videoReadyForDisplay = false
+                videoFailedURL = nil
+            }
+            .onChange(of: isPageActive) { _, active in
+                if !active {
+                    videoReadyForDisplay = false
+                } else if videoFailedURL != nil {
+                    videoFailedURL = nil
+                }
             }
             .onChange(of: framing != nil) { _, active in
                 deckChrome?.onInteractiveDragChanged?(active)
@@ -2699,15 +2727,17 @@ private struct HeroVideoLoopView: UIViewRepresentable {
     let url: URL
     var focus: ArtFocus = .centre
     var onNaturalSize: ((CGSize) -> Void)? = nil
+    var onReadyForDisplay: ((Bool) -> Void)? = nil
+    var onFailed: (() -> Void)? = nil
 
     func makeUIView(context: Context) -> PlayerContainerView {
         let v = PlayerContainerView()
-        v.configure(url: url, focus: focus, onNaturalSize: onNaturalSize)
+        v.configure(url: url, focus: focus, onNaturalSize: onNaturalSize, onReadyForDisplay: onReadyForDisplay, onFailed: onFailed)
         return v
     }
 
     func updateUIView(_ uiView: PlayerContainerView, context: Context) {
-        uiView.configure(url: url, focus: focus, onNaturalSize: onNaturalSize)
+        uiView.configure(url: url, focus: focus, onNaturalSize: onNaturalSize, onReadyForDisplay: onReadyForDisplay, onFailed: onFailed)
     }
 
     static func dismantleUIView(_ uiView: PlayerContainerView, coordinator: ()) {
@@ -2718,11 +2748,19 @@ private struct HeroVideoLoopView: UIViewRepresentable {
         private let playerLayer = AVPlayerLayer()
         private var player: AVQueuePlayer?
         private var looper: AVPlayerLooper?
+        private var requestedURL: URL?
         private var currentURL: URL?
         private var naturalSize: CGSize = .zero
         private var focus: ArtFocus = .centre
         private var onNaturalSize: ((CGSize) -> Void)?
+        private var onReadyForDisplay: ((Bool) -> Void)?
+        private var onFailed: (() -> Void)?
         private var sizeTask: Task<Void, Never>?
+        private var statusObs: NSKeyValueObservation?
+        private var looperStatusObs: NSKeyValueObservation?
+        private var readyDisplayObs: NSKeyValueObservation?
+        private var timeControlObs: NSKeyValueObservation?
+        private nonisolated(unsafe) var failObserver: NSObjectProtocol?
         private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
 
         override init(frame: CGRect) {
@@ -2737,7 +2775,12 @@ private struct HeroVideoLoopView: UIViewRepresentable {
             })
             observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    if !ProcessInfo.processInfo.isLowPowerModeEnabled { self?.player?.play() }
+                    guard let self, self.window != nil, !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
+                    if self.player == nil, let url = self.requestedURL {
+                        self.startPlayerIfNeeded(url: url)
+                    } else {
+                        self.resumePlaybackIfActive()
+                    }
                 }
             })
             observers.append(nc.addObserver(forName: Notification.Name("NX18BeamWillEnterGameplay"), object: nil, queue: .main) { [weak self] _ in
@@ -2749,6 +2792,21 @@ private struct HeroVideoLoopView: UIViewRepresentable {
         }
 
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if let window {
+                playerLayer.contentsScale = window.screen.scale
+                updatePlayerLayerFrame()
+                if player == nil, let url = requestedURL, !ProcessInfo.processInfo.isLowPowerModeEnabled {
+                    startPlayerIfNeeded(url: url)
+                } else {
+                    resumePlaybackIfActive()
+                }
+            } else {
+                player?.pause()
+            }
+        }
 
         override func layoutSubviews() {
             super.layoutSubviews()
@@ -2773,27 +2831,121 @@ private struct HeroVideoLoopView: UIViewRepresentable {
             }
         }
 
-        func configure(url: URL, focus: ArtFocus, onNaturalSize: ((CGSize) -> Void)?) {
+        private func resumePlaybackIfActive() {
+            guard let player else { return }
+            guard window != nil,
+                  UIApplication.shared.applicationState == .active,
+                  !ProcessInfo.processInfo.isLowPowerModeEnabled else {
+                player.pause()
+                return
+            }
+            if player.timeControlStatus != .playing {
+                player.play()
+            }
+        }
+
+        func configure(
+            url: URL,
+            focus: ArtFocus,
+            onNaturalSize: ((CGSize) -> Void)?,
+            onReadyForDisplay: ((Bool) -> Void)? = nil,
+            onFailed: (() -> Void)? = nil
+        ) {
             self.onNaturalSize = onNaturalSize
+            self.onReadyForDisplay = onReadyForDisplay
+            self.onFailed = onFailed
             if self.focus != focus {
                 self.focus = focus
                 updatePlayerLayerFrame()
             }
-            guard currentURL != url else { return }
+            requestedURL = url
+            if currentURL == url, player != nil {
+                resumePlaybackIfActive()
+                return
+            }
+            startPlayerIfNeeded(url: url)
+        }
+
+        private func startPlayerIfNeeded(url: URL) {
             teardownPlayer()
             currentURL = url
             let asset = AVURLAsset(url: url)
             let item = AVPlayerItem(asset: asset)
             let q = AVQueuePlayer()
             q.isMuted = true
+            q.allowsExternalPlayback = false
             q.preventsDisplaySleepDuringVideoPlayback = false
-            q.automaticallyWaitsToMinimizeStalling = false
             let loop = AVPlayerLooper(player: q, templateItem: item)
             playerLayer.player = q
+            playerLayer.contentsScale = window?.screen.scale ?? 2.0
             player = q
             looper = loop
             updatePlayerLayerFrame()
-            q.play()
+
+            looperStatusObs = loop.observe(\.status, options: [.initial, .new]) { [weak self] l, _ in
+                let st = l.status
+                guard st == .failed || st == .ready else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.currentURL == url else { return }
+                    if st == .failed {
+                        let cb = self.onFailed
+                        self.teardownPlayer()
+                        cb?()
+                    } else {
+                        self.resumePlaybackIfActive()
+                    }
+                }
+            }
+            statusObs = q.observe(\.currentItem?.status, options: [.initial, .new]) { [weak self] queue, _ in
+                let st = queue.currentItem?.status
+                guard st == .failed || st == .readyToPlay else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.currentURL == url else { return }
+                    if st == .failed {
+                        let cb = self.onFailed
+                        self.teardownPlayer()
+                        cb?()
+                    } else {
+                        self.resumePlaybackIfActive()
+                    }
+                }
+            }
+            readyDisplayObs = playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
+                let ready = layer.isReadyForDisplay
+                Task { @MainActor [weak self] in
+                    guard let self, self.currentURL == url else { return }
+                    if ready {
+                        self.updatePlayerLayerFrame()
+                    }
+                    self.onReadyForDisplay?(ready)
+                }
+            }
+            timeControlObs = q.observe(\.timeControlStatus, options: [.new]) { [weak self] queue, _ in
+                guard queue.timeControlStatus == .paused else { return }
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.currentURL == url,
+                          self.looper?.status == .ready,
+                          self.player?.currentItem?.status == .readyToPlay else { return }
+                    self.resumePlaybackIfActive()
+                }
+            }
+            failObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
+                guard let failedItem = note.object as? AVPlayerItem else { return }
+                let failedID = ObjectIdentifier(failedItem)
+                Task { @MainActor [weak self] in
+                    guard let self, self.currentURL == url else { return }
+                    let matchesCurrent = self.player?.currentItem.map(ObjectIdentifier.init) == failedID
+                    let matchesLooper = self.looper?.loopingPlayerItems.contains(where: { ObjectIdentifier($0) == failedID }) == true
+                    if matchesCurrent || matchesLooper {
+                        let cb = self.onFailed
+                        self.teardownPlayer()
+                        cb?()
+                    }
+                }
+            }
+
+            resumePlaybackIfActive()
 
             sizeTask = Task { [weak self] in
                 guard let track = try? await asset.loadTracks(withMediaType: .video).first,
@@ -2814,21 +2966,36 @@ private struct HeroVideoLoopView: UIViewRepresentable {
         private func teardownPlayer() {
             sizeTask?.cancel()
             sizeTask = nil
+            statusObs?.invalidate()
+            statusObs = nil
+            looperStatusObs?.invalidate()
+            looperStatusObs = nil
+            readyDisplayObs?.invalidate()
+            readyDisplayObs = nil
+            timeControlObs?.invalidate()
+            timeControlObs = nil
+            if let failObserver {
+                NotificationCenter.default.removeObserver(failObserver)
+                self.failObserver = nil
+            }
             naturalSize = .zero
             player?.pause()
             playerLayer.player = nil
             looper = nil
             player = nil
             currentURL = nil
+            onReadyForDisplay?(false)
         }
 
         func teardown() {
+            requestedURL = nil
             teardownPlayer()
             for o in observers { NotificationCenter.default.removeObserver(o) }
             observers.removeAll()
         }
 
         deinit {
+            if let failObserver { NotificationCenter.default.removeObserver(failObserver) }
             for o in observers { NotificationCenter.default.removeObserver(o) }
         }
     }
@@ -2840,6 +3007,8 @@ private struct VideoFramingSurface: View {
     let natural: CGSize
     @Binding var focus: ArtFocus
     let onNaturalSize: (CGSize) -> Void
+    var onReadyForDisplay: ((Bool) -> Void)? = nil
+    var onFailed: (() -> Void)? = nil
     @State private var dragStart: ArtFocus?
     @State private var zoomStart: ArtFocus?
     @State private var size: CGSize = .zero
@@ -2871,7 +3040,13 @@ private struct VideoFramingSurface: View {
     }
 
     private var interactiveLayer: some View {
-        HeroVideoLoopView(url: url, focus: focus, onNaturalSize: onNaturalSize)
+        HeroVideoLoopView(
+            url: url,
+            focus: focus,
+            onNaturalSize: onNaturalSize,
+            onReadyForDisplay: onReadyForDisplay,
+            onFailed: onFailed
+        )
             .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
             .contentShape(Rectangle())
             .gesture(dragGesture)

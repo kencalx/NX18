@@ -25,6 +25,7 @@ enum AlbumMediaFilter: String, CaseIterable, Identifiable {
 
 struct ConsoleAlbumView: View {
     let library: CartridgeLibrary
+    var onHeroVideoChanged: ((String) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -110,10 +111,15 @@ struct ConsoleAlbumView: View {
             else if focusedIndex >= count { focusedIndex = count - 1 }
         }
         .sheet(item: $previewItem) { item in
-            AlbumCaptureDetailSheet(item: item, library: library) { newURL in
-                reloadCaptures()
-                shareURL = newURL
-            }
+            AlbumCaptureDetailSheet(
+                item: item,
+                library: library,
+                onExported: { newURL in
+                    reloadCaptures()
+                    shareURL = newURL
+                },
+                onHeroVideoChanged: onHeroVideoChanged
+            )
         }
         .sheet(isPresented: Binding(
             get: { shareURL != nil },
@@ -353,6 +359,7 @@ private struct AlbumCaptureDetailSheet: View {
     let item: AlbumCaptureItem
     let library: CartridgeLibrary
     let onExported: (URL) -> Void
+    var onHeroVideoChanged: ((String) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @State private var player: AVPlayer?
@@ -526,22 +533,11 @@ private struct AlbumCaptureDetailSheet: View {
 
     private func setAsHeroVideo() {
         let tid = item.titleID.uppercased()
-        let dmDir = library.gamesRootURL.appending(path: "\(tid)/dm", directoryHint: .isDirectory)
-        let dest = dmDir.appending(path: "art_video.mp4")
-        let fm = FileManager.default
+        let gameDir = library.gamesRootURL.appending(path: tid, directoryHint: .isDirectory)
         do {
-            try fm.createDirectory(at: dmDir, withIntermediateDirectories: true)
-            let tmp = dmDir.appending(path: "art_video.\(UUID().uuidString).tmp.mp4")
-            try? fm.removeItem(at: tmp)
-            try fm.copyItem(at: item.url, to: tmp)
-            if fm.fileExists(atPath: dest.path) {
-                _ = try fm.replaceItemAt(dest, withItemAt: tmp)
-            } else {
-                try fm.moveItem(at: tmp, to: dest)
-            }
-            try? fm.removeItem(at: dmDir.appending(path: "art_video.mov"))
-            try? fm.removeItem(at: dmDir.appending(path: "art.mp4"))
+            try VirtualCartDesignStore.importHeroVideo(from: item.url, into: gameDir)
             ConsoleImageCache.invalidate()
+            onHeroVideoChanged?(tid)
             Task { await library.reload(force: true) }
             heroStatus = "Set as Hero Video for \(item.gameName)."
         } catch {

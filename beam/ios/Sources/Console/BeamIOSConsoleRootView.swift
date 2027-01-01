@@ -645,7 +645,9 @@ struct BeamIOSConsoleRootView: View {
         }
         .sheet(isPresented: $showAlbumSheet) {
             NavigationStack {
-                ConsoleAlbumView(library: library)
+                ConsoleAlbumView(library: library) { tid in
+                    deckStore.invalidate(titleID: tid)
+                }
                     .scrollContentBackground(.hidden)
                     .background(GateColor.page.ignoresSafeArea())
                     .toolbar {

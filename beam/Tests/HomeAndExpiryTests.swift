@@ -147,3 +147,56 @@ import Testing
         #expect(lib.expiryBadge(g.id) == nil && !lib.renewDue())
     }
 }
+
+@MainActor @Suite struct HeroVideoTests {
+    @Test func setArtVideoIncrementsRevisionForSameURL() throws {
+        let suite = "org.nx18.beam.test.vid.\(UUID().uuidString.prefix(8).lowercased())"
+        defer { ScratchPrefs.clean(suite) }
+        let folder = FileManager.default.temporaryDirectory.appending(path: "beam-vid-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let lib = Library(settings: BeamSettings(defaults: try #require(UserDefaults(suiteName: suite))), folder: folder, reminders: ListScheduler())
+        let g = LibraryGame(source: URL(fileURLWithPath: "/g/Test"))
+        lib.games = [g]
+        let videoURL = folder.appending(path: "art_video.mp4")
+
+        #expect(lib.artVideoRevision == 0)
+        lib.setArtVideo(videoURL, for: g.id)
+        #expect(lib.artVideoRevision == 1)
+        lib.setArtVideo(videoURL, for: g.id)
+        #expect(lib.artVideoRevision == 2, "replacing at the same path must bump artVideoRevision")
+        lib.setArtVideo(nil, for: g.id)
+        #expect(lib.artVideoRevision == 3)
+    }
+
+    @Test func videoContainerIsLayerHostingAndReportsFailureAndReloads() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appending(path: "beam-vid-bad-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try Data("not a valid mp4".utf8).write(to: tmp)
+
+        let container = HomeHeroVideoView.VideoContainer(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+        defer { container.teardown() }
+
+        let hostLayer = try #require(container.layer)
+        #expect(container.wantsLayer)
+        #expect(hostLayer.sublayers?.contains(container.playerLayer) == true)
+
+        var failures = 0
+        container.configure(url: tmp, revision: 1, focus: .centre, isPaused: false, onNaturalSize: nil) {
+            failures += 1
+        }
+        let deadline1 = Date().addingTimeInterval(5)
+        while failures < 1 && Date() < deadline1 {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(failures == 1, "invalid video must invoke onFailed")
+
+        container.configure(url: tmp, revision: 2, focus: .centre, isPaused: false, onNaturalSize: nil) {
+            failures += 1
+        }
+        let deadline2 = Date().addingTimeInterval(5)
+        while failures < 2 && Date() < deadline2 {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(failures == 2, "bumping revision for the same URL must reload and retry")
+    }
+}

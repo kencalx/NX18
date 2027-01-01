@@ -259,6 +259,7 @@ extension Library {
         games[i].artVideo = url
         games[i].artFocus = nil
         games[i].artFocusStale = true
+        artVideoRevision &+= 1
         save()
     }
 
