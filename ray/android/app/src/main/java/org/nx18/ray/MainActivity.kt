@@ -789,13 +789,13 @@ fun RayRootScreen(
                 consoleShell()
             }
         }
-        if (swapDualScreens) wrappedShell() else heroShowcase()
+        if (swapDualScreens) heroShowcase() else wrappedShell()
         RaySecondaryPresentationHost(
             activity = activity,
             display = secondaryDisplay,
             blackout = false
         ) {
-            if (swapDualScreens) heroShowcase() else wrappedShell()
+            if (swapDualScreens) wrappedShell() else heroShowcase()
         }
     } else {
         consoleShell()
@@ -3039,7 +3039,7 @@ private fun SettingsScreen(
             GlassCard {
                 SectionHeader(
                     title = "Dual-Screen Handheld (AYN Thor)",
-                    subtitle = "Projects a 3DS-style hero showcase and 5-tab in-game Companion Deck onto a second display.",
+                    subtitle = "Shows the Companion library on top and a hero showcase on the bottom screen, switching to stream + 5-tab Companion Deck during gameplay.",
                     trailing = {
                         StatusPill(
                             label = if (secondaryDisplayConnected) "2nd Display Ready" else "Single Display",

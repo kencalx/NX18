@@ -348,11 +348,13 @@ fun DualScreenHeroShowcase(
         }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(BgTwilightBottom)
     ) {
+        val compact = maxWidth < 600.dp
+
         if (coverArt != null) {
             Image(
                 bitmap = coverArt!!,
@@ -396,49 +398,54 @@ fun DualScreenHeroShowcase(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
-                .padding(horizontal = 24.dp, vertical = 18.dp),
+                .padding(
+                    horizontal = if (compact) 14.dp else 24.dp,
+                    vertical = if (compact) 12.dp else 18.dp
+                ),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 10.dp)
         ) {
             Image(
                 painter = painterResource(id = R.drawable.ic_ray_emblem),
                 contentDescription = "NX18 Ray",
                 contentScale = ContentScale.Fit,
-                modifier = Modifier.size(34.dp)
+                modifier = Modifier.size(if (compact) 26.dp else 34.dp)
             )
-            Image(
-                painter = painterResource(id = R.drawable.ic_ray_title_logo),
-                contentDescription = "NX18 Ray",
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.height(34.dp)
-            )
+            if (!compact) {
+                Image(
+                    painter = painterResource(id = R.drawable.ic_ray_title_logo),
+                    contentDescription = "NX18 Ray",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.height(34.dp)
+                )
+            }
             StatusPill(
                 label = if (state.paired) {
                     if (state.usingRemote) "${state.macName} · WAN" else "${state.macName} · LAN"
                 } else {
                     "Not Paired"
                 },
-                accent = if (state.paired) (if (state.usingRemote) RayCoral else RayEmerald) else RayAmber
+                accent = if (state.paired) (if (state.usingRemote) RayCoral else RayEmerald) else RayAmber,
+                modifier = Modifier.weight(1f, fill = false)
             )
             Spacer(Modifier.weight(1f))
-            StatusPill(label = "HW $hwCodec", accent = RayCyan)
+            if (!compact) {
+                StatusPill(label = "HW $hwCodec", accent = RayCyan)
+            }
             DeckChip(label = "⇄ Swap", active = false, onClick = onSwapScreens)
             DeckChip(label = "1-Screen", active = false, onClick = onDisableDualScreen)
         }
 
         // Center / Lower Showcase
         if (game != null && state.paired) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .align(Alignment.BottomStart)
-                    .padding(horizontal = 32.dp, vertical = 28.dp),
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
+            val hdrTag = if (state.hdrActive) "HDR10" else "SDR"
+            if (compact) {
                 Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.BottomStart)
+                        .padding(horizontal = 16.dp, vertical = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     val logo = gameLogo
                     if (logo != null) {
@@ -448,14 +455,14 @@ fun DualScreenHeroShowcase(
                             contentScale = ContentScale.Fit,
                             alignment = Alignment.CenterStart,
                             modifier = Modifier
-                                .heightIn(min = 56.dp, max = 128.dp)
-                                .widthIn(max = 460.dp)
+                                .heightIn(min = 40.dp, max = 82.dp)
+                                .widthIn(max = 320.dp)
                         )
                     } else {
                         Text(
                             text = title,
                             color = TextPrimary,
-                            fontSize = 36.sp,
+                            fontSize = 24.sp,
                             fontWeight = FontWeight.ExtraBold,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
@@ -464,7 +471,7 @@ fun DualScreenHeroShowcase(
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         if (version.isNotEmpty()) {
                             StatusPill(label = version, accent = RayCyan, showDot = false)
@@ -472,39 +479,117 @@ fun DualScreenHeroShowcase(
                         if (titleId.isNotEmpty()) {
                             StatusPill(label = titleId, accent = TextSecondary, showDot = false)
                         }
-                        val hdrTag = if (state.hdrActive) "HDR10" else "SDR"
                         StatusPill(
-                            label = "${state.resHeight}p${state.fps} · ${state.codecLabel} · ${state.bitrateKbps / 1000} Mbps · $hdrTag",
+                            label = "${state.resHeight}p${state.fps} · ${state.bitrateKbps / 1000}M · $hdrTag",
                             accent = if (state.hdrActive) RayCoral else RayEmerald,
                             showDot = false
                         )
                     }
 
-                    Text(
-                        text = "◀ ▶ Browse Library   ·   A / Start  Launch Stream",
-                        color = TextSecondary.copy(alpha = 0.88f),
-                        fontSize = 13.sp,
-                        fontFamily = FontFamily.Monospace
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "◀ ▶ Browse · A / Start",
+                            color = TextSecondary.copy(alpha = 0.88f),
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        RayPrimaryButton(
+                            text = if (state.busy) "Starting…" else "Play Stream",
+                            enabled = !state.busy,
+                            accent = RayCyan,
+                            onClick = { state.launchHighlighted() },
+                            modifier = Modifier
+                                .width(142.dp)
+                                .height(44.dp)
+                        )
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.BottomStart)
+                        .padding(horizontal = 32.dp, vertical = 28.dp),
+                    verticalAlignment = Alignment.Bottom,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        val logo = gameLogo
+                        if (logo != null) {
+                            Image(
+                                bitmap = logo,
+                                contentDescription = title,
+                                contentScale = ContentScale.Fit,
+                                alignment = Alignment.CenterStart,
+                                modifier = Modifier
+                                    .heightIn(min = 56.dp, max = 128.dp)
+                                    .widthIn(max = 460.dp)
+                            )
+                        } else {
+                            Text(
+                                text = title,
+                                color = TextPrimary,
+                                fontSize = 36.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (version.isNotEmpty()) {
+                                StatusPill(label = version, accent = RayCyan, showDot = false)
+                            }
+                            if (titleId.isNotEmpty()) {
+                                StatusPill(label = titleId, accent = TextSecondary, showDot = false)
+                            }
+                            StatusPill(
+                                label = "${state.resHeight}p${state.fps} · ${state.codecLabel} · ${state.bitrateKbps / 1000} Mbps · $hdrTag",
+                                accent = if (state.hdrActive) RayCoral else RayEmerald,
+                                showDot = false
+                            )
+                        }
+
+                        Text(
+                            text = "◀ ▶ Browse Library   ·   A / Start  Launch Stream",
+                            color = TextSecondary.copy(alpha = 0.88f),
+                            fontSize = 13.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+
+                    Spacer(Modifier.width(20.dp))
+
+                    RayPrimaryButton(
+                        text = if (state.busy) "Starting…" else "Play Stream",
+                        enabled = !state.busy,
+                        accent = RayCyan,
+                        onClick = { state.launchHighlighted() },
+                        modifier = Modifier
+                            .width(172.dp)
+                            .height(50.dp)
                     )
                 }
-
-                Spacer(Modifier.width(20.dp))
-
-                RayPrimaryButton(
-                    text = if (state.busy) "Starting…" else "Play Stream",
-                    enabled = !state.busy,
-                    accent = RayCyan,
-                    onClick = { state.launchHighlighted() },
-                    modifier = Modifier
-                        .width(172.dp)
-                        .height(50.dp)
-                )
             }
         } else {
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .padding(horizontal = 40.dp),
+                    .padding(horizontal = if (compact) 24.dp else 40.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -512,23 +597,23 @@ fun DualScreenHeroShowcase(
                     painter = painterResource(id = R.drawable.ic_ray_emblem),
                     contentDescription = null,
                     alpha = 0.55f,
-                    modifier = Modifier.size(92.dp)
+                    modifier = Modifier.size(if (compact) 72.dp else 92.dp)
                 )
                 Text(
                     text = if (!state.paired) "Dual-Screen Console Ready" else "No Streamable Games Yet",
                     color = TextPrimary,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 26.sp,
+                    fontSize = if (compact) 22.sp else 26.sp,
                     textAlign = TextAlign.Center
                 )
                 Text(
                     text = if (!state.paired) {
-                        "Pair with your Mac NX 18 Beam or join a GameShare party on the bottom touchscreen to light up the 1080p hero display."
+                        "Pair with your Mac NX 18 Beam or join a GameShare party on the main screen to preview your library here."
                     } else {
-                        "Refresh your Mac library on the bottom screen once your Virtual Carts are indexed."
+                        "Refresh your Mac library on the main screen once your Virtual Carts are indexed."
                     },
                     color = TextMuted,
-                    fontSize = 14.sp,
+                    fontSize = if (compact) 13.sp else 14.sp,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.widthIn(max = 540.dp)
                 )
@@ -1678,7 +1763,8 @@ private fun DeckChip(
             color = if (active) accent else TextSecondary,
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
-            maxLines = 1
+            maxLines = 1,
+            softWrap = false
         )
     }
 }

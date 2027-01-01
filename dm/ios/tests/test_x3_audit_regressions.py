@@ -331,6 +331,20 @@ class X3AuditRegressions(unittest.TestCase):
             self.assertIn('icon.png', got2)
             self.assertTrue(got2['icon.png'].is_file())
 
+    def test_android_ray_dual_screen_home_default_keeps_gameplay_unchanged(self):
+        main_kt = read('ray/android/app/src/main/java/org/nx18/ray/MainActivity.kt')
+        # Gameplay routing must stay stream-on-primary / deck-on-secondary by default.
+        self.assertIn('if (swapDualScreens) deckContent() else streamContent()', main_kt)
+        self.assertIn('if (swapDualScreens) streamContent() else deckContent()', main_kt)
+        # Home routing defaults to Companion library on primary (top) / hero showcase on secondary (bottom).
+        self.assertIn('if (swapDualScreens) heroShowcase() else wrappedShell()', main_kt)
+        self.assertIn('if (swapDualScreens) wrappedShell() else heroShowcase()', main_kt)
+
+        dual_kt = read('ray/android/app/src/main/java/org/nx18/ray/RayDualScreen.kt')
+        hero = body(dual_kt, 'fun DualScreenHeroShowcase(')
+        self.assertIn('BoxWithConstraints(', hero)
+        self.assertIn('val compact = maxWidth < 600.dp', hero)
+
 
 if __name__ == '__main__':
     unittest.main()
