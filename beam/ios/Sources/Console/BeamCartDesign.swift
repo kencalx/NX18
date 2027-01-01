@@ -566,8 +566,14 @@ extension Color {
     func toCartHex() -> String {
         let ui = UIColor(self)
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        guard ui.getRed(&r, green: &g, blue: &b, alpha: &a) else {
-            return "#2B2D32"
+        if !ui.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            if let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+               let converted = ui.cgColor.converted(to: srgb, intent: .defaultIntent, options: nil),
+               let comps = converted.components, comps.count >= 3 {
+                r = comps[0]; g = comps[1]; b = comps[2]
+            } else {
+                return "#2B2D32"
+            }
         }
         let ri = Int((min(max(r, 0), 1) * 255.0).rounded())
         let gi = Int((min(max(g, 0), 1) * 255.0).rounded())
@@ -931,8 +937,26 @@ struct VirtualCartCardView: View {
                 }
                 .id("\(bannerURL.path)-\(revision)")
             } else if design.bannerStyle == .nx18 {
+                let uiBanner = UIColor(
+                    cartHex: design.bannerColorHex,
+                    fallback: UIColor(red: 0.90, green: 0.0, blue: 0.07, alpha: 1.0)
+                )
+                let topColor: Color = {
+                    var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+                    if uiBanner.getHue(&h, saturation: &s, brightness: &b, alpha: &a) {
+                        return Color(uiColor: UIColor(hue: h, saturation: s, brightness: min(max(b + 0.04, 0.02), 1.0), alpha: a))
+                    }
+                    return bColor
+                }()
+                let bottomColor: Color = {
+                    var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+                    if uiBanner.getHue(&h, saturation: &s, brightness: &b, alpha: &a) {
+                        return Color(uiColor: UIColor(hue: h, saturation: s, brightness: min(max(b - 0.10, 0.02), 1.0), alpha: a))
+                    }
+                    return bColor
+                }()
                 LinearGradient(
-                    colors: [Color(red: 0.10, green: 0.11, blue: 0.15), Color(red: 0.05, green: 0.06, blue: 0.09)],
+                    colors: [topColor, bottomColor],
                     startPoint: .top,
                     endPoint: .bottom
                 )
@@ -985,6 +1009,7 @@ struct VirtualCartCardView: View {
                 }
             case .nx18:
                 NX18Mark(height: max(8, height * 0.46), light: false)
+                    .shadow(color: .black.opacity(0.42), radius: 2, y: 1)
             case .minimal:
                 if !design.customBannerText.trimmingCharacters(in: .whitespaces).isEmpty {
                     Text(design.customBannerText)

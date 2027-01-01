@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import NX_18_Beam
@@ -652,5 +653,37 @@ import Testing
         #expect(ev.rateBps == 209_715_200)
         #expect(ev.blocks == 42)
         #expect(ev.dedupSavedBytes == 16_777_216)
+    }
+
+    @Test @MainActor func bannerColorAppliesAcrossAllBannerStylesIncludingNX18() throws {
+        let game = LibraryGame(source: URL(fileURLWithPath: "/tmp/BannerColorTest.nx"))
+
+        func sampleBannerPixel(style: CartBannerStyle, hex: String) throws -> (r: CGFloat, g: CGFloat, b: CGFloat) {
+            var design = VirtualCartDesign.defaultDesign(titleID: "010015100B514000", isSwitch2: false)
+            design.bannerStyle = style
+            design.bannerColorHex = hex
+            let img = try #require(MacVirtualCartDesignStore.renderLabelTexture(
+                game: game,
+                design: design,
+                size: CGSize(width: 240, height: 340)
+            ))
+            let cg = try #require(img.cgImage(forProposedRect: nil, context: nil, hints: nil))
+            let rep = NSBitmapImageRep(cgImage: cg)
+            // Sample near top-left of the banner area, well away from the centered NX 18 / Switch mark.
+            let color = try #require(rep.colorAt(x: 24, y: 24)?.usingColorSpace(.sRGB))
+            return (color.redComponent, color.greenComponent, color.blueComponent)
+        }
+
+        let nx18Red = try sampleBannerPixel(style: .nx18, hex: "#E60012")
+        #expect(nx18Red.r > 0.70 && nx18Red.b < 0.25)
+
+        let nx18Cobalt = try sampleBannerPixel(style: .nx18, hex: "#2858B8")
+        #expect(nx18Cobalt.b > 0.50 && nx18Cobalt.r < 0.30)
+
+        let nx18Obsidian = try sampleBannerPixel(style: .nx18, hex: "#15171E")
+        #expect(nx18Obsidian.r < 0.22 && nx18Obsidian.g < 0.22 && nx18Obsidian.b < 0.25)
+
+        let sw2Emerald = try sampleBannerPixel(style: .switch2, hex: "#1D8F63")
+        #expect(sw2Emerald.g > 0.45 && sw2Emerald.r < 0.25)
     }
 }

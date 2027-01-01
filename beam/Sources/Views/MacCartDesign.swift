@@ -630,8 +630,24 @@ struct MacVirtualCartCardView: View {
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fill)
             } else if design.bannerStyle == .nx18 {
+                let nsBanner = NSColor(
+                    cartHex: design.bannerColorHex,
+                    fallback: NSColor(srgbRed: 0.90, green: 0.0, blue: 0.07, alpha: 1.0)
+                )
+                let topColor: Color = {
+                    guard let rgb = nsBanner.usingColorSpace(.sRGB) else { return bColor }
+                    var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+                    rgb.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+                    return Color(nsColor: NSColor(hue: h, saturation: s, brightness: min(max(b + 0.04, 0.02), 1.0), alpha: a))
+                }()
+                let bottomColor: Color = {
+                    guard let rgb = nsBanner.usingColorSpace(.sRGB) else { return bColor }
+                    var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+                    rgb.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+                    return Color(nsColor: NSColor(hue: h, saturation: s, brightness: min(max(b - 0.10, 0.02), 1.0), alpha: a))
+                }()
                 LinearGradient(
-                    colors: [Color(red: 0.10, green: 0.11, blue: 0.15), Color(red: 0.05, green: 0.06, blue: 0.09)],
+                    colors: [topColor, bottomColor],
                     startPoint: .top,
                     endPoint: .bottom
                 )
@@ -684,6 +700,7 @@ struct MacVirtualCartCardView: View {
                 }
             case .nx18:
                 NX18Mark(height: max(8, height * 0.46), light: false)
+                    .shadow(color: .black.opacity(0.42), radius: 2, y: 1)
             case .minimal:
                 if !design.customBannerText.trimmingCharacters(in: .whitespaces).isEmpty {
                     Text(design.customBannerText)
