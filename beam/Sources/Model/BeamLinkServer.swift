@@ -72,9 +72,17 @@ enum BeamLinkHTTP {
         case unsatisfiable
     }
 
+    struct OutgoingTransferMeta: Sendable, Equatable {
+        let titleID: String?
+        let gameTitle: String
+        let peerLabel: String
+        let kindLabel: String
+        let totalFileBytes: Int64
+    }
+
     enum RouteResult: Sendable {
         case data(Data)
-        case file(url: URL, head: Data, offset: Int64, length: Int64, cleanupURL: URL? = nil)
+        case file(url: URL, head: Data, offset: Int64, length: Int64, cleanupURL: URL? = nil, transferMeta: OutgoingTransferMeta? = nil)
         case streamTunnel(udpPort: UInt16, sessionID: String)
     }
 
@@ -728,11 +736,31 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         let ok: Bool?
     }
 
+    struct OutgoingBeamTransfer: Identifiable, Sendable, Equatable {
+        let id: UUID
+        let key: String
+        let titleID: String?
+        let gameTitle: String
+        let peerLabel: String
+        let kindLabel: String
+        var sentBytes: Int64
+        let totalBytes: Int64
+        var bytesPerSecond: Double
+        var etaSeconds: TimeInterval?
+        let startedAt: Date
+
+        var fraction: Double {
+            guard totalBytes > 0 else { return 0 }
+            return min(max(Double(sentBytes) / Double(totalBytes), 0), 1)
+        }
+    }
+
     var isRunning = false
     var port: UInt16 = 0
     var pairingCode: String
     var localAddresses: [String] = []
     var pairedDevices: [PairedDevice] = []
+    var activeOutgoingTransfers: [OutgoingBeamTransfer] = []
     var lastError: String?
     var serviceName: String
 
@@ -1072,8 +1100,67 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         listenFD = -1
         stopActiveStream()
         socketPool.shutdownAll()
+        activeOutgoingTransfers = []
         isRunning = false
         port = 0
+    }
+
+    /// Reuses or mints a pre-authorized paired-device token and captures current LAN/Remote endpoints
+    /// so a Mac-installed or exported `NX 18 Beam` iOS app pairs automatically on first boot.
+    func issuePreauthorizedPairing(
+        deviceLabel: String,
+        library: Library,
+        settings: BeamSettings
+    ) -> PreauthorizedBeamPairing {
+        if !isRunning && (!settings.hasExplicitBeamSyncPreference || settings.beamSyncEnabled) {
+            settings.beamSyncEnabled = true
+            start(library: library)
+        }
+        let trimmed = deviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanName = trimmed.isEmpty ? "iOS Beam" : String(trimmed.prefix(48))
+        let now = Date.now
+        let token: String
+        if let idx = pairedDevices.firstIndex(where: { $0.name.caseInsensitiveCompare(cleanName) == .orderedSame }) {
+            pairedDevices[idx].lastSeen = now
+            token = pairedDevices[idx].token
+        } else {
+            token = Self.generateBearerToken()
+            let device = PairedDevice(id: UUID(), name: cleanName, token: token, pairedAt: now, lastSeen: now)
+            pairedDevices.append(device)
+        }
+        authSnapshot.update(from: pairedDevices)
+        tokenStore.save(pairedDevices)
+
+        let effectivePort: UInt16 = port > 0 ? port : 41818
+        var descriptor = BeamLinkRemoteCoordinator.shared.currentDescriptor()
+        let addresses = localAddresses.isEmpty ? Self.enumerateLocalIPv4Addresses() : localAddresses
+        let lanEndpoints = addresses.map { "\($0):\(effectivePort)" }
+        if !lanEndpoints.isEmpty {
+            descriptor.lanEndpoints = lanEndpoints
+        }
+        descriptor.localPort = effectivePort
+        descriptor.macName = serviceName
+        let preferredBaseURL = addresses.first.map { "http://\($0):\(effectivePort)" }
+
+        return PreauthorizedBeamPairing(
+            token: token,
+            macName: serviceName,
+            preferredBaseURL: preferredBaseURL,
+            cloudSecret: descriptor.cloudSecret,
+            descriptor: descriptor.strippedForSharedFile()
+        )
+    }
+
+    func upsertOutgoingTransfer(_ transfer: OutgoingBeamTransfer) {
+        if let idx = activeOutgoingTransfers.firstIndex(where: { $0.key == transfer.key }) {
+            activeOutgoingTransfers[idx] = transfer
+        } else {
+            activeOutgoingTransfers.append(transfer)
+        }
+    }
+
+    func finishOutgoingTransfer(id: UUID, key: String) {
+        activeOutgoingTransfers.removeAll { $0.id == id || $0.key == key }
     }
 
     private func registerBonjourService(port: UInt16) {
@@ -1490,7 +1577,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         switch result {
         case .data(let payload):
             writeAll(fd: fd, data: payload)
-        case .file(let url, let head, let offset, let length, let cleanupURL):
+        case .file(let url, let head, let offset, let length, let cleanupURL, let transferMeta):
             defer {
                 if let cleanupURL {
                     try? FileManager.default.removeItem(at: cleanupURL)
@@ -1507,6 +1594,42 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             }
             defer { Darwin.close(fileFD) }
             guard writeAll(fd: fd, data: head) else { return }
+
+            let transferID = UUID()
+            let transferKey = transferMeta.map {
+                "\($0.peerLabel)|\($0.titleID ?? url.lastPathComponent)|\($0.kindLabel)"
+            }
+            let startedAt = Date.now
+            let clock = ContinuousClock()
+            var lastPublish = clock.now
+            var lastSampleBytes: Int64 = max(Int64(0), offset)
+            var smoothedBPS: Double = 0
+
+            if let meta = transferMeta, let key = transferKey {
+                let initial = OutgoingBeamTransfer(
+                    id: transferID,
+                    key: key,
+                    titleID: meta.titleID,
+                    gameTitle: meta.gameTitle,
+                    peerLabel: meta.peerLabel,
+                    kindLabel: meta.kindLabel,
+                    sentBytes: max(Int64(0), offset),
+                    totalBytes: max(meta.totalFileBytes, offset + length),
+                    bytesPerSecond: 0,
+                    etaSeconds: nil,
+                    startedAt: startedAt
+                )
+                Task { @MainActor in
+                    BeamLinkServer.shared.upsertOutgoingTransfer(initial)
+                }
+            }
+            defer {
+                if let key = transferKey {
+                    Task { @MainActor in
+                        BeamLinkServer.shared.finishOutgoingTransfer(id: transferID, key: key)
+                    }
+                }
+            }
 
             let chunkLimit = 1_048_576
             var buf = [UInt8](repeating: 0, count: chunkLimit)
@@ -1530,6 +1653,42 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
                 guard sentOK else { break }
                 fileOffset += Int64(got)
                 remaining -= Int64(got)
+
+                if let meta = transferMeta, let key = transferKey {
+                    let now = clock.now
+                    let dt = lastPublish.duration(to: now)
+                    let dtSec = Double(dt.components.seconds) + Double(dt.components.attoseconds) / 1e18
+                    if dtSec >= 0.12 || remaining == 0 {
+                        let deltaBytes = max(Int64(0), fileOffset - lastSampleBytes)
+                        if dtSec > 0.01 {
+                            let inst = Double(deltaBytes) / dtSec
+                            smoothedBPS = smoothedBPS > 0 ? (0.35 * inst + 0.65 * smoothedBPS) : inst
+                        }
+                        lastPublish = now
+                        lastSampleBytes = fileOffset
+                        let totalBytes = max(meta.totalFileBytes, fileOffset)
+                        let leftBytes = max(Int64(0), totalBytes - fileOffset)
+                        let eta: TimeInterval? = (smoothedBPS >= 1024 && leftBytes > 0)
+                            ? (Double(leftBytes) / smoothedBPS)
+                            : (leftBytes == 0 ? 0 : nil)
+                        let snapshot = OutgoingBeamTransfer(
+                            id: transferID,
+                            key: key,
+                            titleID: meta.titleID,
+                            gameTitle: meta.gameTitle,
+                            peerLabel: meta.peerLabel,
+                            kindLabel: meta.kindLabel,
+                            sentBytes: fileOffset,
+                            totalBytes: totalBytes,
+                            bytesPerSecond: smoothedBPS,
+                            etaSeconds: eta,
+                            startedAt: startedAt
+                        )
+                        Task { @MainActor in
+                            BeamLinkServer.shared.upsertOutgoingTransfer(snapshot)
+                        }
+                    }
+                }
             }
         case .streamTunnel(let udpPort, let sessionID):
             runStreamTunnel(tcpFD: fd, udpPort: udpPort, sessionID: sessionID)
@@ -1979,7 +2138,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         switch result {
         case .data(let d):
             return d
-        case .file(let url, let head, let offset, let length, let cleanupURL):
+        case .file(let url, let head, let offset, let length, let cleanupURL, _):
             defer {
                 if let cleanupURL {
                     try? FileManager.default.removeItem(at: cleanupURL)
@@ -4198,12 +4357,19 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             let label = mode == "cartridge" ? "Cartridge archive" : "Built IPA"
             return .data(BeamLinkHTTP.errorResponse(status: 404, message: "\(label) not found for \(game.title)"))
         }
+        let peerName = peerLabel(for: request)
         return streamFileResponse(
             url: fileURL,
             contentType: contentType,
             downloadFilename: Self.sanitizeDownloadFilename(fileURL.lastPathComponent, fallback: "download"),
             request: request,
-            missingMessage: "\(mode == "cartridge" ? "Cartridge archive" : "Built IPA") not found for \(game.title)"
+            missingMessage: "\(mode == "cartridge" ? "Cartridge archive" : "Built IPA") not found for \(game.title)",
+            transferInfo: (
+                titleID: game.identity?.titleId.uppercased(),
+                gameTitle: game.title,
+                peerLabel: peerName,
+                kindLabel: mode == "cartridge" ? "Beaming Cartridge" : "Beaming IPA"
+            )
         )
     }
 
@@ -4235,13 +4401,32 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         if !safeName.lowercased().hasSuffix(".nx") {
             safeName += ".nx"
         }
+        let peerName = peerLabel(for: request)
         return streamFileResponse(
             url: nxURL,
             contentType: "application/octet-stream",
             downloadFilename: safeName,
             request: request,
-            missingMessage: "Virtual Cart (.nx) not found for \(game.title)"
+            missingMessage: "Virtual Cart (.nx) not found for \(game.title)",
+            transferInfo: (
+                titleID: game.identity?.titleId.uppercased(),
+                gameTitle: game.title,
+                peerLabel: peerName,
+                kindLabel: "Beaming Virtual Cart"
+            )
         )
+    }
+
+    private func peerLabel(for request: BeamLinkHTTP.Request) -> String {
+        if let tok = request.bearerToken,
+           let matched = pairedDevices.first(where: { Self.constantTimeEqual($0.token, tok) }),
+           !matched.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return matched.name
+        }
+        if let addr = request.peerAddress, !addr.isEmpty, addr != "127.0.0.1", addr != "::1" {
+            return addr
+        }
+        return "iOS Device"
     }
 
     private nonisolated static func sanitizeDownloadFilename(_ raw: String, fallback: String) -> String {
@@ -4260,7 +4445,8 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         contentType: String,
         downloadFilename safeName: String,
         request: BeamLinkHTTP.Request,
-        missingMessage: String
+        missingMessage: String,
+        transferInfo: (titleID: String?, gameTitle: String, peerLabel: String, kindLabel: String)? = nil
     ) -> BeamLinkHTTP.RouteResult {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
               let sizeNum = attrs[.size] as? NSNumber else {
@@ -4278,6 +4464,17 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
             rangeHeader = request.headers["range"]
         }
         let rangeResult = BeamLinkHTTP.parseByteRange(rangeHeader, totalLength: totalLength)
+        let transferMeta: BeamLinkHTTP.OutgoingTransferMeta? = (!isHead && totalLength >= 262_144)
+            ? transferInfo.map {
+                BeamLinkHTTP.OutgoingTransferMeta(
+                    titleID: $0.titleID,
+                    gameTitle: $0.gameTitle,
+                    peerLabel: $0.peerLabel,
+                    kindLabel: $0.kindLabel,
+                    totalFileBytes: totalLength
+                )
+            }
+            : nil
 
         switch rangeResult {
         case .full:
@@ -4291,7 +4488,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
                 ],
                 contentLength: totalLength
             )
-            return .file(url: fileURL, head: head, offset: 0, length: isHead ? 0 : totalLength)
+            return .file(url: fileURL, head: head, offset: 0, length: isHead ? 0 : totalLength, transferMeta: transferMeta)
         case .partial(let range):
             let head = BeamLinkHTTP.responseHead(
                 status: 206,
@@ -4304,7 +4501,7 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
                 ],
                 contentLength: range.length
             )
-            return .file(url: fileURL, head: head, offset: range.lowerBound, length: isHead ? 0 : range.length)
+            return .file(url: fileURL, head: head, offset: range.lowerBound, length: isHead ? 0 : range.length, transferMeta: transferMeta)
         case .unsatisfiable:
             return .data(BeamLinkHTTP.response(
                 status: 416,

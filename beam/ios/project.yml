@@ -47,6 +47,9 @@ targets:
       - path: Resources/WidgetSeed
         type: folder
         buildPhase: resources
+      - path: Resources/NX18UserSeed
+        type: folder
+        buildPhase: resources
       - path: Resources/OfflineShaders
         type: folder
         buildPhase: resources

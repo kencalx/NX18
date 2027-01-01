@@ -339,6 +339,16 @@ final class BeamLinkClient {
         } else if !connectedBaseURLString.isEmpty && !Self.isValidBaseURL(connectedBaseURLString) {
             connectedBaseURLString = ""
             UserDefaults.standard.removeObject(forKey: Self.baseURLDefaultsKey)
+        } else if connectedBaseURLString.isEmpty && isSyncEnabled && authToken != nil {
+            if let restoredURL = restorePersistedRemoteProxy() {
+                connectedBaseURLString = restoredURL
+            } else if let data = UserDefaults.standard.data(forKey: Self.remoteHostDefaultsKey),
+                      let desc = try? JSONDecoder().decode(BeamLinkRemoteHostDescriptor.self, from: data),
+                      let firstLAN = desc.lanEndpoints.first,
+                      Self.isValidBaseURL("http://\(firstLAN)") {
+                connectedBaseURLString = "http://\(firstLAN)"
+                UserDefaults.standard.set(connectedBaseURLString, forKey: Self.baseURLDefaultsKey)
+            }
         }
         isPaired = authToken != nil && Self.isValidBaseURL(connectedBaseURLString)
     }

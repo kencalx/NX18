@@ -105,6 +105,8 @@ struct ConsoleSettingsView: View {
     @State private var signingEnv = SigningEnvironment.shared
     @State private var discordImporting: Bool = false
     @State private var discordNote: String?
+    @State private var profileImportNote: String?
+    @State private var profileImportFailed: Bool = false
     @State private var offloadTargetGame: ConsoleGameItem?
     @State private var storageActionNote: String?
     @State private var showDiagnosticsForGame: ConsoleGameItem?
@@ -727,6 +729,29 @@ struct ConsoleSettingsView: View {
                 }
             }
 
+            if let mismatchBanner = signingEnv.bundleIdentityStatus.mismatchBannerText {
+                HStack(alignment: .top, spacing: 9) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(IOSWidgetTheme.coral)
+                        .padding(.top, 1)
+                    Text(mismatchBanner)
+                        .nxFont(.caption, weight: .medium)
+                        .foregroundStyle(GateColor.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(IOSWidgetTheme.coral.opacity(0.14))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(IOSWidgetTheme.coral.opacity(0.45), lineWidth: 1)
+                )
+            }
+
             HStack(spacing: 10) {
                 Button {
                     profileFlow.chooseFolder(pad: false)
@@ -756,6 +781,42 @@ struct ConsoleSettingsView: View {
                     }
                     .nxFont(.caption, weight: .semibold)
                 }
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    presentProfileFilesPicker()
+                } label: {
+                    if signingEnv.bundleIdentityStatus.isMismatch {
+                        Label("Import Profile Files…", systemImage: "doc.badge.arrow.up")
+                            .nxFont(.caption, weight: .bold)
+                            .foregroundStyle(GateColor.ink)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Capsule().fill(GateColor.chosen))
+                    } else {
+                        Label("Import Profile Files…", systemImage: "doc.badge.arrow.up")
+                            .nxFont(.caption, weight: .semibold)
+                            .foregroundStyle(GateColor.text)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 7)
+                            .background(Capsule().fill(GateColor.well))
+                            .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
+                    }
+                }
+                .buttonStyle(NX18PressStyle())
+            }
+
+            Text("Fallback for single-App-ID signers: select name.txt, picture.jpg, or appearance.txt from your NX 18/Profile folder.")
+                .nxFont(.caption2)
+                .foregroundStyle(GateColor.muted)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let importNote = profileImportNote {
+                Text(importNote)
+                    .nxFont(.caption)
+                    .foregroundStyle(profileImportFailed ? IOSWidgetTheme.coral : GateColor.line)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if let busy = profileFlow.busy {
@@ -909,6 +970,23 @@ struct ConsoleSettingsView: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(packaging.isBusy)
+
+                            if packaging.isBusy, let frac = packaging.progressFraction {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ProgressView(value: min(max(frac, 0), 1))
+                                        .tint(.orange)
+                                    HStack {
+                                        Text(packaging.progressStepText ?? packaging.statusText ?? "Packing Beam IPA…")
+                                            .nxFont(.caption2)
+                                            .foregroundStyle(GateColor.muted)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text("\(Int((frac * 100).rounded()))%")
+                                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1550,6 +1628,11 @@ struct ConsoleSettingsView: View {
             diagRow("App Version", value: "NX 18 Beam \(appVersion) (iOS)")
             diagRow("Signing Route", value: route.label)
             diagRow("Host App Team", value: hostTeamLabel)
+            diagRow(
+                "Bundle ID Match",
+                value: signingEnv.bundleIdentityStatus.shortSummary,
+                accent: signingEnv.bundleIdentityStatus.isMismatch ? IOSWidgetTheme.coral : nil
+            )
             diagRow("Core Engine", value: packaging.coreVersion)
             diagRow("Dynamic Host Linked", value: beam_ios_has_real_host() != 0 ? "Yes" : "Preview (Weak Bridge)")
             diagRow("Cartridge Schema", value: "v\(NX18_CARTRIDGE_SCHEMA)")
@@ -1652,6 +1735,60 @@ struct ConsoleSettingsView: View {
     }
 
     // MARK: - Helpers
+
+    private func presentProfileFilesPicker() {
+        NX18IOSDocumentPicker.presentFiles(
+            contentTypes: [.item, .data, .content],
+            allowsMultipleSelection: true,
+            asCopy: true
+        ) { urls in
+            handleProfileFilesImport(urls)
+        }
+    }
+
+    private func handleProfileFilesImport(_ urls: [URL]) {
+        defer {
+            for url in urls {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        var imported: [String] = []
+        let imageExts: Set<String> = ["jpg", "jpeg", "png", "heic", "webp"]
+        for url in urls {
+            let name = url.lastPathComponent.lowercased()
+            let ext = url.pathExtension.lowercased()
+            if name == "name.txt" {
+                if let raw = try? String(contentsOf: url, encoding: .utf8),
+                   let firstLine = raw.components(separatedBy: .newlines).first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }),
+                   let cleaned = NX18ProfileName.clean(firstLine),
+                   profile.setName(cleaned) {
+                    imported.append("name")
+                }
+            } else if name == "appearance.txt" {
+                if let raw = try? String(contentsOf: url, encoding: .utf8) {
+                    let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if let look = NX18Appearance(rawValue: key) {
+                        appearance = look
+                        NX18Appearance.current = look
+                        imported.append("appearance")
+                    }
+                }
+            } else if name == "picture.jpg" || name == "picture.jpeg" || name == "picture.png" || imageExts.contains(ext) {
+                if let cg = NX18ProfilePicture.thumbnail(of: url),
+                   let jpeg = NX18ProfilePicture.jpeg(from: cg) {
+                    profile.setPicture(jpeg: jpeg)
+                    imported.append("picture")
+                }
+            }
+        }
+        if imported.isEmpty {
+            profileImportFailed = true
+            profileImportNote = "No profile files recognized. Select name.txt, picture.jpg, or appearance.txt from your NX 18/Profile folder."
+        } else {
+            profileImportFailed = false
+            profileImportNote = "Imported \(imported.joined(separator: ", ")) from selected files."
+        }
+    }
 
     private func presentVaultPicker(for kind: VaultImportKind) {
         importTarget = kind

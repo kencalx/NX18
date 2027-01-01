@@ -273,6 +273,9 @@ struct LibraryView: View {
         .modifier(LibraryCartSheetsModifier())
         .safeAreaInset(edge: .top) {
             VStack(spacing: 6) {
+                if !library.showingHome && library.playing == nil {
+                    BeamGlobalTransferBanner()
+                }
                 if settings.welcomed && !settings.checkout.isValid && !library.showingHome {
                     HStack(spacing: 10) {
                         Image(systemName: "wrench.and.screwdriver")

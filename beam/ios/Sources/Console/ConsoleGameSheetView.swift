@@ -52,6 +52,8 @@ struct ConsoleGameSheetView: View {
     @State private var psoSeedError: String?
     @State private var psoExportReady: Bool = false
     @State private var isSyncingSaveWithMac: Bool = false
+    @State private var saveSyncFraction: Double = 0
+    @State private var saveSyncStageText: String = ""
     @State private var macSaveSyncStatus: String?
     @State private var macSaveSyncError: String?
     @State private var discoveredPrograms: [NXProgramInspection] = []
@@ -844,6 +846,22 @@ struct ConsoleGameSheetView: View {
                         }
                     }
 
+                    if isSyncingSaveWithMac {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ProgressView(value: min(max(saveSyncFraction, 0), 1))
+                                .tint(IOSWidgetTheme.cyan)
+                            HStack {
+                                Text(saveSyncStageText.isEmpty ? "Syncing save with Mac…" : saveSyncStageText)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text("\(Int((saveSyncFraction * 100).rounded()))%")
+                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(IOSWidgetTheme.cyan)
+                            }
+                        }
+                    }
+
                     if let macSaveSyncStatus {
                         Text(macSaveSyncStatus)
                             .font(.caption2)
@@ -1166,11 +1184,30 @@ struct ConsoleGameSheetView: View {
     private func syncSaveWithMac() {
         guard let gameDir = currentGame.directoryURL else { return }
         isSyncingSaveWithMac = true
+        saveSyncFraction = 0.20
+        saveSyncStageText = "Comparing saves with Mac…"
         macSaveSyncStatus = nil
         macSaveSyncError = nil
         let tid = currentGame.titleID
         Task {
-            defer { isSyncingSaveWithMac = false }
+            defer {
+                isSyncingSaveWithMac = false
+                saveSyncFraction = 0
+                saveSyncStageText = ""
+            }
+            let ticker = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(350))
+                if isSyncingSaveWithMac && saveSyncFraction < 0.55 {
+                    saveSyncFraction = 0.55
+                    saveSyncStageText = "Transferring save data over Beam Sync…"
+                }
+                try? await Task.sleep(for: .milliseconds(700))
+                if isSyncingSaveWithMac && saveSyncFraction < 0.85 {
+                    saveSyncFraction = 0.85
+                    saveSyncStageText = "Verifying checksums & snapshotting…"
+                }
+            }
+            defer { ticker.cancel() }
             do {
                 let outcome = try await ConsoleSaveSyncManager.syncSave(
                     titleID: tid,
@@ -1178,6 +1215,9 @@ struct ConsoleGameSheetView: View {
                     client: beamLink,
                     mode: .smart
                 )
+                ticker.cancel()
+                saveSyncFraction = 1.0
+                saveSyncStageText = "Save sync complete"
                 macSaveSyncStatus = outcome.message
                 await library.reload()
             } catch {

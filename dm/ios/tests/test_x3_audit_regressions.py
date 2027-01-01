@@ -182,6 +182,77 @@ class X3AuditRegressions(unittest.TestCase):
         self.assertIn('FileManager.default.temporaryDirectory', is_ext)
         self.assertIn('NSHomeDirectory()', is_ext)
 
+    def test_bundle_identity_mismatch_detection_and_profile_import_fallback(self):
+        signing = read('beam/ios/Sources/Console/SigningEnvironment.swift')
+        self.assertIn('enum BundleIdentityStatus', signing)
+        self.assertIn('nonisolated static func stripTeamPrefix(', signing)
+        self.assertIn('nonisolated static func evaluate(\n        bundleID:', signing)
+        self.assertIn('private(set) var bundleIdentityStatus: BundleIdentityStatus = .readFromMainBundle()', signing)
+
+        settings = read('beam/ios/Sources/Console/ConsoleSettingsView.swift')
+        self.assertIn('signingEnv.bundleIdentityStatus.mismatchBannerText', settings)
+        self.assertIn('diagRow(\n                "Bundle ID Match"', settings)
+        self.assertIn('Import Profile Files…', settings)
+        picker_fn = body(settings, 'private func presentProfileFilesPicker()')
+        self.assertIn('NX18IOSDocumentPicker.presentFiles(', picker_fn)
+        self.assertIn('allowsMultipleSelection: true', picker_fn)
+        self.assertIn('asCopy: true', picker_fn)
+
+        diag = read('beam/ios/Sources/Console/BeamDiagnosticsExporter.swift')
+        self.assertIn('BundleIdentityStatus.readFromMainBundle().isMismatch', diag)
+
+        build_sh = read('beam/ios/build_beam_ios.sh')
+        self.assertIn('NFC_ON="${NX18_IOS_NFC:-}"', build_sh)
+        self.assertIn('if [[ -z "$NFC_ON" ]]; then', build_sh)
+        self.assertIn('NFC_ON="0"', build_sh)
+        self.assertIn('<dict/>', build_sh)
+
+    def test_user_seed_hygiene_hydration_and_beaming_progress_bars(self):
+        gitignore = read('.gitignore')
+        self.assertIn('beam/ios/Resources/NX18UserSeed/', gitignore)
+
+        ios_proj = read('beam/ios/project.yml')
+        self.assertIn('path: Resources/NX18UserSeed', ios_proj)
+        # NX18UserSeed must only appear once (on NX18BeamIOS target, never on widget/activity extensions).
+        self.assertEqual(ios_proj.count('Resources/NX18UserSeed'), 1)
+
+        build_sh = read('beam/ios/build_beam_ios.sh')
+        self.assertIn('USER_SEED_DIR="$RES_DIR/NX18UserSeed"', build_sh)
+        self.assertIn('"populated": false', build_sh)
+
+        main_m = read('beam/ios/Sources/Boot/BeamIOSMain.m')
+        self.assertIn('[BeamIOSConsoleHosting applyBundledUserSeedIfNeeded];', main_m)
+        self.assertLess(
+            main_m.index('[BeamIOSConsoleHosting applyBundledUserSeedIfNeeded];'),
+            main_m.index('try_boot_active_cartridge();'),
+        )
+
+        hydrator = read('beam/ios/Sources/Console/BeamUserSeedHydrator.swift')
+        self.assertIn('appliedSeedIDDefaultsKey', hydrator)
+        self.assertIn('NX18Profile.applySeed', hydrator)
+        self.assertIn('NX18Controls.applySeed', hydrator)
+        self.assertIn('ConsoleSocialCrypto.seedKeyBundleIfAbsent', hydrator)
+        self.assertIn('ConsoleSaveSnapshotManager.create', hydrator)
+
+        packaging = read('beam/ios/Sources/Console/PackagingManager.swift')
+        self.assertGreaterEqual(packaging.count('BeamUserSeedHydrator.folderName'), 2)
+        self.assertIn('var progressFraction: Double? = nil', packaging)
+
+        mac_installer = read('beam/Sources/Model/IOSWidgetInstaller.swift')
+        self.assertIn('struct BeamTransferTelemetry', mac_installer)
+        self.assertIn('BeamUserSeedBuilder.stagePersonalSeed', mac_installer)
+        self.assertIn('BeamUserSeedBuilder.writeEmpty', mac_installer)
+
+        mac_server = read('beam/Sources/Model/BeamLinkServer.swift')
+        self.assertIn('var activeOutgoingTransfers: [OutgoingBeamTransfer]', mac_server)
+        self.assertIn('func issuePreauthorizedPairing(', mac_server)
+
+        import_view = read('beam/ios/Sources/Console/ConsoleBuildImportView.swift')
+        self.assertIn('ProgressView(value: min(max(active.fraction, 0), 1))', import_view)
+
+        stream_view = read('beam/ios/Sources/Console/BeamStreamView.swift')
+        self.assertIn('client.connectFraction', stream_view)
+
 
 if __name__ == '__main__':
     unittest.main()

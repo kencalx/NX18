@@ -996,19 +996,18 @@ final class CartridgeLibrary {
             return
         }
 
-        let existingSave = destURL.appending(path: "save", directoryHint: .isDirectory)
-        let stagedSave = stagedURL.appending(path: "save", directoryHint: .isDirectory)
-        let hadSave = fm.fileExists(atPath: existingSave.path)
-
-        // Copy existing saves into the staged folder first so `destURL` remains untouched on error.
-        if hadSave {
-            let stagedSaveTmp = stagedURL.appending(path: ".save-preserved", directoryHint: .isDirectory)
-            try? fm.removeItem(at: stagedSaveTmp)
-            try fm.copyItem(at: existingSave, to: stagedSaveTmp)
-            if fm.fileExists(atPath: stagedSave.path) {
-                try? fm.removeItem(at: stagedSave)
+        let preservedNames = ["save", "save_device", "save.size", "save_device.size", "save_snapshots"]
+        for name in preservedNames {
+            let existingItem = destURL.appending(path: name)
+            guard fm.fileExists(atPath: existingItem.path) else { continue }
+            let stagedItem = stagedURL.appending(path: name)
+            let stagedTmp = stagedURL.appending(path: ".\(name)-preserved")
+            try? fm.removeItem(at: stagedTmp)
+            try fm.copyItem(at: existingItem, to: stagedTmp)
+            if fm.fileExists(atPath: stagedItem.path) {
+                try? fm.removeItem(at: stagedItem)
             }
-            try fm.moveItem(at: stagedSaveTmp, to: stagedSave)
+            try fm.moveItem(at: stagedTmp, to: stagedItem)
         }
 
         let backupDir = gamesRoot.appending(path: ".backup-\(destURL.lastPathComponent)-\(UUID().uuidString)", directoryHint: .isDirectory)

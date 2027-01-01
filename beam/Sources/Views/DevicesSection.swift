@@ -237,7 +237,9 @@ private struct BeamSingleAppCard: View {
                     .background((link.isRunning ? NX18Palette.cyan : Color.primary).opacity(0.10), in: Capsule())
                 }
 
-                if mgr.isWorking {
+                if let telemetry = mgr.activeTelemetry {
+                    BeamTransferProgressCard(telemetry: telemetry)
+                } else if mgr.isWorking {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
                         Text(mgr.statusText.isEmpty ? "Sending to NX 18 Beam for iOS…" : mgr.statusText)
@@ -248,6 +250,19 @@ private struct BeamSingleAppCard: View {
                     Text(msg)
                         .font(.callout)
                         .foregroundStyle(mgr.lastSucceeded ? NX18Palette.cyan : NX18Palette.coral)
+                }
+
+                let gameTID = game.identity?.titleId.uppercased()
+                let matchingWireless = link.activeOutgoingTransfers.filter { t in
+                    guard let gameTID, !gameTID.isEmpty else { return false }
+                    return t.titleID?.uppercased() == gameTID
+                }
+                if !matchingWireless.isEmpty {
+                    VStack(spacing: 8) {
+                        ForEach(matchingWireless) { transfer in
+                            BeamTransferProgressCard(outgoing: transfer, compact: true)
+                        }
+                    }
                 }
 
                 HStack(spacing: 10) {

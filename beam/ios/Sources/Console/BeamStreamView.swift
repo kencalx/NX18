@@ -71,14 +71,28 @@ struct BeamStreamView: View {
 
             if case .connecting = client.phase {
                 VStack(spacing: 12) {
-                    ProgressView().tint(.white).scaleEffect(1.3)
-                    Text("Connecting to \(launch.session.title)…")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
+                    HStack(spacing: 8) {
+                        Text("Beaming \(launch.session.title)")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        Text("\(Int((min(max(client.connectFraction, 0), 1) * 100).rounded()))%")
+                            .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(IOSWidgetTheme.cyan)
+                    }
+                    ProgressView(value: min(max(client.connectFraction, 0), 1))
+                        .tint(IOSWidgetTheme.cyan)
+                    Text(client.connectStage)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     Text("\(launch.session.width)×\(launch.session.height) · \(launch.session.fps) fps · \(launch.session.codec.uppercased())")
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.65))
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.62))
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .frame(width: 300)
                 .padding(20)
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
             } else if case .failed(let msg) = client.phase {

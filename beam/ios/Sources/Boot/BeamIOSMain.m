@@ -1913,6 +1913,7 @@ static void register_bundled_ui_font(void) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         register_bundled_ui_font();
+        [BeamIOSConsoleHosting applyBundledUserSeedIfNeeded];
         try_boot_active_cartridge();
         if (!g_gameplay_mode) {
             try_boot_pending_refresh_launch();

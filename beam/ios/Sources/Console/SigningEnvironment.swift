@@ -374,12 +374,115 @@ struct ActiveSigningSummary: Sendable, Equatable {
     let isZeroTouch: Bool
 }
 
+/// Checks whether the running app's `CFBundleIdentifier` matches its signing identity
+/// (`application-identifier` entitlement or `embedded.mobileprovision`). When they diverge
+/// (common with single-App-ID third-party signers such as FlareStore), iOS's `fileproviderd`
+/// rejects all in-place (`asCopy: false`) folder bookmarks with Cocoa Error 257.
+enum BundleIdentityStatus: Sendable, Equatable {
+    case matched
+    case mismatch(bundleID: String, signedID: String)
+
+    var isMismatch: Bool {
+        if case .mismatch = self { return true }
+        return false
+    }
+
+    var shortSummary: String {
+        switch self {
+        case .matched:
+            return "OK"
+        case .mismatch(let bundleID, let signedID):
+            return "Mismatch (\(bundleID) vs \(signedID))"
+        }
+    }
+
+    var mismatchBannerText: String? {
+        switch self {
+        case .matched:
+            return nil
+        case .mismatch(let bundleID, let signedID):
+            return "iOS blocks folder access (Code 257) because this app's Bundle ID (\(bundleID)) does not match its signing profile (\(signedID)). Re-sign with a Wildcard cert or matching Bundle ID (or SideStore / AltStore), or use Import Profile Files below."
+        }
+    }
+
+    nonisolated static func stripTeamPrefix(_ appID: String) -> String {
+        let trimmed = appID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let dot = trimmed.firstIndex(of: "."), dot != trimmed.startIndex else {
+            return trimmed
+        }
+        let remainder = trimmed[trimmed.index(after: dot)...]
+        return remainder.isEmpty ? trimmed : String(remainder)
+    }
+
+    nonisolated static func evaluate(
+        bundleID: String,
+        signedAppID: String?,
+        provisionAppID: String?,
+        codeDirectoryID: String?,
+        isAdhoc: Bool
+    ) -> BundleIdentityStatus {
+        let bid = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !bid.isEmpty else { return .matched }
+
+        if let rawSigned = signedAppID?.trimmingCharacters(in: .whitespacesAndNewlines), !rawSigned.isEmpty {
+            let stripped = stripTeamPrefix(rawSigned)
+            if stripped.caseInsensitiveCompare(bid) != .orderedSame {
+                return .mismatch(bundleID: bid, signedID: stripped)
+            }
+            return .matched
+        }
+
+        if isAdhoc {
+            return .matched
+        }
+
+        if let rawProv = provisionAppID?.trimmingCharacters(in: .whitespacesAndNewlines), !rawProv.isEmpty {
+            let pattern = stripTeamPrefix(rawProv)
+            let matches: Bool
+            if pattern == "*" {
+                matches = true
+            } else if pattern.hasSuffix(".*") {
+                let prefix = String(pattern.dropLast(1)).lowercased()
+                matches = bid.lowercased().hasPrefix(prefix)
+            } else {
+                matches = pattern.caseInsensitiveCompare(bid) == .orderedSame
+            }
+            if !matches {
+                return .mismatch(bundleID: bid, signedID: pattern)
+            }
+        }
+
+        if let cdID = codeDirectoryID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !cdID.isEmpty,
+           cdID.caseInsensitiveCompare(bid) != .orderedSame {
+            return .mismatch(bundleID: bid, signedID: cdID)
+        }
+
+        return .matched
+    }
+
+    nonisolated static func readFromMainBundle() -> BundleIdentityStatus {
+        let bundleID = Bundle.main.bundleIdentifier ?? ""
+        let signedAppID = HostSignatureInfo.readSignedEntitlementsFromMainBundle()?["application-identifier"] as? String
+        let provisionAppID = HostSignatureInfo.readEmbeddedProvisionInfo()?.entitlements["application-identifier"] as? String
+        let sig = HostSignatureInfo.readFromMainBundle()
+        return evaluate(
+            bundleID: bundleID,
+            signedAppID: signedAppID,
+            provisionAppID: provisionAppID,
+            codeDirectoryID: sig.identifier,
+            isAdhoc: sig.isAdhoc
+        )
+    }
+}
+
 @Observable
 @MainActor
 final class SigningEnvironment {
     static let shared = SigningEnvironment()
 
     private(set) var hostSignature: HostSignatureInfo = .readFromMainBundle()
+    private(set) var bundleIdentityStatus: BundleIdentityStatus = .readFromMainBundle()
     var hostTeamID: String? { hostSignature.teamID }
     private(set) var allowsAdhocDlopen: Bool = false
     private(set) var hasCompletedAdhocProbe: Bool = false

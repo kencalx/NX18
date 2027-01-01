@@ -82,6 +82,8 @@ struct BeamStreamHubSheet: View {
     @State private var selectedTab: BeamStreamHubTab = .library
     @State private var searchText: String = ""
     @State private var startingTitleID: String?
+    @State private var launchProgress: Double = 0
+    @State private var launchStageText: String = ""
     @State private var localError: String?
     @State private var activeStreamLaunch: ActiveBeamStreamLaunch?
     @State private var joinCodeInput: String = ""
@@ -127,6 +129,26 @@ struct BeamStreamHubSheet: View {
                         statusHeaderCard
 
                         segmentedModeBar
+
+                        if startingTitleID != nil || isJoiningGuest {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 8) {
+                                    Text(launchStageText.isEmpty ? "Starting Beam Stream…" : launchStageText)
+                                        .nxFont(.caption, weight: .semibold)
+                                        .foregroundStyle(StreamHubPalette.textPrimary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("\(Int((min(max(launchProgress, 0), 1) * 100).rounded()))%")
+                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(StreamHubPalette.cyan)
+                                }
+                                ProgressView(value: min(max(launchProgress, 0), 1))
+                                    .tint(StreamHubPalette.cyan)
+                            }
+                            .padding(12)
+                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(StreamHubPalette.glassFill))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(StreamHubPalette.cyan.opacity(0.45), lineWidth: 1))
+                        }
 
                         if selectedTab == .party {
                             joinGameShareCard
@@ -712,10 +734,24 @@ struct BeamStreamHubSheet: View {
         let code = joinCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let deviceName = UIDevice.current.name
         isJoiningGuest = true
+        launchProgress = 0.25
+        launchStageText = "Joining GameShare party on \(host)…"
         guestJoinError = nil
 
         Task {
-            defer { isJoiningGuest = false }
+            defer {
+                isJoiningGuest = false
+                launchProgress = 0
+                launchStageText = ""
+            }
+            let ticker = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(450))
+                if isJoiningGuest && launchProgress < 0.72 {
+                    launchProgress = 0.72
+                    launchStageText = "Authenticating guest session & stream tunnel…"
+                }
+            }
+            defer { ticker.cancel() }
             do {
                 let joined = try await beamLink.joinGameShare(
                     host: host,
@@ -723,6 +759,9 @@ struct BeamStreamHubSheet: View {
                     joinCode: code,
                     deviceName: deviceName
                 )
+                ticker.cancel()
+                launchProgress = 1.0
+                launchStageText = "Opening stream…"
                 beamLink.stopDiscovery()
                 var session = joined.session
                 if session.join_code == nil || session.join_code?.isEmpty == true {
@@ -750,6 +789,8 @@ struct BeamStreamHubSheet: View {
 
     private func launchStream(for remote: RemoteBeamGame) {
         startingTitleID = remote.titleID
+        launchProgress = 0.20
+        launchStageText = "Starting \(remote.title) on Mac…"
         localError = nil
         let width = use720p ? 1280 : 1920
         let height = use720p ? 720 : 1080
@@ -761,7 +802,24 @@ struct BeamStreamHubSheet: View {
         let playsP1 = hostPlaysP1
 
         Task {
-            defer { startingTitleID = nil }
+            defer {
+                startingTitleID = nil
+                launchProgress = 0
+                launchStageText = ""
+            }
+            let ticker = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(500))
+                if startingTitleID == remote.titleID && launchProgress < 0.55 {
+                    launchProgress = 0.55
+                    launchStageText = "Negotiating \(cod.uppercased()) encoder & UDP port…"
+                }
+                try? await Task.sleep(for: .milliseconds(900))
+                if startingTitleID == remote.titleID && launchProgress < 0.82 {
+                    launchProgress = 0.82
+                    launchStageText = "Waiting for Mac game stream to attach…"
+                }
+            }
+            defer { ticker.cancel() }
             do {
                 let started = try await beamLink.startRemoteStream(
                     game: remote,
@@ -774,6 +832,9 @@ struct BeamStreamHubSheet: View {
                     muteMacAudio: mute,
                     hostPlaysP1: playsP1
                 )
+                ticker.cancel()
+                launchProgress = 1.0
+                launchStageText = "Stream ready"
                 beamLink.stopDiscovery()
                 activeStreamLaunch = ActiveBeamStreamLaunch(
                     id: started.session.session_id,

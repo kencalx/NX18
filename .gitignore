@@ -50,6 +50,7 @@ beam/tvos/build/
 beam/ios/Resources/AppIcon.icon/
 beam/ios/Resources/Assets.xcassets/
 beam/ios/Resources/OfflineShaders/
+beam/ios/Resources/NX18UserSeed/
 beam/ios/Resources/WidgetSeed/bundled_profiles.json
 beam/ios/Resources/x3-mark.png
 beam/ios/Sources/Boot/Codecs/

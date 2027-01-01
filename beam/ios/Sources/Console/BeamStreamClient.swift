@@ -39,6 +39,8 @@ final class BeamStreamClient {
     }
 
     var phase: Phase = .connecting
+    var connectFraction: Double = 0.20
+    var connectStage: String = "Opening low-latency stream transport…"
     var resolutionText: String = ""
     var codecLabel: String = "HEVC 10-bit"
     var fpsText: String = "—"
@@ -87,6 +89,10 @@ final class BeamStreamClient {
     func start(host: String, session: RemoteStreamStartResponse) {
         stop()
         phase = .connecting
+        connectFraction = 0.25
+        connectStage = (session.tunnel_url?.isEmpty == false)
+            ? "Connecting encrypted stream tunnel…"
+            : "Opening low-latency UDP stream transport…"
         resolutionText = "\(session.width)×\(session.height)"
         codecLabel = session.codec.uppercased()
         isHDR10 = session.hdr
@@ -137,6 +143,8 @@ final class BeamStreamClient {
         }
         w.setHUDInterceptsInput(hudNavActive)
         w.start()
+        connectFraction = 0.42
+        connectStage = "Waiting for Mac video keyframe…"
 
         statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -158,8 +166,20 @@ final class BeamStreamClient {
                 }
                 self.codecLabel = s.codecName
                 self.isHDR10 = s.isHDR10
-                if s.framesDecoded > 0, case .connecting = self.phase {
-                    self.phase = .streaming
+                if case .connecting = self.phase {
+                    if s.framesDecoded > 0 {
+                        self.connectFraction = 1.0
+                        self.connectStage = "Stream live"
+                        self.phase = .streaming
+                    } else if s.width > 0 || s.decodeUs > 0 {
+                        self.connectFraction = max(self.connectFraction, 0.85)
+                        self.connectStage = "Initializing \(s.codecName) hardware decoder…"
+                    } else if s.rttUs > 0 {
+                        self.connectFraction = max(self.connectFraction, 0.68)
+                        self.connectStage = "Handshake verified (\(self.rttText)) · buffering first frame…"
+                    } else if self.connectFraction < 0.60 {
+                        self.connectFraction = min(0.60, self.connectFraction + 0.06)
+                    }
                 }
             }
         }

@@ -1379,62 +1379,105 @@ struct ConsoleBuildImportView: View {
                     let transferRunning = beamLink.activeTransfer.map { !$0.isFinished && !$0.isFailed } ?? false
                     VStack(spacing: 8) {
                         ForEach(beamLink.remoteGames) { remote in
-                            HStack(spacing: 10) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(remote.title)
-                                            .font(IOSWidgetFont.font(13.5, weight: .bold))
-                                            .foregroundStyle(.white)
-                                            .lineLimit(1)
-                                        if remote.hasNXCart {
-                                            Text(remote.nxPlayableReady ? "Playable .NX" : ".NX")
-                                                .font(IOSWidgetFont.font(9.5, weight: .bold))
-                                                .foregroundStyle(remote.nxPlayableReady ? IOSWidgetTheme.cyan : .green)
+                            let rowTransfer: ActiveTransferState? = {
+                                guard let t = beamLink.activeTransfer,
+                                      !t.isFinished,
+                                      t.titleID.uppercased() == remote.titleID.uppercased() else {
+                                    return nil
+                                }
+                                return t
+                            }()
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(remote.title)
+                                                .font(IOSWidgetFont.font(13.5, weight: .bold))
+                                                .foregroundStyle(.white)
                                                 .lineLimit(1)
-                                                .fixedSize(horizontal: true, vertical: false)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 1.5)
-                                                .background(Capsule().fill((remote.nxPlayableReady ? IOSWidgetTheme.cyan : Color.green).opacity(0.18)))
-                                        } else {
-                                            Text("Converts to .NX")
-                                                .font(IOSWidgetFont.font(9.5, weight: .bold))
-                                                .foregroundStyle(.orange)
-                                                .lineLimit(1)
-                                                .fixedSize(horizontal: true, vertical: false)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 1.5)
-                                                .background(Capsule().fill(Color.orange.opacity(0.18)))
+                                            if remote.hasNXCart {
+                                                Text(remote.nxPlayableReady ? "Playable .NX" : ".NX")
+                                                    .font(IOSWidgetFont.font(9.5, weight: .bold))
+                                                    .foregroundStyle(remote.nxPlayableReady ? IOSWidgetTheme.cyan : .green)
+                                                    .lineLimit(1)
+                                                    .fixedSize(horizontal: true, vertical: false)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1.5)
+                                                    .background(Capsule().fill((remote.nxPlayableReady ? IOSWidgetTheme.cyan : Color.green).opacity(0.18)))
+                                            } else {
+                                                Text("Converts to .NX")
+                                                    .font(IOSWidgetFont.font(9.5, weight: .bold))
+                                                    .foregroundStyle(.orange)
+                                                    .lineLimit(1)
+                                                    .fixedSize(horizontal: true, vertical: false)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1.5)
+                                                    .background(Capsule().fill(Color.orange.opacity(0.18)))
+                                            }
                                         }
-                                    }
-                                    HStack(spacing: 6) {
-                                        Text("\(remote.titleID) · v\(remote.version)")
-                                            .font(.system(size: 10.5, design: .monospaced))
-                                            .foregroundStyle(.white.opacity(0.55))
-                                        if let nxSize = remote.nxSizeBytes, nxSize > 0 {
-                                            Text("· \(ByteCountFormatter.string(fromByteCount: nxSize, countStyle: .file))")
+                                        HStack(spacing: 6) {
+                                            Text("\(remote.titleID) · v\(remote.version)")
                                                 .font(.system(size: 10.5, design: .monospaced))
-                                                .foregroundStyle(.white.opacity(0.5))
+                                                .foregroundStyle(.white.opacity(0.55))
+                                            if let nxSize = remote.nxSizeBytes, nxSize > 0 {
+                                                Text("· \(ByteCountFormatter.string(fromByteCount: nxSize, countStyle: .file))")
+                                                    .font(.system(size: 10.5, design: .monospaced))
+                                                    .foregroundStyle(.white.opacity(0.5))
+                                            }
+                                        }
+                                    }
+                                    Spacer(minLength: 8)
+                                    if let active = rowTransfer {
+                                        Button(active.isFailed ? "Dismiss" : "Cancel") {
+                                            if active.isFailed {
+                                                beamLink.dismissTransferBanner()
+                                            } else {
+                                                beamLink.cancelActiveTransfer()
+                                            }
+                                        }
+                                        .font(IOSWidgetFont.font(11.5, weight: .bold))
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 6)
+                                        .background(Capsule().fill(IOSWidgetTheme.coral.opacity(0.28)))
+                                        .foregroundStyle(.white)
+                                    } else {
+                                        Button("Install Cart") {
+                                            beamLink.installRemoteVirtualCart(
+                                                game: remote,
+                                                packagingMode: packagingMode,
+                                                library: library,
+                                                packaging: packaging
+                                            )
+                                        }
+                                        .font(IOSWidgetFont.font(12, weight: .bold))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(Capsule().fill((remote.hasNXCart ? Color.green : IOSWidgetTheme.cyan).opacity(0.32)))
+                                        .overlay(Capsule().strokeBorder((remote.hasNXCart ? Color.green : IOSWidgetTheme.cyan).opacity(0.55), lineWidth: 0.9))
+                                        .foregroundStyle(.white)
+                                        .disabled(transferRunning || onDeviceBuilder.isBuilding)
+                                    }
+                                }
+
+                                if let active = rowTransfer {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        ProgressView(value: min(max(active.fraction, 0), 1))
+                                            .tint(active.isFailed ? IOSWidgetTheme.coral : IOSWidgetTheme.cyan)
+                                        HStack(spacing: 8) {
+                                            Text(active.stage)
+                                                .font(IOSWidgetFont.font(10.5, weight: .medium))
+                                                .foregroundStyle(.white.opacity(0.78))
+                                                .lineLimit(1)
+                                            Spacer(minLength: 4)
+                                            Text("\(Int((active.fraction * 100).rounded()))% · \(active.speedText) · \(active.etaText)")
+                                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                                .foregroundStyle(active.isFailed ? IOSWidgetTheme.coral : IOSWidgetTheme.cyan)
+                                                .lineLimit(1)
                                         }
                                     }
                                 }
-                                Spacer(minLength: 8)
-                                Button("Install Cart") {
-                                    beamLink.installRemoteVirtualCart(
-                                        game: remote,
-                                        packagingMode: packagingMode,
-                                        library: library,
-                                        packaging: packaging
-                                    )
-                                }
-                                .font(IOSWidgetFont.font(12, weight: .bold))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(Capsule().fill((remote.hasNXCart ? Color.green : IOSWidgetTheme.cyan).opacity(0.32)))
-                                .overlay(Capsule().strokeBorder((remote.hasNXCart ? Color.green : IOSWidgetTheme.cyan).opacity(0.55), lineWidth: 0.9))
-                                .foregroundStyle(.white)
-                                .disabled(transferRunning || onDeviceBuilder.isBuilding)
                             }
                             .padding(11)
                             .background(RoundedRectangle(cornerRadius: 13).fill(Color.white.opacity(0.05)))

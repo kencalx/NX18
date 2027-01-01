@@ -1465,6 +1465,7 @@ enum IOSWidgetInstaller {
 
         let seedDir = resourceRoot.appending(path: "WidgetSeed", directoryHint: .isDirectory)
         try writeSeed(pending: pending, deviceName: deviceName, checkoutFolder: checkoutFolder, into: seedDir)
+        try BeamUserSeedBuilder.writeEmpty(into: resourceRoot.appending(path: BeamUserSeedBuilder.folderName, directoryHint: .isDirectory))
         let offlineResDir = resourceRoot.appending(path: "OfflineShaders", directoryHint: .isDirectory)
             let offlineToolsDir = offlineResDir.appending(path: "dmsh_py/tools", directoryHint: .isDirectory)
             let offlineNvnDir = offlineResDir.appending(path: "dmsh_py/nvn", directoryHint: .isDirectory)
@@ -2013,21 +2014,222 @@ enum IOSWidgetInstaller {
     }
 }
 
+struct BeamTransferTelemetry: Sendable, Equatable {
+    enum Kind: String, Sendable, Equatable {
+        case installBeamApp
+        case exportBeamIPA
+        case pushCartridge
+    }
+
+    var kind: Kind
+    var title: String
+    var stage: String
+    var stepIndex: Int
+    var stepCount: Int
+    var fraction: Double?
+    var transferredBytes: Int64?
+    var totalBytes: Int64?
+    var bytesPerSecond: Double?
+    var etaSeconds: TimeInterval?
+    var startedAt: Date
+    var gameID: UUID?
+    var titleID: String?
+    var deviceName: String?
+
+    var percentText: String? {
+        guard let fraction else { return nil }
+        let pct = min(max(Int((fraction * 100.0).rounded()), 0), 100)
+        return "\(pct)%"
+    }
+
+    var byteRangeText: String? {
+        guard let total = totalBytes, total > 0 else { return nil }
+        let totalStr = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+        if let done = transferredBytes, done >= 0 {
+            let clamped = min(done, total)
+            let doneStr = ByteCountFormatter.string(fromByteCount: clamped, countStyle: .file)
+            return "\(doneStr) / \(totalStr)"
+        }
+        return totalStr
+    }
+
+    var speedText: String? {
+        guard let bps = bytesPerSecond, bps >= 1024 else { return nil }
+        let mbps = bps / (1024.0 * 1024.0)
+        if mbps >= 1.0 {
+            return String(format: "%.1f MB/s", mbps)
+        }
+        return String(format: "%.0f KB/s", bps / 1024.0)
+    }
+
+    var etaText: String? {
+        guard let eta = etaSeconds, eta.isFinite, eta >= 1 else { return nil }
+        let sec = Int(eta.rounded())
+        if sec >= 3600 {
+            return String(format: "%dh %02dm left", sec / 3600, (sec % 3600) / 60)
+        } else if sec >= 60 {
+            return String(format: "%dm %02ds left", sec / 60, sec % 60)
+        }
+        return "\(sec)s left"
+    }
+
+    func elapsedText(now: Date = .now) -> String {
+        let sec = max(0, Int(now.timeIntervalSince(startedAt).rounded()))
+        return String(format: "%d:%02d", sec / 60, sec % 60)
+    }
+
+    static func stageFraction(base: Double, span: Double, subFraction: Double) -> Double {
+        let clampedSub = min(max(subFraction, 0), 1)
+        return min(max(base + span * clampedSub, 0), 1)
+    }
+}
+
+private final class TransferRateEstimator: @unchecked Sendable {
+    private let lock = NSLock()
+    private let totalBytes: Int64
+    private var lastPublishUptime: TimeInterval = 0
+    private var lastSampleUptime: TimeInterval
+    private var lastSampleBytes: Int64 = 0
+    private var smoothedBPS: Double = 0
+
+    init(totalBytes: Int64) {
+        self.totalBytes = max(0, totalBytes)
+        self.lastSampleUptime = ProcessInfo.processInfo.systemUptime
+    }
+
+    struct Sample: Sendable {
+        let transferredBytes: Int64
+        let totalBytes: Int64
+        let bytesPerSecond: Double?
+        let etaSeconds: TimeInterval?
+    }
+
+    func record(fraction: Double, force: Bool = false) -> Sample? {
+        let clamped = min(max(fraction, 0), 1)
+        let now = ProcessInfo.processInfo.systemUptime
+        return lock.withLock {
+            if !force && clamped < 0.999 && (now - lastPublishUptime) < 0.10 {
+                return nil
+            }
+            let done = Int64((Double(totalBytes) * clamped).rounded())
+            let dt = now - lastSampleUptime
+            if dt >= 0.05 && done > lastSampleBytes {
+                let inst = Double(done - lastSampleBytes) / dt
+                smoothedBPS = smoothedBPS > 0 ? (0.35 * inst + 0.65 * smoothedBPS) : inst
+                lastSampleUptime = now
+                lastSampleBytes = done
+            }
+            lastPublishUptime = now
+            let remaining = max(Int64(0), totalBytes - done)
+            let eta: TimeInterval? = (smoothedBPS >= 1024 && remaining > 0)
+                ? (Double(remaining) / smoothedBPS)
+                : (remaining == 0 ? 0 : nil)
+            return Sample(
+                transferredBytes: done,
+                totalBytes: totalBytes,
+                bytesPerSecond: smoothedBPS >= 1024 ? smoothedBPS : nil,
+                etaSeconds: eta
+            )
+        }
+    }
+}
+
 @Observable @MainActor final class IOSWidgetManager {
     static let shared = IOSWidgetManager()
 
     var isWorking = false
     var statusText = ""
+    var activeTelemetry: BeamTransferTelemetry?
     var lastMessage: String?
     var lastSucceeded = true
 
     private init() {}
 
+    private func setProgress(
+        kind: BeamTransferTelemetry.Kind,
+        title: String,
+        stage: String,
+        stepIndex: Int,
+        stepCount: Int,
+        fraction: Double?,
+        transferredBytes: Int64? = nil,
+        totalBytes: Int64? = nil,
+        bytesPerSecond: Double? = nil,
+        etaSeconds: TimeInterval? = nil,
+        startedAt: Date,
+        gameID: UUID? = nil,
+        titleID: String? = nil,
+        deviceName: String? = nil
+    ) {
+        statusText = stage
+        activeTelemetry = BeamTransferTelemetry(
+            kind: kind,
+            title: title,
+            stage: stage,
+            stepIndex: stepIndex,
+            stepCount: stepCount,
+            fraction: fraction.map { min(max($0, 0), 1) },
+            transferredBytes: transferredBytes,
+            totalBytes: totalBytes,
+            bytesPerSecond: bytesPerSecond,
+            etaSeconds: etaSeconds,
+            startedAt: startedAt,
+            gameID: gameID,
+            titleID: titleID,
+            deviceName: deviceName
+        )
+    }
+
+    /// Runs a smooth asymptotic progress ticker while an external build/install/archive command executes.
+    private func startStageTicker(
+        startFraction: Double,
+        capFraction: Double,
+        halfLifeSeconds: Double
+    ) -> Task<Void, Never> {
+        let tickStart = Date.now
+        return Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(450))
+                guard !Task.isCancelled, let self, var current = self.activeTelemetry else { break }
+                let elapsed = max(0, Date.now.timeIntervalSince(tickStart))
+                let curve = 1.0 - exp(-elapsed / max(1.0, halfLifeSeconds))
+                let nextFrac = startFraction + (capFraction - startFraction) * curve
+                if nextFrac > (current.fraction ?? 0) {
+                    current.fraction = min(capFraction, nextFrac)
+                    self.activeTelemetry = current
+                }
+            }
+        }
+    }
+
+    private nonisolated static func recursiveSize(of url: URL) -> Int64 {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
+        if !isDir.boolValue {
+            let attrs = try? fm.attributesOfItem(atPath: url.path)
+            return (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        }
+        var total: Int64 = 0
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
+        guard let en = fm.enumerator(at: url, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else {
+            return 0
+        }
+        while let item = en.nextObject() as? URL {
+            if let rv = try? item.resourceValues(forKeys: Set(keys)), rv.isRegularFile == true {
+                total += Int64(rv.fileSize ?? 0)
+            }
+        }
+        return total
+    }
+
     func installOnDevice(_ device: DeviceInfo, library: Library) async {
         guard !isWorking else { return }
         isWorking = true
         lastMessage = nil
-        defer { isWorking = false; statusText = "" }
+        let startedAt = Date.now
+        let opTitle = "Installing NX 18 Beam on \(device.name)"
+        defer { isWorking = false; statusText = ""; activeTelemetry = nil }
 
         let cert = library.certificateSigner()
         let team = library.settings.team
@@ -2048,7 +2250,12 @@ enum IOSWidgetInstaller {
         }
 
         do {
-            statusText = "Checking games on \(device.name)…"
+            setProgress(
+                kind: .installBeamApp, title: opTitle,
+                stage: "Checking games on \(device.name)…",
+                stepIndex: 1, stepCount: 5, fraction: 0.04,
+                startedAt: startedAt, deviceName: device.name
+            )
             let liveApps = try await DeviceCtl.apps(on: device.id)
             library.setDeviceApps(liveApps, on: device.id)
 
@@ -2063,11 +2270,29 @@ enum IOSWidgetInstaller {
             let checkoutFolder = library.settings.checkout.folder
             let buildNumber = String(Int(Date.now.timeIntervalSince1970) % 100_000_000)
 
-            statusText = "Preparing NX 18 Beam for iOS (\(pending.count) game\(pending.count == 1 ? "" : "s"))…"
+            setProgress(
+                kind: .installBeamApp, title: opTitle,
+                stage: "Preparing NX 18 Beam for iOS (\(pending.count) game\(pending.count == 1 ? "" : "s"))…",
+                stepIndex: 1, stepCount: 5, fraction: 0.10,
+                startedAt: startedAt, deviceName: device.name
+            )
             let spec = try await IOSWidgetInstaller.stageTemplate(
                 checkoutFolder: checkoutFolder,
                 root: root,
                 pending: pending,
+                deviceName: device.name
+            )
+            setProgress(
+                kind: .installBeamApp, title: opTitle,
+                stage: "Packing your profile, settings, accounts & saves…",
+                stepIndex: 1, stepCount: 5, fraction: 0.16,
+                startedAt: startedAt, deviceName: device.name
+            )
+            let userSeedDir = root.appending(path: "Resources/\(BeamUserSeedBuilder.folderName)", directoryHint: .isDirectory)
+            _ = try await BeamUserSeedBuilder.stagePersonalSeed(
+                into: userSeedDir,
+                library: library,
+                settings: library.settings,
                 deviceName: device.name
             )
 
@@ -2112,7 +2337,12 @@ enum IOSWidgetInstaller {
                         return prof.matches(bundleID: extID)
                     }
                 }
-                statusText = "Building NX 18 Beam for iOS…"
+                setProgress(
+                    kind: .installBeamApp, title: opTitle,
+                    stage: "Generating Xcode project…",
+                    stepIndex: 2, stepCount: 5, fraction: 0.22,
+                    startedAt: startedAt, deviceName: device.name
+                )
                 try await IOSWidgetInstaller.runXcodeGen(
                     in: root,
                     bundleID: beamID,
@@ -2131,6 +2361,14 @@ enum IOSWidgetInstaller {
                 let scheme = try await XcodeSigning.scheme(project: xcodeproj, titleID: spec.projectName)
                 let dd = root.appending(path: "dd-unsigned")
                 BeamIOSInstaller.cleanStaleAppProducts(in: dd)
+                setProgress(
+                    kind: .installBeamApp, title: opTitle,
+                    stage: "Building NX 18 Beam for iOS…",
+                    stepIndex: 3, stepCount: 5, fraction: 0.28,
+                    startedAt: startedAt, deviceName: device.name
+                )
+                let buildTicker = startStageTicker(startFraction: 0.28, capFraction: 0.72, halfLifeSeconds: 18)
+                defer { buildTicker.cancel() }
                 var buildArgs = [
                     "xcodebuild", "-project", xcodeproj.path,
                     "-scheme", scheme, "-configuration", "Release",
@@ -2151,6 +2389,7 @@ enum IOSWidgetInstaller {
                 }
                 buildArgs.append("build")
                 let build = try await Tool.run("/usr/bin/xcrun", buildArgs)
+                buildTicker.cancel()
                 guard build.code == 0 else {
                     throw DeviceError.signing(XcodeSigning.signingMessage(build.out + build.err))
                 }
@@ -2167,7 +2406,12 @@ enum IOSWidgetInstaller {
                 let copy = work.appending(path: builtApp.lastPathComponent)
                 try FileManager.default.copyItem(at: builtApp, to: copy)
 
-                statusText = "Signing NX 18 Beam for iOS…"
+                setProgress(
+                    kind: .installBeamApp, title: opTitle,
+                    stage: "Signing NX 18 Beam for iOS…",
+                    stepIndex: 4, stepCount: 5, fraction: 0.78,
+                    startedAt: startedAt, deviceName: device.name
+                )
                 let kc = try await BeamKeychain.ready()
                 // 1. Sign any nested frameworks/dylibs first.
                 let frameworksDir = copy.appending(path: "Frameworks", directoryHint: .isDirectory)
@@ -2269,7 +2513,12 @@ enum IOSWidgetInstaller {
                 }
                 for iteration in 0..<5 {
                     if iteration == 0 {
-                        statusText = "Building & signing NX 18 Beam for \(device.name)…"
+                        setProgress(
+                            kind: .installBeamApp, title: opTitle,
+                            stage: "Building & signing NX 18 Beam for \(device.name)…",
+                            stepIndex: 3, stepCount: 5, fraction: 0.28,
+                            startedAt: startedAt, deviceName: device.name
+                        )
                     }
                     try await IOSWidgetInstaller.runXcodeGen(
                         in: root,
@@ -2287,6 +2536,7 @@ enum IOSWidgetInstaller {
                     }
                     let scheme = try await XcodeSigning.scheme(project: proj, titleID: spec.projectName)
                     BeamIOSInstaller.cleanStaleAppProducts(in: dd)
+                    let iterTicker = startStageTicker(startFraction: max(0.28, activeTelemetry?.fraction ?? 0.28), capFraction: 0.80, halfLifeSeconds: 18)
                     res = try await Tool.run("/usr/bin/xcrun", [
                         "xcodebuild", "-project", proj.path,
                         "-scheme", scheme, "-configuration", "Release",
@@ -2296,6 +2546,7 @@ enum IOSWidgetInstaller {
                         "DEVELOPMENT_TEAM=\(team.id)", "NX18_TEAM_ID=\(team.id)", "CODE_SIGN_STYLE=Automatic",
                         "NX18_BUNDLE_ID=\(beamID)", "NX18_APP_GROUP=\(attempt.appGroup)", "NX18_BUILD_NUMBER=\(buildNumber)",
                     ] + extraUnified + ["build"])
+                    iterTicker.cancel()
                     if res.code == 0 {
                         note = attempt.summaryNote
                         IOSWidgetInstaller.recordAppGroup(attempt.appGroup, forBundleID: beamID)
@@ -2304,7 +2555,12 @@ enum IOSWidgetInstaller {
                     guard let fallback = attempt.nextFallback(afterBuildOutput: res.out + res.err) else {
                         break
                     }
-                    statusText = fallback.status
+                    setProgress(
+                        kind: .installBeamApp, title: opTitle,
+                        stage: fallback.status,
+                        stepIndex: 3, stepCount: 5, fraction: activeTelemetry?.fraction ?? 0.45,
+                        startedAt: startedAt, deviceName: device.name
+                    )
                     attempt = fallback.next
                 }
                 guard res.code == 0 else {
@@ -2328,8 +2584,18 @@ enum IOSWidgetInstaller {
                 throw DeviceError.noTeam
             }
 
-            statusText = "Installing NX 18 Beam on \(device.name)…"
+            let appBytes = Self.recursiveSize(of: appToInstall)
+            setProgress(
+                kind: .installBeamApp, title: opTitle,
+                stage: "Installing NX 18 Beam on \(device.name)…",
+                stepIndex: 5, stepCount: 5, fraction: 0.85,
+                totalBytes: appBytes > 0 ? appBytes : nil,
+                startedAt: startedAt, deviceName: device.name
+            )
+            let installTicker = startStageTicker(startFraction: 0.85, capFraction: 0.98, halfLifeSeconds: 10)
+            defer { installTicker.cancel() }
             try await DeviceCtl.install(appToInstall, on: device.id)
+            installTicker.cancel()
             // Automatically remove any superseded legacy companion hub (`org.nx18.*.hub`) once NX 18 Beam is installed.
             let actualInstalledID = BeamIOSInstaller.bundleIdentifier(of: appToInstall)
             if spec.isUnifiedBeam {
@@ -2340,20 +2606,30 @@ enum IOSWidgetInstaller {
                     try? await DeviceCtl.uninstall(oldHub.bundleID, on: device.id)
                 }
             }
+            setProgress(
+                kind: .installBeamApp, title: opTitle,
+                stage: "Installed on \(device.name)",
+                stepIndex: 5, stepCount: 5, fraction: 1.0,
+                transferredBytes: appBytes > 0 ? appBytes : nil,
+                totalBytes: appBytes > 0 ? appBytes : nil,
+                startedAt: startedAt, deviceName: device.name
+            )
             library.reconcileDeviceApps(on: device.id)
             lastSucceeded = true
-            lastMessage = "Installed NX 18 Beam for iOS on \(device.name) with \(pending.count) game\(pending.count == 1 ? "" : "s")\(note)."
+            lastMessage = "Installed NX 18 Beam for iOS on \(device.name) with your profile, accounts & saves\(note)."
         } catch {
             lastSucceeded = false
             lastMessage = error.localizedDescription
         }
     }
 
-    func exportIPA(library: Library, to destination: URL) async {
+    func exportIPA(library: Library, to destination: URL, includeUserData: Bool = true) async {
         guard !isWorking else { return }
         isWorking = true
         lastMessage = nil
-        defer { isWorking = false; statusText = "" }
+        let startedAt = Date.now
+        let opTitle = "Exporting \(destination.lastPathComponent)"
+        defer { isWorking = false; statusText = ""; activeTelemetry = nil }
 
         do {
             let pending = IOSWidgetInstaller.pendingGames(
@@ -2366,12 +2642,41 @@ enum IOSWidgetInstaller {
             let root = IOSWidgetInstaller.buildRoot
             let buildNumber = String(Int(Date.now.timeIntervalSince1970) % 100_000_000)
 
-            statusText = "Preparing NX 18 Beam IPA (\(pending.count) game\(pending.count == 1 ? "" : "s"))…"
+            setProgress(
+                kind: .exportBeamIPA, title: opTitle,
+                stage: "Preparing NX 18 Beam IPA (\(pending.count) game\(pending.count == 1 ? "" : "s"))…",
+                stepIndex: 1, stepCount: 4, fraction: 0.08,
+                startedAt: startedAt
+            )
             let spec = try await IOSWidgetInstaller.stageTemplate(
                 checkoutFolder: library.settings.checkout.folder,
                 root: root,
                 pending: pending,
                 deviceName: nil
+            )
+            let userSeedDir = root.appending(path: "Resources/\(BeamUserSeedBuilder.folderName)", directoryHint: .isDirectory)
+            if includeUserData {
+                setProgress(
+                    kind: .exportBeamIPA, title: opTitle,
+                    stage: "Packing your profile, settings, accounts & saves…",
+                    stepIndex: 1, stepCount: 4, fraction: 0.14,
+                    startedAt: startedAt
+                )
+                _ = try await BeamUserSeedBuilder.stagePersonalSeed(
+                    into: userSeedDir,
+                    library: library,
+                    settings: library.settings,
+                    deviceName: "Exported iOS Beam"
+                )
+            } else {
+                try BeamUserSeedBuilder.writeEmpty(into: userSeedDir)
+            }
+
+            setProgress(
+                kind: .exportBeamIPA, title: opTitle,
+                stage: "Generating Xcode project…",
+                stepIndex: 2, stepCount: 4, fraction: 0.22,
+                startedAt: startedAt
             )
             // Unsigned IPA for SideStore + GetMoreRam / Feather: never bake memory entitlements.
             try await IOSWidgetInstaller.runXcodeGen(
@@ -2390,7 +2695,14 @@ enum IOSWidgetInstaller {
             let scheme = try await XcodeSigning.scheme(project: xcodeproj, titleID: spec.projectName)
             let dd = root.appending(path: "dd-unsigned")
             BeamIOSInstaller.cleanStaleAppProducts(in: dd)
-            statusText = "Building unsigned NX 18 Beam IPA…"
+            setProgress(
+                kind: .exportBeamIPA, title: opTitle,
+                stage: "Building unsigned NX 18 Beam IPA…",
+                stepIndex: 3, stepCount: 4, fraction: 0.28,
+                startedAt: startedAt
+            )
+            let buildTicker = startStageTicker(startFraction: 0.28, capFraction: 0.80, halfLifeSeconds: 18)
+            defer { buildTicker.cancel() }
             var exportArgs = [
                 "xcodebuild", "-project", xcodeproj.path,
                 "-scheme", scheme, "-configuration", "Release",
@@ -2411,6 +2723,7 @@ enum IOSWidgetInstaller {
             }
             exportArgs.append("build")
             let res = try await Tool.run("/usr/bin/xcrun", exportArgs)
+            buildTicker.cancel()
             guard res.code == 0 else {
                 throw DeviceError.signing(XcodeSigning.signingMessage(res.out + res.err))
             }
@@ -2421,6 +2734,16 @@ enum IOSWidgetInstaller {
             ) else {
                 throw DeviceError.noApp
             }
+            let appBytes = Self.recursiveSize(of: builtApp)
+            setProgress(
+                kind: .exportBeamIPA, title: opTitle,
+                stage: "Compressing \(destination.lastPathComponent)…",
+                stepIndex: 4, stepCount: 4, fraction: 0.85,
+                totalBytes: appBytes > 0 ? appBytes : nil,
+                startedAt: startedAt
+            )
+            let zipTicker = startStageTicker(startFraction: 0.85, capFraction: 0.98, halfLifeSeconds: 6)
+            defer { zipTicker.cancel() }
             let stage = root.appending(path: "ipa-stage")
             try? FileManager.default.removeItem(at: stage)
             let payload = stage.appending(path: "Payload", directoryHint: .isDirectory)
@@ -2429,12 +2752,22 @@ enum IOSWidgetInstaller {
             try FileManager.default.copyItem(at: builtApp, to: dstApp)
             try? FileManager.default.removeItem(at: destination)
             let zip = try await Tool.run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", payload.path, destination.path])
+            zipTicker.cancel()
             try? FileManager.default.removeItem(at: stage)
             guard zip.code == 0 else {
                 throw DeviceError.failed("Could not zip NX 18 Beam IPA: \(zip.err)")
             }
+            setProgress(
+                kind: .exportBeamIPA, title: opTitle,
+                stage: "Exported \(destination.lastPathComponent)",
+                stepIndex: 4, stepCount: 4, fraction: 1.0,
+                transferredBytes: appBytes > 0 ? appBytes : nil,
+                totalBytes: appBytes > 0 ? appBytes : nil,
+                startedAt: startedAt
+            )
             lastSucceeded = true
-            lastMessage = "Exported \(destination.lastPathComponent) with \(pending.count) game\(pending.count == 1 ? "" : "s")."
+            let modeNote = includeUserData ? " (pre-populated with your profile, accounts & saves)" : " (clean shareable IPA)"
+            lastMessage = "Exported \(destination.lastPathComponent)\(modeNote)."
         } catch {
             lastSucceeded = false
             lastMessage = error.localizedDescription
@@ -2451,7 +2784,8 @@ enum IOSWidgetInstaller {
         guard !isWorking else { return }
         isWorking = true
         lastMessage = nil
-        defer { isWorking = false; statusText = "" }
+        let startedAt = Date.now
+        defer { isWorking = false; statusText = ""; activeTelemetry = nil }
 
         guard let game = library.games.first(where: { $0.id == gameID }),
               let titleID = game.identity?.titleId.uppercased(), !titleID.isEmpty else {
@@ -2470,8 +2804,14 @@ enum IOSWidgetInstaller {
             return
         }
 
+        let opTitle = "Beaming \(game.title) to \(device.name)"
         do {
-            statusText = "Checking NX 18 Beam on \(device.name)…"
+            setProgress(
+                kind: .pushCartridge, title: opTitle,
+                stage: "Checking NX 18 Beam on \(device.name)…",
+                stepIndex: 1, stepCount: 4, fraction: 0.03,
+                startedAt: startedAt, gameID: gameID, titleID: titleID, deviceName: device.name
+            )
             let liveApps = try await DeviceCtl.apps(on: device.id)
             library.setDeviceApps(liveApps, on: device.id)
             guard let beamBundleID = IOSWidgetInstaller.hubBundleID(on: liveApps) else {
@@ -2528,7 +2868,12 @@ enum IOSWidgetInstaller {
                     }
 
                     await MainActor.run { [weak self] in
-                        self?.statusText = "Staging \(gameTitle) Virtual Cart for iOS…"
+                        self?.setProgress(
+                            kind: .pushCartridge, title: opTitle,
+                            stage: "Staging \(gameTitle) Virtual Cart for iOS…",
+                            stepIndex: 1, stepCount: 4, fraction: 0.08,
+                            startedAt: startedAt, gameID: gameID, titleID: titleID, deviceName: device.name
+                        )
                     }
                     let virtualArchiveTarget = archivesDir.appending(path: "\(titleID).nx")
                     let resultJSON = tempBase.appending(path: "build_result.json")
@@ -2585,7 +2930,12 @@ enum IOSWidgetInstaller {
                         let currentMode = (metaObj["signed_mode"] as? String ?? "").lowercased()
                         if currentMode != "p12" && currentMode != "xcode-team" {
                             await MainActor.run { [weak self] in
-                                self?.statusText = "Signing Game_\(titleID).framework…"
+                                self?.setProgress(
+                                    kind: .pushCartridge, title: opTitle,
+                                    stage: "Signing Game_\(titleID).framework…",
+                                    stepIndex: 2, stepCount: 4, fraction: 0.14,
+                                    startedAt: startedAt, gameID: gameID, titleID: titleID, deviceName: device.name
+                                )
                             }
                             try await BeamIOSInstaller.signCartridgeFrameworkOnAPFS(frameworkDir, using: signingCtx)
                             metaObj["signed_mode"] = signingCtx.mode
@@ -2598,8 +2948,16 @@ enum IOSWidgetInstaller {
                     await BeamIOSInstaller.cleanAppleDoubleFiles(in: stagedGameDir)
 
                     // 1. Copy the .nx archive to Documents/Games/Carts/<TID>.nx
+                    let nxBytes = Self.recursiveSize(of: nxURL)
+                    let nxRate = TransferRateEstimator(totalBytes: nxBytes)
                     await MainActor.run { [weak self] in
-                        self?.statusText = "Sending \(nxURL.lastPathComponent) to \(device.name)…"
+                        self?.setProgress(
+                            kind: .pushCartridge, title: opTitle,
+                            stage: "Sending \(nxURL.lastPathComponent) to \(device.name)…",
+                            stepIndex: 3, stepCount: 4, fraction: 0.18,
+                            transferredBytes: 0, totalBytes: nxBytes > 0 ? nxBytes : nil,
+                            startedAt: startedAt, gameID: gameID, titleID: titleID, deviceName: device.name
+                        )
                     }
                     try await DeviceCtl.copyFile(
                         nxURL,
@@ -2607,17 +2965,36 @@ enum IOSWidgetInstaller {
                         on: device.id,
                         to: "Documents/Games/Carts/\(titleID).nx",
                         progress: { [weak self] frac in
+                            guard let sample = nxRate.record(fraction: frac) else { return }
+                            let overall = BeamTransferTelemetry.stageFraction(base: 0.18, span: 0.74, subFraction: frac)
                             let pct = min(max(Int((frac * 100).rounded()), 0), 100)
                             Task { @MainActor [weak self] in
                                 guard let self, self.isWorking else { return }
-                                self.statusText = "Sending \(gameTitle) Virtual Cart to \(device.name)… \(pct)%"
+                                self.setProgress(
+                                    kind: .pushCartridge, title: opTitle,
+                                    stage: "Sending \(gameTitle) Virtual Cart to \(device.name)… \(pct)%",
+                                    stepIndex: 3, stepCount: 4, fraction: overall,
+                                    transferredBytes: sample.transferredBytes,
+                                    totalBytes: sample.totalBytes > 0 ? sample.totalBytes : nil,
+                                    bytesPerSecond: sample.bytesPerSecond,
+                                    etaSeconds: sample.etaSeconds,
+                                    startedAt: startedAt, gameID: gameID, titleID: titleID, deviceName: device.name
+                                )
                             }
                         }
                     )
 
                     // 2. Copy the signed nx_virtual directory to Documents/Games/<TID>
+                    let metaBytes = Self.recursiveSize(of: stagedGameDir)
+                    let metaRate = TransferRateEstimator(totalBytes: metaBytes)
                     await MainActor.run { [weak self] in
-                        self?.statusText = "Installing \(gameTitle) cartridge metadata on \(device.name)…"
+                        self?.setProgress(
+                            kind: .pushCartridge, title: opTitle,
+                            stage: "Installing \(gameTitle) cartridge metadata on \(device.name)…",
+                            stepIndex: 4, stepCount: 4, fraction: 0.92,
+                            transferredBytes: 0, totalBytes: metaBytes > 0 ? metaBytes : nil,
+                            startedAt: startedAt, gameID: gameID, titleID: titleID, deviceName: device.name
+                        )
                     }
                     try await DeviceCtl.copyFile(
                         stagedGameDir,
@@ -2625,10 +3002,21 @@ enum IOSWidgetInstaller {
                         on: device.id,
                         to: "Documents/Games/\(titleID)",
                         progress: { [weak self] frac in
+                            guard let sample = metaRate.record(fraction: frac) else { return }
+                            let overall = BeamTransferTelemetry.stageFraction(base: 0.92, span: 0.07, subFraction: frac)
                             let pct = min(max(Int((frac * 100).rounded()), 0), 100)
                             Task { @MainActor [weak self] in
                                 guard let self, self.isWorking else { return }
-                                self.statusText = "Finalizing \(gameTitle) on \(device.name)… \(pct)%"
+                                self.setProgress(
+                                    kind: .pushCartridge, title: opTitle,
+                                    stage: "Finalizing \(gameTitle) on \(device.name)… \(pct)%",
+                                    stepIndex: 4, stepCount: 4, fraction: overall,
+                                    transferredBytes: sample.transferredBytes,
+                                    totalBytes: sample.totalBytes > 0 ? sample.totalBytes : nil,
+                                    bytesPerSecond: sample.bytesPerSecond,
+                                    etaSeconds: sample.etaSeconds,
+                                    startedAt: startedAt, gameID: gameID, titleID: titleID, deviceName: device.name
+                                )
                             }
                         }
                     )
@@ -2637,7 +3025,12 @@ enum IOSWidgetInstaller {
 
                 // Legacy flat-build fallback when no .nx Virtual Cart exists yet.
                 await MainActor.run { [weak self] in
-                    self?.statusText = "Staging \(gameTitle) cartridge…"
+                    self?.setProgress(
+                        kind: .pushCartridge, title: opTitle,
+                        stage: "Staging \(gameTitle) cartridge…",
+                        stepIndex: 1, stepCount: 4, fraction: 0.08,
+                        startedAt: startedAt, gameID: gameID, titleID: titleID, deviceName: device.name
+                    )
                 }
                 var manifest = try await BeamIOSInstaller.stageCartridge(
                     titleID: titleID,
@@ -2664,7 +3057,12 @@ enum IOSWidgetInstaller {
                 if FileManager.default.fileExists(atPath: frameworkDir.path),
                    let signingCtx {
                     await MainActor.run { [weak self] in
-                        self?.statusText = "Signing Game_\(titleID).framework…"
+                        self?.setProgress(
+                            kind: .pushCartridge, title: opTitle,
+                            stage: "Signing Game_\(titleID).framework…",
+                            stepIndex: 2, stepCount: 4, fraction: 0.15,
+                            startedAt: startedAt, gameID: gameID, titleID: titleID, deviceName: device.name
+                        )
                     }
                     try await BeamIOSInstaller.signCartridgeFrameworkOnAPFS(frameworkDir, using: signingCtx)
                     manifest.signed_mode = signingCtx.mode
@@ -2674,8 +3072,16 @@ enum IOSWidgetInstaller {
                     try encoder.encode(manifest).write(to: stageRoot.appending(path: "cartridge.json"), options: .atomic)
                 }
 
+                let stageBytes = Self.recursiveSize(of: stageRoot)
+                let stageRate = TransferRateEstimator(totalBytes: stageBytes)
                 await MainActor.run { [weak self] in
-                    self?.statusText = "Sending \(gameTitle) to \(device.name)…"
+                    self?.setProgress(
+                        kind: .pushCartridge, title: opTitle,
+                        stage: "Sending \(gameTitle) to \(device.name)…",
+                        stepIndex: 3, stepCount: 4, fraction: 0.18,
+                        transferredBytes: 0, totalBytes: stageBytes > 0 ? stageBytes : nil,
+                        startedAt: startedAt, gameID: gameID, titleID: titleID, deviceName: device.name
+                    )
                 }
                 try await DeviceCtl.copyFile(
                     stageRoot,
@@ -2683,16 +3089,32 @@ enum IOSWidgetInstaller {
                     on: device.id,
                     to: "Documents/Games/\(titleID)",
                     progress: { [weak self] frac in
+                        guard let sample = stageRate.record(fraction: frac) else { return }
+                        let overall = BeamTransferTelemetry.stageFraction(base: 0.18, span: 0.80, subFraction: frac)
                         let pct = min(max(Int((frac * 100).rounded()), 0), 100)
                         Task { @MainActor [weak self] in
                             guard let self, self.isWorking else { return }
-                            self.statusText = "Sending \(gameTitle) to \(device.name)… \(pct)%"
+                            self.setProgress(
+                                kind: .pushCartridge, title: opTitle,
+                                stage: "Sending \(gameTitle) to \(device.name)… \(pct)%",
+                                stepIndex: 3, stepCount: 4, fraction: overall,
+                                transferredBytes: sample.transferredBytes,
+                                totalBytes: sample.totalBytes > 0 ? sample.totalBytes : nil,
+                                bytesPerSecond: sample.bytesPerSecond,
+                                etaSeconds: sample.etaSeconds,
+                                startedAt: startedAt, gameID: gameID, titleID: titleID, deviceName: device.name
+                            )
                         }
                     }
                 )
             }
 
-            statusText = "Updating widget snapshot…"
+            setProgress(
+                kind: .pushCartridge, title: opTitle,
+                stage: "Updating widget snapshot…",
+                stepIndex: 4, stepCount: 4, fraction: 0.99,
+                startedAt: startedAt, gameID: gameID, titleID: titleID, deviceName: device.name
+            )
             IOSWidgetManager.syncConnectedDevicesInBackground(library: library)
             lastSucceeded = true
             lastMessage = "Sent \(game.title) to NX 18 Beam on \(device.name)."

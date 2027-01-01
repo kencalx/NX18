@@ -104,6 +104,17 @@ if [[ ! -f "$WIDGET_SEED_DIR/snapshot.json" ]]; then
 JSON
 fi
 
+# 3a. Always reset NX18UserSeed to a clean unpopulated marker for CLI builds so unsigned tester IPAs never bundle personal data.
+USER_SEED_DIR="$RES_DIR/NX18UserSeed"
+rm -rf "$USER_SEED_DIR"
+mkdir -p "$USER_SEED_DIR"
+cat > "$USER_SEED_DIR/manifest.json" <<'JSON'
+{
+  "populated": false,
+  "schema": 1
+}
+JSON
+
 # 3b. Sync shared dynamic profile & C-ABI headers into Sources/Boot/ (runtime_profile.c comes from libnx18_ios_host.a)
 rm -f "$SCRIPT_DIR/Sources/Boot/runtime_profile.c"
 for fname in nx18_cartridge.h nx18_ios_core.h runtime_profile.h nx18_spvc.h nx18_xlate.h nx18_offline_shaders.h nx18_ios_codecs.h nx18_ios_codecs.c nx18_capstone_py.h nx18_capstone_py.c romfs_image.h ui_font.h; do
@@ -247,9 +258,16 @@ echo "==> Generating NX18BeamIOS.xcodeproj via xcodegen..."
 xcodegen generate --spec "$SCRIPT_DIR/project.yml"
 
 MULTICAST_ON="${NX18_IOS_MULTICAST:-0}"
-NFC_ON="${NX18_IOS_NFC:-1}"
+NFC_ON="${NX18_IOS_NFC:-}"
 CLOUDKIT_ON="${NX18_IOS_CLOUDKIT:-}"
 APP_GROUP="${NX18_APP_GROUP:-}"
+if [[ -z "$NFC_ON" ]]; then
+  if [[ "$MULTICAST_ON" == "1" || -n "${NX18_TEAM_ID:-}" ]]; then
+    NFC_ON="1"
+  else
+    NFC_ON="0"
+  fi
+fi
 if [[ -z "$CLOUDKIT_ON" ]]; then
   if [[ "$MULTICAST_ON" == "1" || -n "${NX18_TEAM_ID:-}" ]]; then
     CLOUDKIT_ON="1"
@@ -258,6 +276,7 @@ if [[ -z "$CLOUDKIT_ON" ]]; then
   fi
 fi
 
+mkdir -p "$SCRIPT_DIR/Gen"
 if [[ "$MULTICAST_ON" == "1" || "$NFC_ON" == "1" || "$CLOUDKIT_ON" == "1" || -n "$APP_GROUP" ]]; then
   ENT_LABELS=""
   if [[ "$MULTICAST_ON" == "1" || "$CLOUDKIT_ON" == "1" ]]; then
@@ -268,7 +287,6 @@ if [[ "$MULTICAST_ON" == "1" || "$NFC_ON" == "1" || "$CLOUDKIT_ON" == "1" || -n 
   [[ "$CLOUDKIT_ON" == "1" ]] && ENT_LABELS="${ENT_LABELS:+$ENT_LABELS + }CloudKit"
   [[ -n "$APP_GROUP" ]] && ENT_LABELS="${ENT_LABELS:+$ENT_LABELS + }AppGroup($APP_GROUP)"
   echo "==> Enabling $ENT_LABELS in Gen/NX18BeamIOS.entitlements..."
-  mkdir -p "$SCRIPT_DIR/Gen"
   {
     cat <<'PLIST_HEAD'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -323,6 +341,14 @@ PLIST_AG
 </plist>
 PLIST_TAIL
   } > "$SCRIPT_DIR/Gen/NX18BeamIOS.entitlements"
+else
+  cat <<'PLIST_EMPTY' > "$SCRIPT_DIR/Gen/NX18BeamIOS.entitlements"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict/>
+</plist>
+PLIST_EMPTY
 fi
 
 if [[ -n "$APP_GROUP" ]]; then

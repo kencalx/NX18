@@ -28,6 +28,8 @@ final class PackagingManager {
     var hasProdKeys: Bool = false
     var isBusy: Bool = false
     var statusText: String?
+    var progressFraction: Double? = nil
+    var progressStepText: String? = nil
     var lastError: String?
     var lastGeneratedIPAURL: URL?
     var localServerURL: URL?
@@ -312,9 +314,15 @@ final class PackagingManager {
     ) async {
         isBusy = true
         lastError = nil
+        progressFraction = 0.08
+        progressStepText = "Preparing bundle"
         statusText = pendingLaunchGame.map { "Preparing \($0.name) for 1-slot refresh..." }
             ?? "Staging slim multi-cartridge NX 18 Beam IPA (code only, no RomFS)..."
-        defer { isBusy = false }
+        defer {
+            isBusy = false
+            progressFraction = nil
+            progressStepText = nil
+        }
 
         let docsURL = library.documentsURL
         let gamesRoot = library.gamesRootURL
@@ -338,6 +346,15 @@ final class PackagingManager {
             )
         }
 
+        let onStageProgress: @Sendable (Double, String) -> Void = { [weak self] frac, step in
+            Task { @MainActor [weak self] in
+                guard let self, self.isBusy else { return }
+                self.progressFraction = min(max(frac, 0), 1)
+                self.progressStepText = step
+                self.statusText = step
+            }
+        }
+
         let buildResult: Result<URL, Error> = await Task.detached(priority: .userInitiated) {
             do {
                 let fm = FileManager.default
@@ -346,11 +363,15 @@ final class PackagingManager {
                 try fm.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
                 defer { try? fm.removeItem(at: stagingRoot) }
 
+                onStageProgress(0.18, "Staging NX 18 Beam app bundle…")
                 try fm.copyItem(at: appBundleURL, to: stagedApp)
+                // Strip bundled NX18UserSeed so self-refresh stays slim and never re-bundles stale seeds.
+                try? fm.removeItem(at: stagedApp.appending(path: BeamUserSeedHydrator.folderName))
 
                 let frameworksDir = stagedApp.appending(path: "Frameworks", directoryHint: .isDirectory)
                 try fm.createDirectory(at: frameworksDir, withIntermediateDirectories: true)
 
+                onStageProgress(0.38, "Embedding cartridge frameworks…")
                 // Collect active Game_*.framework names currently installed under Documents/Games/.
                 var activeFrameworkSources: [String: URL] = [:]
                 if let gameDirs = try? fm.contentsOfDirectory(at: gamesRoot, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
@@ -373,12 +394,18 @@ final class PackagingManager {
                 }
 
                 // Embed ONLY lightweight Game_<TITLE_ID>.framework Mach-O code frameworks (no multi-GB RomFS!).
+                let fwCount = max(1, activeFrameworkSources.count)
+                var copiedIdx = 0
                 for (name, src) in activeFrameworkSources {
                     let dest = frameworksDir.appending(path: name, directoryHint: .isDirectory)
                     try? fm.removeItem(at: dest)
                     try fm.copyItem(at: src, to: dest)
+                    copiedIdx += 1
+                    let frac = 0.40 + 0.25 * (Double(copiedIdx) / Double(fwCount))
+                    onStageProgress(frac, "Embedding frameworks (\(copiedIdx)/\(activeFrameworkSources.count))…")
                 }
 
+                onStageProgress(0.72, "Packing slim NX 18 Beam IPA…")
                 let exportsDir = docsURL.appending(path: "Exports", directoryHint: .isDirectory)
                 try fm.createDirectory(at: exportsDir, withIntermediateDirectories: true)
                 let outIPA = exportsDir.appending(path: "NX18Beam.ipa")
@@ -406,6 +433,7 @@ final class PackagingManager {
                         NSLocalizedDescriptionKey: msg.isEmpty ? "nx18_pack_ipa_from_json failed (rc=\(rc))" : msg,
                     ])
                 }
+                onStageProgress(1.0, "IPA ready")
                 return .success(outIPA)
             } catch {
                 return .failure(error)
@@ -448,6 +476,17 @@ final class PackagingManager {
         statusText = "Exporting standalone IPA for \(game.name)..."
         defer { isBusy = false }
 
+        isBusy = true
+        lastError = nil
+        progressFraction = 0.08
+        progressStepText = "Staging standalone app…"
+        statusText = "Packaging \(game.name) as standalone IPA..."
+        defer {
+            isBusy = false
+            progressFraction = nil
+            progressStepText = nil
+        }
+
         let docsURL = library.documentsURL
         let gamesRootURL = library.gamesRootURL
         let appBundleURL = Bundle.main.bundleURL
@@ -455,6 +494,14 @@ final class PackagingManager {
         let gameName = game.name
         let nxRelpath = game.nxArchiveRelpath
         let activeVersion: Int64 = game.nxActiveVersion.map { Int64($0) } ?? -1
+        let onStageProgress: @Sendable (Double, String) -> Void = { [weak self] frac, step in
+            Task { @MainActor [weak self] in
+                guard let self, self.isBusy else { return }
+                self.progressFraction = min(max(frac, 0), 1)
+                self.progressStepText = step
+                self.statusText = step
+            }
+        }
 
         let exportResult: Result<URL, Error> = await Task.detached(priority: .userInitiated) {
             do {
@@ -465,10 +512,13 @@ final class PackagingManager {
                 try fm.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
                 defer { try? fm.removeItem(at: stagingRoot) }
 
+                onStageProgress(0.16, "Staging \(gameName) app bundle…")
                 try fm.copyItem(at: appBundleURL, to: stagedApp)
 
-                // Strip Beam widget/activity PlugIns from standalone per-game export.
+                // Strip Beam widget/activity PlugIns and personal NX18UserSeed from standalone per-game export.
                 try? fm.removeItem(at: stagedApp.appending(path: "PlugIns"))
+                try? fm.removeItem(at: stagedApp.appending(path: BeamUserSeedHydrator.folderName))
+                onStageProgress(0.32, "Copying game framework & shaders…")
 
                 // Inject only this game's framework, dm/, msl/, pso/, aoc/, art/.
                 let frameworksDir = stagedApp.appending(path: "Frameworks", directoryHint: .isDirectory)
@@ -580,10 +630,12 @@ final class PackagingManager {
                     }
                 }
 
-                // Strip stale host code signature & provisioning profile so SideStore / AltStore /
-                // Feather / Xcode can cleanly re-sign the exported standalone IPA.
+                // Strip stale host code signature, provisioning profile & personal NX18UserSeed so SideStore / AltStore /
+                // Feather / Xcode can cleanly re-sign the exported standalone IPA without leaking personal data.
                 try? fm.removeItem(at: stagedApp.appending(path: "_CodeSignature"))
                 try? fm.removeItem(at: stagedApp.appending(path: "embedded.mobileprovision"))
+                try? fm.removeItem(at: stagedApp.appending(path: BeamUserSeedHydrator.folderName))
+                onStageProgress(0.76, "Packing standalone \(gameName) IPA…")
 
                 // Seed the player's Mii database snapshot into standalone IPAs (never bundles ~35 MB MiiModel).
                 let localMiis = NX18MiiPaths.localMiisRoot()

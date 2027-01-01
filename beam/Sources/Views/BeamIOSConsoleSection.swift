@@ -41,6 +41,14 @@ struct BeamSyncMacSettingsSection: View {
                     .foregroundStyle(NX18Palette.coral)
             }
 
+            if !server.activeOutgoingTransfers.isEmpty {
+                VStack(spacing: 8) {
+                    ForEach(server.activeOutgoingTransfers) { transfer in
+                        BeamTransferProgressCard(outgoing: transfer, compact: true)
+                    }
+                }
+            }
+
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
@@ -341,7 +349,9 @@ struct BeamIOSInstallerSettingsSection: View {
                 .disabled(mgr.isWorking)
             }
 
-            if mgr.isWorking {
+            if let telemetry = mgr.activeTelemetry, telemetry.kind != .pushCartridge {
+                BeamTransferProgressCard(telemetry: telemetry)
+            } else if mgr.isWorking {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text(mgr.statusText.isEmpty ? "Working…" : mgr.statusText)
@@ -353,6 +363,16 @@ struct BeamIOSInstallerSettingsSection: View {
                     .font(.caption)
                     .foregroundStyle(mgr.lastSucceeded ? NX18Palette.cyan : NX18Palette.coral)
             }
+
+            Toggle("Pre-populate my profile, accounts, saves & keys in exported IPA", isOn: Binding(
+                get: { settings.prepopulateExportedIPA },
+                set: { settings.prepopulateExportedIPA = $0 }
+            ))
+            .font(.callout)
+
+            Text("Direct installs to your device always pre-populate your setup. Turn this off when exporting a clean IPA to share with testers.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
             HStack(spacing: 10) {
                 Button("Install / Update Beam for iOS", systemImage: "arrow.down.app") {
@@ -368,7 +388,8 @@ struct BeamIOSInstallerSettingsSection: View {
                     panel.allowedContentTypes = [UTType(filenameExtension: "ipa") ?? .data]
                     panel.nameFieldStringValue = "NX 18 Beam.ipa"
                     if panel.runModal() == .OK, let url = panel.url {
-                        Task { await mgr.exportIPA(library: library, to: url) }
+                        let includeUserData = settings.prepopulateExportedIPA
+                        Task { await mgr.exportIPA(library: library, to: url, includeUserData: includeUserData) }
                     }
                 }
                 .disabled(mgr.isWorking)
@@ -391,33 +412,38 @@ struct BeamIOSInstallerSettingsSection: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(games) { game in
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(game.title).lineLimit(1)
-                                if game.identity?.isSwitch2 == true || game.identity?.titleId.uppercased().hasPrefix("0400") == true {
-                                    Text("Switch 2")
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(NX18Palette.cyan.opacity(0.16), in: Capsule())
-                                        .foregroundStyle(NX18Palette.cyan)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(game.title).lineLimit(1)
+                                    if game.identity?.isSwitch2 == true || game.identity?.titleId.uppercased().hasPrefix("0400") == true {
+                                        Text("Switch 2")
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(NX18Palette.cyan.opacity(0.16), in: Capsule())
+                                            .foregroundStyle(NX18Palette.cyan)
+                                    }
+                                }
+                                if let tid = game.identity?.titleId.uppercased() {
+                                    Text(tid)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
                                 }
                             }
-                            if let tid = game.identity?.titleId.uppercased() {
-                                Text(tid)
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Send to Beam") {
+                                if let d = chosen {
+                                    Task { await mgr.pushCartridgeToBeamIOS(gameID: game.id, on: d, library: library) }
+                                }
                             }
+                            .controlSize(.small)
+                            .disabled(chosen == nil || chosen?.connected == false || mgr.isWorking)
                         }
-                        Spacer()
-                        Button("Send to Beam") {
-                            if let d = chosen {
-                                Task { await mgr.pushCartridgeToBeamIOS(gameID: game.id, on: d, library: library) }
-                            }
+                        if let telemetry = mgr.activeTelemetry, telemetry.gameID == game.id {
+                            BeamTransferProgressCard(telemetry: telemetry, compact: true)
                         }
-                        .controlSize(.small)
-                        .disabled(chosen == nil || chosen?.connected == false || mgr.isWorking)
                     }
                 }
             }

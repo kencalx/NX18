@@ -1401,17 +1401,32 @@ struct BeamIOSConsoleRootView: View {
             .padding(.bottom, 26)
             .transition(.move(edge: .bottom).combined(with: .opacity))
         } else if packaging.isBusy, let status = packaging.statusText {
-            HStack(spacing: 10) {
-                ProgressView().tint(IOSWidgetTheme.cyan)
-                Text(status)
-                    .font(IOSWidgetFont.font(12.5, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    if packaging.progressFraction == nil {
+                        ProgressView().tint(IOSWidgetTheme.cyan)
+                    }
+                    Text(status)
+                        .font(IOSWidgetFont.font(12.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
+                    if let frac = packaging.progressFraction {
+                        Text("\(Int((min(max(frac, 0), 1) * 100).rounded()))%")
+                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(IOSWidgetTheme.cyan)
+                    }
+                }
+                if let frac = packaging.progressFraction {
+                    ProgressView(value: min(max(frac, 0), 1))
+                        .tint(IOSWidgetTheme.cyan)
+                }
             }
+            .frame(maxWidth: 420)
             .padding(.horizontal, 16)
             .padding(.vertical, 11)
-            .background(Capsule(style: .continuous).fill(.ultraThinMaterial))
-            .overlay(Capsule(style: .continuous).strokeBorder(IOSWidgetTheme.cyan.opacity(0.5), lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.ultraThinMaterial))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(IOSWidgetTheme.cyan.opacity(0.5), lineWidth: 1))
             .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
             .padding(.horizontal, 16)
             .padding(.bottom, 26)

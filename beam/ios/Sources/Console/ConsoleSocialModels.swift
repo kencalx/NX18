@@ -161,6 +161,20 @@ enum ConsoleSocialCrypto {
         return fresh
     }
 
+    /// Seeds a pre-populated `KeyBundle` from Mac Beam into Keychain only when this device does
+    /// not yet have a social identity, preserving the user's `NX-XXXX-XXXX-XXXX` Friend Code.
+    static func seedKeyBundleIfAbsent(_ data: Data) {
+        guard loadFromKeychain() == nil else { return }
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        guard let bundle = try? dec.decode(KeyBundle.self, from: data),
+              bundle.signingPrivateKey != nil,
+              bundle.agreementPrivateKey != nil else {
+            return
+        }
+        saveToKeychain(data)
+    }
+
     private static func writeRestricted(_ data: Data, to url: URL) {
         let fm = FileManager.default
         try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)

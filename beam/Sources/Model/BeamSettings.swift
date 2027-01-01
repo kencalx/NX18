@@ -394,6 +394,7 @@ enum BeamKeysDiscovery {
         zeroTierNetworkID = defaults.string(forKey: "zeroTierNetworkID") ?? ""
         ldnPeerHints = defaults.string(forKey: "ldnPeerHints") ?? ""
         beamSyncEnabled = defaults.bool(forKey: "beamSyncEnabled")
+        prepopulateExportedIPA = (defaults.object(forKey: "prepopulateExportedIPA") as? Bool) ?? true
         if defaults === UserDefaults.standard {
             applyAppearance()
         }
@@ -429,6 +430,7 @@ enum BeamKeysDiscovery {
     var zeroTierNetworkID: String { didSet { defaults.set(zeroTierNetworkID, forKey: "zeroTierNetworkID") } }
     var ldnPeerHints: String { didSet { defaults.set(ldnPeerHints, forKey: "ldnPeerHints") } }
     var beamSyncEnabled: Bool { didSet { defaults.set(beamSyncEnabled, forKey: "beamSyncEnabled") } }
+    var prepopulateExportedIPA: Bool { didSet { defaults.set(prepopulateExportedIPA, forKey: "prepopulateExportedIPA") } }
     var hasExplicitBeamSyncPreference: Bool { defaults.object(forKey: "beamSyncEnabled") != nil }
 
     nonisolated static func sanitizeZeroTierNetworkID(_ raw: String) -> String {

@@ -169,6 +169,15 @@ enum BeamDiagnosticsExporter {
             logTail = TesterReportSanitizer.sanitize(snippet.joined(separator: "\n"))
         }
 
+        if BundleIdentityStatus.readFromMainBundle().isMismatch {
+            let note = "Bundle ID: Mismatch (folder picker blocked)"
+            if let existing = statusSummary, !existing.isEmpty {
+                statusSummary = existing + " · " + note
+            } else {
+                statusSummary = note
+            }
+        }
+
         return TesterReportSanitizer.formatDiscordReport(
             platform: "iOS/iPadOS",
             appVersion: "\(appVer) (\(appBuild))",

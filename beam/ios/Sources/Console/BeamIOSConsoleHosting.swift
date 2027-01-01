@@ -153,6 +153,10 @@ final class ConsoleRouter {
 @objc(BeamIOSConsoleHosting)
 @MainActor
 final class BeamIOSConsoleHosting: NSObject {
+    @objc nonisolated static func applyBundledUserSeedIfNeeded() {
+        _ = BeamUserSeedHydrator.applyIfNeeded()
+    }
+
     @objc static func registerBackgroundTasks() {
         BeamBackgroundPSOPrewarm.shared.registerIfPermitted()
     }
