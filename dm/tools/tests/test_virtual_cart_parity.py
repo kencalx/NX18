@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import ctypes
+import gc
+import importlib.util
 import json
 import lzma
 import os
@@ -17,6 +19,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import unittest
 import zipfile
@@ -35,6 +38,93 @@ for _p in (str(TOOLS), str(GAMES), str(GFX_TOOLS)):
 import virtual_cart_tool as vct  # noqa: E402
 import bundle_ios_profiles as bip  # noqa: E402
 import ios_canonical_pipeline as icp  # noqa: E402
+from nso_asm import ADDI, ADRP, B  # noqa: E402
+
+
+def _build_macos_capstone_ext(out_dir: Path) -> Path:
+    ext = out_dir / '_nx18_capstone.so'
+    py_inc = sysconfig.get_paths().get('include', '')
+    if not py_inc or not (Path(py_inc) / 'Python.h').is_file():
+        raise unittest.SkipTest('Python.h not found for current interpreter')
+
+    cs_ios_dir = Path('/Volumes/LaCie/tools/capstone-ios')
+    cs_ios_inc = cs_ios_dir / 'include'
+    cs_ios_lib = cs_ios_dir / 'macosx' / 'libcapstone_macos.a'
+    link_args: list[str]
+    if (cs_ios_inc / 'capstone' / 'capstone.h').is_file() and cs_ios_lib.is_file():
+        cs_inc = cs_ios_inc
+        link_args = [str(cs_ios_lib)]
+    else:
+        try:
+            import capstone as _up_cs
+        except ImportError:
+            raise unittest.SkipTest('capstone not installed and /Volumes/LaCie/tools/capstone-ios unavailable') from None
+        cs_pkg = Path(_up_cs.__file__).resolve().parent
+        cs_inc = cs_pkg / 'include'
+        cs_dylib = cs_pkg / 'lib' / 'libcapstone.dylib'
+        if not (cs_inc / 'capstone' / 'capstone.h').is_file() or not cs_dylib.is_file():
+            raise unittest.SkipTest('capstone headers or libcapstone.dylib not found')
+        link_args = [str(cs_dylib), f'-Wl,-rpath,{cs_dylib.parent}']
+
+    cmd = [
+        'clang', '-O2', '-bundle', '-undefined', 'dynamic_lookup', '-std=c11',
+        '-Wall', '-Wextra', '-Wno-unused-parameter',
+        '-DNX18_HAS_OFFLINE_SHADERS=1',
+        f'-I{py_inc}',
+        f'-I{cs_inc}',
+        f'-I{REPO / "dm/host"}',
+        str(REPO / 'dm/host/nx18_capstone_py.c'),
+        *link_args,
+        '-o', str(ext),
+    ]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f'failed building _nx18_capstone test extension: {r.stderr or r.stdout}')
+    return ext
+
+
+def _load_ext_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_shim_capstone_package(native_ext):
+    """Load dm/tools/ios_py_shims/capstone into isolated sys.modules entries and return (pkg, saved_modules)."""
+    keys = ('_nx18_capstone', 'capstone', 'capstone.arm64', 'capstone.arm64_const')
+    saved = {k: sys.modules.get(k) for k in keys}
+    for k in keys:
+        sys.modules.pop(k, None)
+    sys.modules['_nx18_capstone'] = native_ext
+    pkg_dir = SHIMS_DIR / 'capstone'
+    spec = importlib.util.spec_from_file_location(
+        'capstone',
+        str(pkg_dir / '__init__.py'),
+        submodule_search_locations=[str(pkg_dir)],
+    )
+    assert spec is not None and spec.loader is not None
+    pkg = importlib.util.module_from_spec(spec)
+    sys.modules['capstone'] = pkg
+    try:
+        spec.loader.exec_module(pkg)
+    except BaseException:
+        for k in keys:
+            sys.modules.pop(k, None)
+            prev = saved[k]
+            if prev is not None:
+                sys.modules[k] = prev
+        raise
+    return pkg, saved
+
+
+def _restore_modules(saved: dict):
+    for k, v in saved.items():
+        if v is None:
+            sys.modules.pop(k, None)
+        else:
+            sys.modules[k] = v
 
 
 def _build_macos_codec_dylib(out_dir: Path) -> Path:
@@ -400,6 +490,233 @@ class TestCanonicalInProcessPipeline(unittest.TestCase):
                     (cli_out / fname).read_bytes(),
                     (inp_out / fname).read_bytes(),
                     f'{fname} mismatch between CLI and in-process patch_nso.py',
+                )
+
+
+class TestCapstoneShimParity(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import capstone as up_cs
+        except ImportError:
+            raise unittest.SkipTest('upstream capstone package not installed') from None
+        cls.up_cs = up_cs
+        cls._td = tempfile.TemporaryDirectory(prefix='nx18_cs_parity_')
+        cls.td = Path(cls._td.name)
+        cls.ext_path = _build_macos_capstone_ext(cls.td)
+        cls.native_ext = _load_ext_module('_nx18_capstone', cls.ext_path)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._td.cleanup()
+
+    def test_csinsn_and_cs_api_parity_against_upstream(self):
+        words = [
+            ADRP(8, 0x1000, 0x2000),             # adrp x8, #0x2000
+            0xAA1703E0,                           # mov x0, x23
+            ADDI(8, 8, 0x200),                    # add x8, x8, #0x200
+            0xF8410FE1,                           # ldr x1, [sp, #16]!
+            0xF8408502,                           # ldr x2, [x8], #8
+            0xAB020823,                           # adds x3, x1, x2, lsl #2
+            0x54000049,                           # b.ls #0x1020
+            B(0x101C, 0x1040) | 0x80000000,       # bl #0x1040
+            0xD61F0100,                           # br x8
+            0xD40004E1,                           # svc #0x27
+            0xD53BD040,                           # mrs x0, tpidrro_el0
+            0xD65F03C0,                           # ret
+        ]
+        code = struct.pack('<' + 'I' * len(words), *words)
+
+        up_cs = self.up_cs
+        up_md = up_cs.Cs(up_cs.CS_ARCH_ARM64, up_cs.CS_MODE_ARM)
+        up_md.detail = True
+        up_insns = list(up_md.disasm(code, 0x1000))
+
+        shim_cs, saved = _load_shim_capstone_package(self.native_ext)
+        try:
+            # Verify wildcard exports used by patch_nso.py (`from capstone import *`)
+            star_ns: dict = {}
+            exec('from capstone import *', star_ns)
+            for sym in (
+                'CS_GRP_JUMP', 'CS_GRP_CALL', 'CS_GRP_RET', 'CS_GRP_INT', 'CS_GRP_IRET',
+                'CS_AC_READ', 'CS_AC_WRITE', 'CsError', 'cs_version',
+            ):
+                self.assertIn(sym, star_ns, f'from capstone import * missing {sym}')
+                self.assertEqual(getattr(shim_cs, sym), getattr(up_cs, sym)) if isinstance(getattr(up_cs, sym), int) else None
+
+            sh_md = shim_cs.Cs(shim_cs.CS_ARCH_ARM64, shim_cs.CS_MODE_ARM)
+            sh_md.detail = True
+            # Upstream Cs.disasm and Cs.disasm_lite return iterators supporting next(...)
+            first_ins = next(sh_md.disasm(code[:4], 0x1000), None)
+            self.assertIsNotNone(first_ins)
+            assert first_ins is not None
+            self.assertEqual(first_ins.mnemonic, up_insns[0].mnemonic)
+            first_lite = next(sh_md.disasm_lite(code[:4], 0x1000), None)
+            self.assertEqual(first_lite, next(up_md.disasm_lite(code[:4], 0x1000), None))
+            self.assertIsNone(next(sh_md.disasm_lite(b'\xff\xff\xff\xff', 0x1000), None))
+            sh_insns = list(sh_md.disasm(code, 0x1000))
+
+            self.assertEqual(len(sh_insns), len(up_insns))
+            self.assertEqual(sh_md.reg_name(0, 'fallback'), up_md.reg_name(0, 'fallback'))
+
+            check_groups = (
+                up_cs.CS_GRP_JUMP, up_cs.CS_GRP_CALL, up_cs.CS_GRP_RET,
+                up_cs.CS_GRP_INT, up_cs.CS_GRP_IRET,
+            )
+            for u, s in zip(up_insns, sh_insns):
+                self.assertEqual(s.id, u.id)
+                self.assertEqual(s.address, u.address)
+                self.assertEqual(s.size, u.size)
+                self.assertEqual(bytes(s.bytes), bytes(u.bytes))
+                self.assertEqual(s.mnemonic, u.mnemonic)
+                self.assertEqual(s.op_str, u.op_str)
+                self.assertEqual(repr(s), repr(u))
+                self.assertEqual(s.insn_name(), u.insn_name())
+                self.assertEqual(s.groups, list(u.groups))
+                for g in check_groups:
+                    self.assertEqual(s.group(g), u.group(g))
+                    self.assertEqual(s.group_name(g), u.group_name(g))
+                self.assertEqual(s.reg_name(0), u.reg_name(0))
+                self.assertEqual(s.reg_name(0, 'fallback'), u.reg_name(0, 'fallback'))
+
+                u_rr, u_rw = u.regs_access()
+                s_rr, s_rw = s.regs_access()
+                self.assertEqual(s_rr, u_rr)
+                self.assertEqual(s_rw, u_rw)
+                for r in (*u_rr, *u_rw):
+                    self.assertEqual(s.reg_name(r), u.reg_name(r))
+                # Mutating returned regs_access list must not corrupt cached state
+                s_rr.append(99999)
+                self.assertEqual(s.regs_access()[0], u_rr)
+
+                self.assertEqual(list(s.regs_read), list(u.regs_read))
+                self.assertEqual(list(s.regs_write), list(u.regs_write))
+                for r in (*u.regs_read, *u.regs_write, 0):
+                    self.assertEqual(s.reg_read(r), u.reg_read(r))
+                    self.assertEqual(s.reg_write(r), u.reg_write(r))
+
+                self.assertEqual(s.cc, u.cc)
+                self.assertEqual(s.update_flags, u.update_flags)
+                self.assertEqual(s.writeback, u.writeback)
+                self.assertEqual(s.post_index, u.post_index)
+
+                self.assertEqual(len(s.operands), len(u.operands))
+                for op_t in (up_cs.CS_OP_REG, up_cs.CS_OP_IMM, up_cs.CS_OP_MEM):
+                    self.assertEqual(s.op_count(op_t), u.op_count(op_t))
+                    found_s = s.op_find(op_t, 1)
+                    found_u = u.op_find(op_t, 1)
+                    self.assertEqual(found_s is None, found_u is None)
+                    if found_s is not None and found_u is not None:
+                        self.assertEqual(found_s.type, found_u.type)
+
+                for sop, uop in zip(s.operands, u.operands):
+                    self.assertEqual(sop.type, uop.type)
+                    self.assertEqual(sop.reg, uop.reg)
+                    self.assertEqual(sop.imm, uop.imm)
+                    self.assertEqual(sop.access, uop.access)
+                    self.assertEqual(sop.ext, uop.ext)
+                    self.assertEqual(sop.vas, uop.vas)
+                    self.assertEqual(sop.vector_index, uop.vector_index)
+                    self.assertEqual(sop.shift.type, uop.shift.type)
+                    self.assertEqual(sop.shift.value, uop.shift.value)
+                    if uop.type == up_cs.CS_OP_MEM:
+                        self.assertEqual(sop.mem.base, uop.mem.base)
+                        self.assertEqual(sop.mem.index, uop.mem.index)
+                        self.assertEqual(sop.mem.disp, uop.mem.disp)
+
+            # Parent Cs lifetime safety: temporary Cs dropped and GC'd before ins.reg_name()
+            def _make_orphan_insn():
+                tmp_md = shim_cs.Cs(shim_cs.CS_ARCH_ARM64, shim_cs.CS_MODE_ARM)
+                tmp_md.detail = True
+                return list(tmp_md.disasm(code[:4], 0x1000))[0]
+
+            ins_only = _make_orphan_insn()
+            gc.collect()
+            self.assertEqual(ins_only.reg_name(ins_only.operands[0].reg), 'x8')
+        finally:
+            _restore_modules(saved)
+
+    def test_nso_match_and_in_process_patch_nso_with_shim(self):
+        # Build synthetic NSO0 with MOD0 + .eh_frame_hdr + zR CIE + FDEs.
+        # Function at 0x100 has ADRP x8 followed by `mov x0, x23` then `add x8, x8, #0x200`
+        # so nso_match.Image._body() MUST execute ins[j].reg_name(r) at line 160!
+        fn_words = [
+            ADRP(8, 0x100, 0x2000),  # adrp x8, #0x2000
+            0xAA1703E0,              # mov x0, x23  (non-ADRP/ADD reg writer between adrp & add)
+            ADDI(8, 8, 0x200),       # add x8, x8, #0x200
+            0xD40004E1,              # svc #0x27
+            0xD53BD040,              # mrs x0, tpidrro_el0
+            0xAA1203E1,              # mov x1, x18
+            0xD65F03C0,              # ret
+        ]
+        text = bytearray(0x4000)
+        struct.pack_into('<I', text, 4, 0x20)
+        text[0x20:0x24] = b'MOD0'
+        struct.pack_into('<ii', text, 0x30, 0x3000 - 0x20, 0x300C + 8 - 0x20)
+        text[0x3000:0x3004] = bytes((1, 0x1B, 3, 0x3B))
+        struct.pack_into('<iI', text, 0x3004, 0x3200 - 0x3004, 1)
+        struct.pack_into('<II', text, 0x3200, 16, 0)
+        text[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
+        struct.pack_into('<' + 'I' * len(fn_words), text, 0x100, *fn_words)
+        fde = 0x3240
+        struct.pack_into('<ii', text, 0x300C, 0x100 - 0x3000, fde - 0x3000)
+        struct.pack_into('<IIiI', text, fde, 16, fde + 4 - 0x3200, 0x100 - (fde + 8), len(fn_words) * 4)
+
+        ro = bytes(0x1000)
+        data = bytes(0x1000)
+        hdr = bytearray(0x100)
+        hdr[0:4] = b'NSO0'
+        struct.pack_into('<III', hdr, 0x10, 0x100, 0x0, len(text))
+        struct.pack_into('<III', hdr, 0x20, 0x100 + len(text), len(text), len(ro))
+        struct.pack_into('<III', hdr, 0x30, 0x100 + len(text) + len(ro), len(text) + len(ro), len(data))
+        struct.pack_into('<I', hdr, 0x3C, 0x1000)
+        # Unregistered build ID so patch_nso.py line 268 enters nso_match.resolve()
+        hdr[0x40:0x48] = bytes.fromhex('A1B2C3D4E5F60718')
+
+        full_img = bytes(text) + ro + data
+        import nso_match as up_nso_match
+        expected_fp = up_nso_match.Image(full_img, len(text)).fingerprint(0x100)
+
+        with tempfile.TemporaryDirectory(prefix='nx18_cs_nso_') as td:
+            root = Path(td)
+            nso_path = root / 'main'
+            nso_path.write_bytes(bytes(hdr) + full_img)
+            cli_out = root / 'cli_out'
+            inp_out = root / 'inp_out'
+            cli_out.mkdir()
+            inp_out.mkdir()
+
+            env = dict(os.environ, DM_GAME='0400C76024710000', DM_REWRITE_J='1')
+            r = subprocess.run(
+                [sys.executable, str(REPO / 'dm/tools/patch_nso.py'), str(nso_path), str(cli_out), 'main'],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr or r.stdout)
+
+            saved_nso_match = sys.modules.pop('nso_match', None)
+            _, saved_cs = _load_shim_capstone_package(self.native_ext)
+            try:
+                import nso_match as shim_nso_match
+                got_fp = shim_nso_match.Image(full_img, len(text)).fingerprint(0x100)
+                self.assertEqual(got_fp, expected_fp)
+
+                rc = icp._run_script_in_process(
+                    REPO / 'dm/tools/patch_nso.py',
+                    [str(nso_path), str(inp_out), 'main'],
+                    {'DM_GAME': '0400C76024710000', 'DM_REWRITE_J': '1'},
+                )
+                self.assertEqual(rc, 0)
+            finally:
+                sys.modules.pop('nso_match', None)
+                if saved_nso_match is not None:
+                    sys.modules['nso_match'] = saved_nso_match
+                _restore_modules(saved_cs)
+
+            for fname in ('main.patched.bin', 'main.fixups.tsv', 'main.gates.tsv', 'main.cuts.tsv'):
+                self.assertEqual(
+                    (cli_out / fname).read_bytes(),
+                    (inp_out / fname).read_bytes(),
+                    f'{fname} mismatch between CLI (upstream capstone) and in-process (shim capstone)',
                 )
 
 
