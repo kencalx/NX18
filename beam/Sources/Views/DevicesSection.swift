@@ -165,6 +165,7 @@ private struct BeamSingleAppCard: View {
     let chosenDevice: DeviceInfo?
     @Binding var deviceID: String?
     @State private var hasIOSBuild = false
+    @State private var showPairQRPopover = false
 
     private struct IOSBuildKey: Equatable {
         let gameID: UUID
@@ -198,6 +199,26 @@ private struct BeamSingleAppCard: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    Button {
+                        if !link.isRunning {
+                            settings.beamSyncEnabled = true
+                            link.start(library: library)
+                        } else {
+                            link.refreshAddresses()
+                        }
+                        showPairQRPopover = true
+                    } label: {
+                        Label("Pair QR", systemImage: "qrcode")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                    .help("Show Beam Link QR code to pair your iPhone or iPad")
+                    .popover(isPresented: $showPairQRPopover, arrowEdge: .bottom) {
+                        BeamLinkPairingQRCard(inline: false)
+                            .frame(width: 310)
+                            .padding(16)
+                    }
                     Label(
                         link.isRunning ? "Beam Link Active" : "Beam Link Off",
                         systemImage: link.isRunning ? "wifi" : "wifi.slash"

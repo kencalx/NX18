@@ -358,7 +358,7 @@ struct ConsoleBuildImportView: View {
                 Text("Fastest Way to Pair")
                     .font(IOSWidgetFont.font(13.5, weight: .bold))
                     .foregroundStyle(.white)
-                Text("Point your camera at the Beam Link QR code in Mac Beam › Settings › iOS & Widgets.")
+                Text("Point your camera at the Beam Link QR code in Mac Beam › Settings › iOS & Signing (or Multiplayer & LAN).")
                     .font(IOSWidgetFont.font(11))
                     .foregroundStyle(.white.opacity(0.68))
             }

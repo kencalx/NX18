@@ -17,6 +17,7 @@ struct BeamSyncMacSettingsSection: View {
 
     @State private var isTesting = false
     @State private var lastTest: SelfCheckResult?
+    @State private var showQRCode: Bool = BeamLinkServer.shared.pairedDevices.isEmpty
 
     var body: some View {
         let server = BeamLinkServer.shared
@@ -174,11 +175,21 @@ struct BeamSyncMacSettingsSection: View {
                         .font(.body.monospacedDigit().weight(.semibold))
                         .foregroundStyle(NX18Palette.cyan)
                         .textSelection(.enabled)
+                    Button(showQRCode ? "Hide QR" : "Show QR Code", systemImage: "qrcode") {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            showQRCode.toggle()
+                        }
+                    }
+                    .controlSize(.small)
                     Button("Regenerate") {
                         server.regeneratePairingCode()
                     }
                     .controlSize(.small)
                 }
+            }
+
+            if showQRCode {
+                BeamLinkPairingQRCard(inline: true)
             }
 
             if server.pairedDevices.isEmpty {
@@ -291,6 +302,7 @@ struct BeamIOSInstallerSettingsSection: View {
     @Environment(BeamSettings.self) private var settings
     @Binding var deviceID: String?
     @State private var builtIOSGames: [LibraryGame] = []
+    @State private var showPairQRPopover = false
 
     private struct BuiltGamesKey: Equatable {
         let revision: UInt64
@@ -393,6 +405,37 @@ struct BeamIOSInstallerSettingsSection: View {
                     }
                 }
                 .disabled(mgr.isWorking)
+
+                Button("Pair iPhone / iPad via QR…", systemImage: "qrcode") {
+                    if !BeamLinkServer.shared.isRunning {
+                        settings.beamSyncEnabled = true
+                        BeamLinkServer.shared.start(library: library)
+                    } else {
+                        BeamLinkServer.shared.refreshAddresses()
+                    }
+                    showPairQRPopover = true
+                }
+                .popover(isPresented: $showPairQRPopover, arrowEdge: .bottom) {
+                    BeamLinkPairingQRCard(inline: false)
+                        .frame(width: 310)
+                        .padding(16)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Label(
+                    BeamLinkServer.shared.isRunning
+                        ? "Wireless Beam Link ready on port \(BeamLinkServer.shared.port) — scan the QR code from NX 18 Beam on iPhone/iPad."
+                        : "Enable Beam Sync to pair wirelessly over Wi-Fi, Tailscale, or Apple Peer-to-Peer.",
+                    systemImage: BeamLinkServer.shared.isRunning ? "wifi" : "wifi.slash"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                Spacer(minLength: 6)
+                Button("Beam Sync Settings…") {
+                    library.requestedSettingsTab = .multiplayer
+                }
+                .controlSize(.small)
             }
         } header: {
             Text("NX 18 Beam for iOS (Console + Widgets)")
@@ -452,5 +495,155 @@ struct BeamIOSInstallerSettingsSection: View {
         } footer: {
             Text("Pushes built games into NX 18 Beam for iOS (1 App Slot) so multiple games live inside one app container. Separate Per-Game App installs remain available on each game's page.")
         }
+    }
+}
+
+/// Reusable Beam Link pairing QR code card (used inline in Settings › Multiplayer & LAN
+/// and in popovers from Settings › iOS & Signing and the per-game iPhone & iPad tab).
+struct BeamLinkPairingQRCard: View {
+    @Environment(Library.self) private var library
+    @Environment(BeamSettings.self) private var settings
+    var inline: Bool = false
+
+    @State private var selectedHost: String = ""
+    @State private var copiedLink: Bool = false
+
+    var body: some View {
+        let server = BeamLinkServer.shared
+        let addresses = server.localAddresses
+        let resolvedHost: String? = {
+            if !selectedHost.isEmpty, addresses.contains(selectedHost) { return selectedHost }
+            return server.preferredPairingHost
+        }()
+        let qrURL = server.pairingQRURL(host: resolvedHost)
+
+        VStack(alignment: inline ? .leading : .center, spacing: 12) {
+            if !inline {
+                HStack(spacing: 8) {
+                    Image(systemName: "qrcode")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(NX18Palette.cyan)
+                    Text("Pair with Beam Link QR")
+                        .font(.headline)
+                    Spacer()
+                }
+            }
+
+            if !server.isRunning {
+                VStack(alignment: inline ? .leading : .center, spacing: 8) {
+                    Text("Beam Sync is currently off. Turn it on to generate a pairing QR code for your iPhone or iPad.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(inline ? .leading : .center)
+                    Button("Enable Beam Sync & Generate QR", systemImage: "qrcode") {
+                        settings.beamSyncEnabled = true
+                        server.start(library: library)
+                        selectedHost = server.preferredPairingHost ?? ""
+                    }
+                    .buttonStyle(.glassProminent)
+                    .tint(NX18Palette.cyan)
+                    .controlSize(.small)
+                }
+            } else if let qrURL, let img = BeamQRCodeRenderer.image(for: qrURL.absoluteString) {
+                let content = Group {
+                    Image(nsImage: img)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 148, height: 148)
+                        .padding(10)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.black.opacity(0.10), lineWidth: 1)
+                        )
+
+                    VStack(alignment: inline ? .leading : .center, spacing: 6) {
+                        Text("Scan in NX 18 Beam on iPhone or iPad")
+                            .font(.callout.weight(.semibold))
+                        Text("Code: \(formattedCode(server.pairingCode))")
+                            .font(.system(size: 15, weight: .bold, design: .monospaced))
+                            .foregroundStyle(NX18Palette.cyan)
+                            .textSelection(.enabled)
+                        if let host = resolvedHost {
+                            Text("\(host):\(server.port)")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                        if addresses.count > 1 {
+                            Picker("Address", selection: Binding(
+                                get: { resolvedHost ?? "" },
+                                set: { selectedHost = $0 }
+                            )) {
+                                ForEach(addresses, id: \.self) { ip in
+                                    Text(ip).tag(ip)
+                                }
+                            }
+                            .labelsHidden()
+                            .controlSize(.small)
+                            .frame(maxWidth: 190)
+                        }
+                        HStack(spacing: 8) {
+                            Button("Regenerate", systemImage: "arrow.clockwise") {
+                                server.regeneratePairingCode()
+                            }
+                            .controlSize(.small)
+                            Button(copiedLink ? "Copied!" : "Copy Link", systemImage: copiedLink ? "checkmark" : "doc.on.doc") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(qrURL.absoluteString, forType: .string)
+                                copiedLink = true
+                                Task {
+                                    try? await Task.sleep(for: .seconds(2))
+                                    copiedLink = false
+                                }
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
+                if inline {
+                    HStack(alignment: .center, spacing: 16) {
+                        content
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.primary.opacity(0.05))
+                    )
+                } else {
+                    VStack(alignment: .center, spacing: 12) {
+                        content
+                    }
+                }
+            } else {
+                VStack(alignment: inline ? .leading : .center, spacing: 8) {
+                    Text("No active LAN or Tailscale IPv4 address found yet. Connect this Mac to Wi-Fi or Ethernet and refresh.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(inline ? .leading : .center)
+                    Button("Refresh Network Addresses", systemImage: "arrow.clockwise") {
+                        server.refreshAddresses()
+                        selectedHost = server.preferredPairingHost ?? ""
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
+        .onAppear {
+            if server.isRunning && server.localAddresses.isEmpty {
+                server.refreshAddresses()
+            }
+            if selectedHost.isEmpty {
+                selectedHost = server.preferredPairingHost ?? ""
+            }
+        }
+    }
+
+    private func formattedCode(_ code: String) -> String {
+        guard code.count == 6 else { return code }
+        return "\(code.prefix(3)) \(code.suffix(3))"
     }
 }

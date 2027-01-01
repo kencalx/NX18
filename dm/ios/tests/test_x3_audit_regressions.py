@@ -345,6 +345,35 @@ class X3AuditRegressions(unittest.TestCase):
         self.assertIn('BoxWithConstraints(', hero)
         self.assertIn('val compact = maxWidth < 600.dp', hero)
 
+    def test_nx18_card_vertical_scroll_fallback_and_beam_link_qr_generator(self):
+        card = read('dm/ios/Sources/NX18Card.swift')
+        self.assertIn('ViewThatFits(in: .vertical)', card)
+        self.assertIn('private var scrollingCardBody: some View', card)
+        self.assertIn('.scrollBounceBehavior(.basedOnSize)', card)
+
+        launcher = read('dm/ios/Sources/Launcher.swift')
+        self.assertIn('maxHeight: max(220, g.size.height - topPad - bottomPad)', launcher)
+
+        server = read('beam/Sources/Model/BeamLinkServer.swift')
+        self.assertIn('func pairingQRURL(', server)
+        self.assertIn('comps.scheme = "nx18beam"', server)
+        self.assertIn('comps.host = "pair"', server)
+
+        ios_sec = read('beam/Sources/Views/BeamIOSConsoleSection.swift')
+        self.assertIn('struct BeamLinkPairingQRCard: View', ios_sec)
+        self.assertIn('BeamQRCodeRenderer.image(for: qrURL.absoluteString)', ios_sec)
+        self.assertIn('Pair iPhone / iPad via QR…', ios_sec)
+
+        devices_sec = read('beam/Sources/Views/DevicesSection.swift')
+        self.assertIn('BeamLinkPairingQRCard(inline: false)', devices_sec)
+
+        import_view = read('beam/ios/Sources/Console/ConsoleBuildImportView.swift')
+        self.assertNotIn('iOS & Widgets', import_view)
+        self.assertIn('iOS & Signing (or Multiplayer & LAN)', import_view)
+
+        signing = read('beam/ios/Sources/Console/SigningEnvironment.swift')
+        self.assertIn('Fix File Import', signing)
+
 
 if __name__ == '__main__':
     unittest.main()

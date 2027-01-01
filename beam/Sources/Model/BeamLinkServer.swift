@@ -1239,6 +1239,54 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         pairLockoutUntil = nil
     }
 
+    /// Best local IPv4 address for Beam Link QR pairing (prefers RFC1918 LAN addresses over VPN/Tailscale).
+    var preferredPairingHost: String? {
+        Self.selectPreferredPairingHost(from: localAddresses)
+    }
+
+    nonisolated static func selectPreferredPairingHost(from addresses: [String]) -> String? {
+        let cleaned = addresses
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return nil }
+        let isPrivateLAN: (String) -> Bool = { ip in
+            if ip.hasPrefix("192.168.") || ip.hasPrefix("10.") { return true }
+            if ip.hasPrefix("172.") {
+                let parts = ip.split(separator: ".")
+                if parts.count == 4, let second = Int(parts[1]), (16...31).contains(second) {
+                    return true
+                }
+            }
+            return false
+        }
+        return cleaned.first(where: isPrivateLAN) ?? cleaned.first
+    }
+
+    nonisolated static func buildPairingQRURL(host: String, port: UInt16, code: String) -> URL? {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty, port > 0, !trimmedCode.isEmpty else { return nil }
+        var comps = URLComponents()
+        comps.scheme = "nx18beam"
+        comps.host = "pair"
+        comps.queryItems = [
+            URLQueryItem(name: "host", value: trimmedHost),
+            URLQueryItem(name: "port", value: String(port)),
+            URLQueryItem(name: "code", value: trimmedCode),
+        ]
+        return comps.url
+    }
+
+    /// Builds `nx18beam://pair?host=<ip>&port=<port>&code=<code>` for iOS/Ray QR scanners.
+    func pairingQRURL(host overrideHost: String? = nil) -> URL? {
+        guard isRunning, port > 0 else { return nil }
+        let resolvedHost = overrideHost?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let host = (resolvedHost?.isEmpty == false ? resolvedHost : preferredPairingHost) else {
+            return nil
+        }
+        return Self.buildPairingQRURL(host: host, port: port, code: pairingCode)
+    }
+
     func revokeDevice(id: UUID) {
         pairedDevices.removeAll { $0.id == id }
         authSnapshot.update(from: pairedDevices)

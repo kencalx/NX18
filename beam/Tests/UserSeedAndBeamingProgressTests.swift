@@ -333,4 +333,29 @@ import Testing
         )
         #expect(abs(outgoing.fraction - 0.25) < 0.0001)
     }
+
+    @Test func beamLinkPairingQRURLPrefersPrivateLANAndEncodesExpectedQuery() throws {
+        let preferred = BeamLinkServer.selectPreferredPairingHost(from: [
+            "100.88.12.4",
+            "192.168.1.42",
+            "10.0.0.5",
+        ])
+        #expect(preferred == "192.168.1.42")
+
+        let tailscaleFallback = BeamLinkServer.selectPreferredPairingHost(from: ["100.88.12.4"])
+        #expect(tailscaleFallback == "100.88.12.4")
+
+        let url = try #require(BeamLinkServer.buildPairingQRURL(host: "192.168.1.42", port: 41818, code: "123456"))
+        #expect(url.scheme == "nx18beam")
+        #expect(url.host == "pair")
+        let comps = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        let items = Dictionary(uniqueKeysWithValues: (comps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        #expect(items["host"] == "192.168.1.42")
+        #expect(items["port"] == "41818")
+        #expect(items["code"] == "123456")
+
+        #expect(BeamLinkServer.buildPairingQRURL(host: "", port: 41818, code: "123456") == nil)
+        #expect(BeamLinkServer.buildPairingQRURL(host: "192.168.1.42", port: 0, code: "123456") == nil)
+        #expect(BeamLinkServer.buildPairingQRURL(host: "192.168.1.42", port: 41818, code: "") == nil)
+    }
 }

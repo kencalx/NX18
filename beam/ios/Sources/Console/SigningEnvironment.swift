@@ -401,7 +401,7 @@ enum BundleIdentityStatus: Sendable, Equatable {
         case .matched:
             return nil
         case .mismatch(let bundleID, let signedID):
-            return "iOS blocks folder access (Code 257) because this app's Bundle ID (\(bundleID)) does not match its signing profile (\(signedID)). Re-sign with a Wildcard cert or matching Bundle ID (or SideStore / AltStore), or use Import Profile Files below."
+            return "iOS blocks folder access (Code 257) because this app's Bundle ID (\(bundleID)) does not match its signing profile (\(signedID)). Re-sign keeping the original Bundle ID (in FlareStore, also enable Fix File Import before signing), use SideStore / AltStore, or use Import Profile Files below."
         }
     }
 

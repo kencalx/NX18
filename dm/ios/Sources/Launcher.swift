@@ -1656,15 +1656,17 @@ struct LauncherView: View {
                     .ignoresSafeArea().contentShape(Rectangle()).onTapGesture { closeCard() }
                     .accessibilityLabel("Close the NX 18 card").accessibilityAddTraits(.isButton)
                 let canFrameMedia = artwork.art != nil || heroVideoActive
+                let topPad: CGFloat = wide ? 22 : 44
+                let bottomPad: CGFloat = 18
                 NX18Card(gameVersion: version, focused: pad.connected ? cardFocus : nil, glyphs: pad.connected ? pad.glyphs : nil, close: { closeCard() }, art: canFrameMedia,
-                         profileRows: cardProfileRows, scrolls: wide && verticalSizeClass == .compact,   // short of height (iPhone landscape): the body scrolls
+                         profileRows: cardProfileRows, scrolls: wide && verticalSizeClass == .compact,   // ViewThatFits also scrolls automatically whenever vertical space is tighter than cardBody
                          adjustArt: canFrameMedia ? { closeCard(); beginFraming() } : nil,
                          gateAtStartOn: !m.skipAtStart,
                          gateAtStartLocked: launcherFromEnv,
                          toggleGateAtStart: { if !launcherFromEnv { m.skipAtStart.toggle() } })
                     .frame(width: w)
-                    .frame(maxHeight: g.size.height - (wide ? 32 : 56), alignment: .top)
-                    .padding(.leading, 16).padding(.top, wide ? 22 : 44)
+                    .frame(maxHeight: max(220, g.size.height - topPad - bottomPad), alignment: .top)
+                    .padding(.leading, 16).padding(.top, topPad)
             }
         }
         .transition(.opacity)

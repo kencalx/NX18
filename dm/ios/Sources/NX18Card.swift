@@ -55,14 +55,13 @@ struct NX18Card: View {
         VStack(alignment: .leading, spacing: 14) {
             header
             if scrolls {
-                ScrollViewReader { sv in
-                    // Room inside the scroll view's clip for the focus rings (drawn 3 pt outside their rows) and the picture, given back outside so the rows keep their place
-                    ScrollView { cardBody.padding(.horizontal, 5).padding(.top, 5).padding(.bottom, 9) }
-                        .padding(.horizontal, -5).padding(.top, -5)
-                        .scrollIndicators(.hidden)
-                        .onChange(of: focused) { _, f in if let f { withAnimation(.easeOut(duration: 0.15)) { sv.scrollTo(f, anchor: .center) } } }
+                scrollingCardBody
+            } else {
+                ViewThatFits(in: .vertical) {
+                    cardBody
+                    scrollingCardBody
                 }
-            } else { cardBody }
+            }
         }
         .padding(16)
         .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(GateColor.slab))   // the solid inner fill every text sits on (concentric iOS/macOS 27 geometry)
@@ -80,6 +79,17 @@ struct NX18Card: View {
         #endif
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
+    }
+
+    private var scrollingCardBody: some View {
+        ScrollViewReader { sv in
+            // Room inside the scroll view's clip for the focus rings (drawn 3 pt outside their rows) and the picture, given back outside so the rows keep their place
+            ScrollView { cardBody.padding(.horizontal, 5).padding(.top, 5).padding(.bottom, 9) }
+                .padding(.horizontal, -5).padding(.top, -5)
+                .scrollIndicators(.hidden)
+                .scrollBounceBehavior(.basedOnSize)
+                .onChange(of: focused) { _, f in if let f { withAnimation(.easeOut(duration: 0.15)) { sv.scrollTo(f, anchor: .center) } } }
+        }
     }
 
     private var header: some View {
