@@ -64,6 +64,7 @@ targets:
       - sdk: WidgetKit.framework
       - sdk: AppIntents.framework
       - sdk: SceneKit.framework
+      - sdk: ModelIO.framework
       - sdk: QuickLook.framework
       - sdk: Network.framework
       - sdk: CloudKit.framework

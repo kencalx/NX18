@@ -88,6 +88,7 @@ public enum NX18MiiStudioEditorBounds {
 public struct NX18MiiStudioDashboardCard: View {
     @State private var store = NX18MiiStore.shared
     @State private var editingMii: NX18MiiCharInfo?
+    @State private var viewingMii: NX18MiiCharInfo?
     @State private var showImportSheet = false
     @State private var showMiiFileImporter = false
     @State private var showModelImporter = false
@@ -141,6 +142,9 @@ public struct NX18MiiStudioDashboardCard: View {
         }
         .sheet(item: $editingMii) { target in
             NX18MiiStudioEditorSheet(initialMii: target, isNew: !store.miis.contains(where: { $0.createIDHex == target.createIDHex }))
+        }
+        .sheet(item: $viewingMii) { target in
+            NX18MiiPhotoStudioSheet(initialMii: target)
         }
         .sheet(isPresented: $showImportSheet) {
             importMiiCodeSheet
@@ -235,6 +239,31 @@ public struct NX18MiiStudioDashboardCard: View {
                             .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            Button {
+                                viewingMii = mii
+                            } label: {
+                                Label("Open in 3D Viewer…", systemImage: "camera.viewfinder")
+                            }
+                            Button {
+                                editingMii = mii
+                            } label: {
+                                Label("Edit Mii…", systemImage: "pencil")
+                            }
+                            if !isPrimary {
+                                Button {
+                                    store.setPrimary(createIDHex: mii.createIDHex)
+                                } label: {
+                                    Label("Set as Primary Mii", systemImage: "star")
+                                }
+                            }
+                            Divider()
+                            Button(role: .destructive) {
+                                store.delete(createIDHex: mii.createIDHex)
+                            } label: {
+                                Label("Delete Mii", systemImage: "trash")
+                            }
+                        }
                     }
                 }
                 .padding(.vertical, 2)
@@ -261,6 +290,13 @@ public struct NX18MiiStudioDashboardCard: View {
             .buttonStyle(.bordered)
 
             if let primary = store.primaryMii {
+                Button {
+                    viewingMii = primary
+                } label: {
+                    Label("3D Viewer", systemImage: "camera.viewfinder")
+                }
+                .buttonStyle(.bordered)
+
                 Button {
                     let model3D = store.hasMiiModelAssets ? NX18MiiModel3D.load(from: store.modelRoot) : nil
                     let ok = NX18MiiAvatarExporter.applyToProfile(primary, prefer3D: model3D != nil, model3D: model3D)
@@ -350,6 +386,10 @@ public struct NX18MiiStudioDashboardCard: View {
                             Task {
                                 defer { isSyncingMac = false }
                                 let (ok, msg) = await pullFn()
+                                if ok {
+                                    NX18MiiModel3D.invalidateCachedDefaultModel()
+                                    NX18MiiPortraitCache.invalidateAll()
+                                }
                                 feedbackIsError = !ok
                                 feedback = msg
                             }
@@ -446,6 +486,8 @@ public struct NX18MiiStudioDashboardCard: View {
             }
             do {
                 try await store.importMiiModel(from: url, prodKeysURL: keysURL)
+                NX18MiiModel3D.invalidateCachedDefaultModel()
+                NX18MiiPortraitCache.invalidateAll()
                 feedbackIsError = false
                 feedback = "Installed validated MiiModel (0100000000000802) 3D assets."
             } catch {
@@ -465,6 +507,7 @@ public struct NX18MiiStudioEditorSheet: View {
     @State private var category: NX18MiiStudioEditorCategory = .profile
     @State private var use3DPreview: Bool = false
     @State private var model3D: NX18MiiModel3D?
+    @State private var showPhotoStudio = false
     @State private var bannerMessage: String?
     @State private var bannerIsError = false
     public let isNew: Bool
@@ -499,6 +542,9 @@ public struct NX18MiiStudioEditorSheet: View {
                 model3D = NX18MiiModel3D.load(from: store.modelRoot)
                 use3DPreview = model3D != nil
             }
+        }
+        .sheet(isPresented: $showPhotoStudio) {
+            NX18MiiPhotoStudioSheet(initialMii: draft)
         }
     }
 
@@ -597,6 +643,15 @@ public struct NX18MiiStudioEditorSheet: View {
 
     private var quickExportButtons: some View {
         VStack(spacing: 6) {
+            Button {
+                showPhotoStudio = true
+            } label: {
+                Label("3D Viewer & Pose…", systemImage: "camera.viewfinder")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(NX18Palette.cyan)
+
             Button {
                 let ok = NX18MiiAvatarExporter.applyToProfile(draft, prefer3D: use3DPreview, model3D: model3D)
                 bannerIsError = !ok
@@ -796,10 +851,23 @@ public struct NX18MiiStudioEditorSheet: View {
     }
 
     private func miiSlider(_ title: String, value: Binding<UInt8>, range: ClosedRange<Int>) -> some View {
-        HStack(spacing: 10) {
+        let current = Int(value.wrappedValue)
+        return HStack(spacing: 8) {
             Text(title)
                 .font(.caption.weight(.medium))
                 .frame(width: 110, alignment: .leading)
+            Button {
+                value.wrappedValue = UInt8((current - 1).clamped(to: range))
+            } label: {
+                Image(systemName: "minus")
+                    .font(.caption2.weight(.bold))
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .disabled(current <= range.lowerBound)
+            .accessibilityLabel("Decrease \(title)")
+
             Slider(
                 value: Binding(
                     get: { Double(value.wrappedValue) },
@@ -809,10 +877,23 @@ public struct NX18MiiStudioEditorSheet: View {
                 step: 1
             )
             .tint(NX18Palette.cyan)
+
+            Button {
+                value.wrappedValue = UInt8((current + 1).clamped(to: range))
+            } label: {
+                Image(systemName: "plus")
+                    .font(.caption2.weight(.bold))
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .disabled(current >= range.upperBound)
+            .accessibilityLabel("Increase \(title)")
+
             Text("\(value.wrappedValue)")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
-                .frame(width: 32, alignment: .trailing)
+                .frame(width: 30, alignment: .trailing)
         }
     }
 

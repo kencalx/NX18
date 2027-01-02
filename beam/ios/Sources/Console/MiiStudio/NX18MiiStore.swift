@@ -61,8 +61,46 @@ public final class NX18MiiStore {
     public static let shared = NX18MiiStore()
     public static let maxActiveMiis = 100
 
+    public nonisolated static var isRunningUnderUnitTests: Bool {
+        if NSClassFromString("XCTestCase") != nil { return true }
+        let env = ProcessInfo.processInfo.environment
+        if env["XCTestConfigurationFilePath"] != nil || env["XCTestBundlePath"] != nil { return true }
+        let proc = ProcessInfo.processInfo.processName.lowercased()
+        return proc.contains("xctest") || proc.contains("swift-test")
+    }
+
+    private nonisolated static let leakedUnitTestFixtureTails: Set<Data> = {
+        var tails = Set<Data>()
+        tails.reserveCapacity(104)
+        func add(_ m: NX18MiiCharInfo) {
+            let d = m.toCharInfoData()
+            if d.count == 88 {
+                tails.insert(d.subdata(in: 16..<88))
+            }
+        }
+        var m1 = NX18MiiCharInfo.defaultMii(index: 0); m1.nickname = "First"; add(m1)
+        var m2 = NX18MiiCharInfo.defaultMii(index: 1); m2.nickname = "Second"; add(m2)
+        var s3 = NX18MiiCharInfo.random(gender: 0, seed: 0x11223344); s3.nickname = "InGame"; add(s3)
+        for i in 0..<98 {
+            var f = NX18MiiCharInfo.random(seed: UInt64(1000 + i))
+            f.nickname = "M\(i)"
+            add(f)
+        }
+        var macMii = NX18MiiCharInfo.defaultMii(index: 0); macMii.nickname = "MacMii"; add(macMii)
+        var iosMii = NX18MiiCharInfo.defaultMii(index: 2); iosMii.nickname = "IOSMii"; add(iosMii)
+        var overflow = NX18MiiCharInfo.random(seed: 999_999); overflow.nickname = "TooMany"; add(overflow)
+        return tails
+    }()
+
+    public nonisolated static func isLeakedUnitTestFixture(_ charInfoData: Data) -> Bool {
+        guard charInfoData.count == 88 else { return false }
+        return leakedUnitTestFixtureTails.contains(charInfoData.subdata(in: 16..<88))
+    }
+
     public let miisRoot: URL
     public let modelRoot: URL
+    public let allowsImplicitICloudSync: Bool
+    public let sanitizesLeakedTestFixtures: Bool
 
     public private(set) var miis: [NX18MiiCharInfo] = []
     public private(set) var primaryCreateID: String?
@@ -84,10 +122,18 @@ public final class NX18MiiStore {
 
     public init(
         miisRoot: URL = NX18MiiPaths.localMiisRoot(),
-        modelRoot: URL = NX18MiiPaths.localModelRoot()
+        modelRoot: URL = NX18MiiPaths.localModelRoot(),
+        allowsImplicitICloudSync: Bool? = nil,
+        sanitizesLeakedTestFixtures: Bool? = nil
     ) {
         self.miisRoot = miisRoot
         self.modelRoot = modelRoot
+        let isDefaultLocalStore =
+            miisRoot.standardizedFileURL == NX18MiiPaths.localMiisRoot().standardizedFileURL &&
+            modelRoot.standardizedFileURL == NX18MiiPaths.localModelRoot().standardizedFileURL &&
+            !Self.isRunningUnderUnitTests
+        self.allowsImplicitICloudSync = allowsImplicitICloudSync ?? isDefaultLocalStore
+        self.sanitizesLeakedTestFixtures = sanitizesLeakedTestFixtures ?? isDefaultLocalStore
         reload()
     }
 
@@ -104,14 +150,35 @@ public final class NX18MiiStore {
         } else {
             ledger = NX18MiiDatabaseLedger()
         }
-        let adopted = reconcileInGameCharInfoDB()
+        let purged = sanitizesLeakedTestFixtures ? stripLeakedUnitTestFixturesFromLedger() : false
+        let (adopted, sawLeakedInCharInfoDB) = reconcileInGameCharInfoDB()
         rebuildPublishedState()
-        if adopted {
+        if purged || adopted || sawLeakedInCharInfoDB {
             persistLocal()
+            if purged || sawLeakedInCharInfoDB {
+                pushToICloudInBackground()
+            }
         } else if !miis.isEmpty && !fm.fileExists(atPath: charInfoDBURL.path) {
             writeCharInfoDB()
         }
         refreshMiiModelStatus()
+    }
+
+    private func stripLeakedUnitTestFixturesFromLedger() -> Bool {
+        let beforeCount = ledger.entries.count
+        let beforePrimary = ledger.primaryCreateID
+        ledger.entries.removeAll { rec in
+            guard let raw = Data(base64Encoded: rec.charInfoBase64) else { return true }
+            return Self.isLeakedUnitTestFixture(raw)
+        }
+        if let pid = ledger.primaryCreateID,
+           !ledger.entries.contains(where: { $0.createID == pid && !$0.isDeleted }) {
+            ledger.primaryCreateID = ledger.entries.first(where: { !$0.isDeleted })?.createID
+            if ledger.primaryCreateID == nil {
+                ledger.primaryUpdatedAt = 0
+            }
+        }
+        return ledger.entries.count != beforeCount || ledger.primaryCreateID != beforePrimary
     }
 
     public func refreshMiiModelStatus() {
@@ -167,6 +234,8 @@ public final class NX18MiiStore {
         }
         rebuildPublishedState()
         persistLocal()
+        NX18MiiCustomAssetStore(miisRoot: miisRoot, allowsImplicitICloudSync: allowsImplicitICloudSync)
+            .removeAllAssets(for: createIDHex)
         pushToICloudInBackground()
     }
 
@@ -182,10 +251,18 @@ public final class NX18MiiStore {
     @discardableResult
     public func mergeRemoteLedger(_ remote: NX18MiiDatabaseLedger) -> Bool {
         var changed = false
+        if sanitizesLeakedTestFixtures && stripLeakedUnitTestFixturesFromLedger() {
+            changed = true
+        }
         var byID: [String: NX18MiiRecord] = [:]
         for e in ledger.entries { byID[e.createID] = e }
 
         for r in remote.entries {
+            if sanitizesLeakedTestFixtures,
+               let raw = Data(base64Encoded: r.charInfoBase64),
+               Self.isLeakedUnitTestFixture(raw) {
+                continue
+            }
             if let cur = byID[r.createID] {
                 if r.updatedAt > cur.updatedAt || (r.updatedAt == cur.updatedAt && r.isDeleted && !cur.isDeleted) {
                     byID[r.createID] = r
@@ -235,12 +312,12 @@ public final class NX18MiiStore {
 
     /// Reconciles Miis created or edited in-game via `hle_mii.c` (`AppendMii` / `EditAndUpdateMii`)
     /// back into `database.json` without ever resurrecting tombstoned records.
-    private func reconcileInGameCharInfoDB() -> Bool {
-        guard let dbData = try? Data(contentsOf: charInfoDBURL), dbData.count >= 16 else { return false }
-        guard String(data: dbData.prefix(4), encoding: .ascii) == "NXM1" else { return false }
+    private func reconcileInGameCharInfoDB() -> (adopted: Bool, sawLeakedFixtures: Bool) {
+        guard let dbData = try? Data(contentsOf: charInfoDBURL), dbData.count >= 16 else { return (false, false) }
+        guard String(data: dbData.prefix(4), encoding: .ascii) == "NXM1" else { return (false, false) }
         let ver = dbData.subdata(in: 4..<8).withUnsafeBytes { $0.load(as: UInt32.self) }
         let count = Int(dbData.subdata(in: 8..<12).withUnsafeBytes { $0.load(as: UInt32.self) })
-        guard ver == 1, count <= Self.maxActiveMiis, dbData.count == 16 + count * 88 else { return false }
+        guard ver == 1, count <= Self.maxActiveMiis, dbData.count == 16 + count * 88 else { return (false, false) }
 
         let dbMtime = ((try? FileManager.default.attributesOfItem(atPath: charInfoDBURL.path)[.modificationDate]) as? Date)?.timeIntervalSince1970 ?? Date().timeIntervalSince1970
         let jsonMtime = ((try? FileManager.default.attributesOfItem(atPath: databaseJSONURL.path)[.modificationDate]) as? Date)?.timeIntervalSince1970 ?? 0
@@ -249,9 +326,14 @@ public final class NX18MiiStore {
         for e in ledger.entries { byID[e.createID] = e }
         var activeCount = ledger.entries.filter { !$0.isDeleted }.count
         var changed = false
+        var sawLeakedFixtures = false
 
         for i in 0..<count {
             let slice = dbData.subdata(in: (16 + i * 88)..<(16 + (i + 1) * 88))
+            if sanitizesLeakedTestFixtures && Self.isLeakedUnitTestFixture(slice) {
+                sawLeakedFixtures = true
+                continue
+            }
             guard let mii = try? NX18MiiCharInfo(charInfoData: slice) else { continue }
             let cid = mii.createIDHex
             let b64 = mii.toCharInfoData().base64EncodedString()
@@ -284,7 +366,7 @@ public final class NX18MiiStore {
                 ledger.primaryCreateID = ledger.entries.first(where: { !$0.isDeleted })?.createID
             }
         }
-        return changed
+        return (changed, sawLeakedFixtures)
     }
 
     private func rebuildPublishedState() {
@@ -335,7 +417,7 @@ public final class NX18MiiStore {
     // MARK: - iCloud NX 18 Folder Sync
 
     public func syncWithICloudFolder(_ explicitFolder: URL? = nil) async {
-        guard let folder = explicitFolder ?? NX18Profile.folderURL() else { return }
+        guard let folder = explicitFolder ?? (allowsImplicitICloudSync ? NX18Profile.folderURL() : nil) else { return }
         let localLedger = self.ledger
         let localModel = self.modelRoot
         let hasLocalModel = self.hasMiiModelAssets
@@ -354,13 +436,24 @@ public final class NX18MiiStore {
             return parsed
         }.value
 
+        let remoteHadLeakedFixtures: Bool = if sanitizesLeakedTestFixtures, let remoteLedger {
+            remoteLedger.entries.contains { rec in
+                guard let raw = Data(base64Encoded: rec.charInfoBase64) else { return true }
+                return Self.isLeakedUnitTestFixture(raw)
+            }
+        } else {
+            false
+        }
         if let remoteLedger {
             _ = mergeRemoteLedger(remoteLedger)
         }
+        if remoteHadLeakedFixtures && !FileManager.default.fileExists(atPath: charInfoDBURL.path) {
+            persistLocal()
+        }
         let merged = self.ledger
-        let charDBData = try? Data(contentsOf: charInfoDBURL)
+        let charDBData = (try? Data(contentsOf: charInfoDBURL)) ?? buildCharInfoDBData()
 
-        Task.detached(priority: .utility) {
+        await Task.detached(priority: .utility) {
             let fm = FileManager.default
             let remoteMiisDir = folder.appendingPathComponent("Miis", isDirectory: true)
             let coord = NSFileCoordinator()
@@ -370,11 +463,13 @@ public final class NX18MiiStore {
                 if let data = try? JSONEncoder().encode(merged) {
                     try? data.write(to: dir.appendingPathComponent("database.json"), options: .atomic)
                 }
-                if let charDBData {
-                    try? charDBData.write(to: dir.appendingPathComponent("charinfo.db"), options: .atomic)
-                }
+                try? charDBData.write(to: dir.appendingPathComponent("charinfo.db"), options: .atomic)
             }
+        }.value
 
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            let coord = NSFileCoordinator()
             // Asynchronous MiiModel sync (never blocks UI or launch)
             let remoteModelDir = folder.appendingPathComponent("SystemData/0100000000000802", isDirectory: true)
             if hasLocalModel {
@@ -413,10 +508,28 @@ public final class NX18MiiStore {
         }
     }
 
+    private func buildCharInfoDBData() -> Data {
+        var out = Data("NXM1".utf8)
+        let primaryIdx: UInt32
+        if let pid = primaryCreateID, let idx = miis.firstIndex(where: { $0.createIDHex == pid }) {
+            primaryIdx = UInt32(idx)
+        } else {
+            primaryIdx = 0
+        }
+        for word: UInt32 in [1, UInt32(miis.count), primaryIdx] {
+            var le = word.littleEndian
+            out.append(Data(bytes: &le, count: 4))
+        }
+        for m in miis {
+            out.append(m.toCharInfoData())
+        }
+        return out
+    }
+
     private func pushToICloudInBackground() {
-        guard let folder = NX18Profile.folderURL() else { return }
+        guard allowsImplicitICloudSync, let folder = NX18Profile.folderURL() else { return }
         let merged = self.ledger
-        let charDBData = try? Data(contentsOf: charInfoDBURL)
+        let charDBData = (try? Data(contentsOf: charInfoDBURL)) ?? buildCharInfoDBData()
         Task.detached(priority: .utility) {
             let fm = FileManager.default
             let remoteMiisDir = folder.appendingPathComponent("Miis", isDirectory: true)
@@ -427,9 +540,7 @@ public final class NX18MiiStore {
                 if let data = try? JSONEncoder().encode(merged) {
                     try? data.write(to: dir.appendingPathComponent("database.json"), options: .atomic)
                 }
-                if let charDBData {
-                    try? charDBData.write(to: dir.appendingPathComponent("charinfo.db"), options: .atomic)
-                }
+                try? charDBData.write(to: dir.appendingPathComponent("charinfo.db"), options: .atomic)
             }
         }
     }

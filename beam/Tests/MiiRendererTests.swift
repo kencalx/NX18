@@ -103,8 +103,9 @@ struct MiiRendererTests {
 
         let shapeMeshAt = 0x14de0
         var shapeDat = Data(count: shapeMeshAt)
-        // Fill faceline 0 (entry 4) and nose 1 (entry 822) and hair 33 (entry 556+33)
-        for entryIndex in [4, 556 + 33, 821 + 1] {
+        // Fill faceline 0 (4), mask 0 (16), forehead 33 (292+33), hair 33 (556+33),
+        // nose 1 (821+1), noseline 1 (839+1), and 3D beard 2 (entry 2)
+        for entryIndex in [2, 4, 16, 292 + 33, 556 + 33, 821 + 1, 839 + 1] {
             let off = 0x6c + entryIndex * 0x58
             func putU32(_ rel: Int, _ v: UInt32) {
                 var le = v.littleEndian
@@ -125,32 +126,50 @@ struct MiiRendererTests {
         let zTex = NX18MiiZlib.compressStored(texPixels)
         let texHdrSize = 0x64 + 0x1c * 327
         var texDat = Data(count: texHdrSize)
-        // Populate eye 2 (132 + 2 = 134)
-        let eyeOff = 0x64 + 134 * 0x1c
-        func putTexU32(_ rel: Int, _ v: UInt32) {
-            var le = v.littleEndian
-            texDat.replaceSubrange((eyeOff + rel)..<(eyeOff + rel + 4), with: Data(bytes: &le, count: 4))
+        func writeTexEntry(_ index: Int, width: UInt16, height: UInt16, format: UInt8) {
+            let entOff = 0x64 + index * 0x1c
+            func putTexU32(_ rel: Int, _ v: UInt32) {
+                var le = v.littleEndian
+                texDat.replaceSubrange((entOff + rel)..<(entOff + rel + 4), with: Data(bytes: &le, count: 4))
+            }
+            func putTexU16(_ rel: Int, _ v: UInt16) {
+                var le = v.littleEndian
+                texDat.replaceSubrange((entOff + rel)..<(entOff + rel + 2), with: Data(bytes: &le, count: 2))
+            }
+            putTexU32(0x00, UInt32(texHdrSize))
+            putTexU32(0x04, UInt32(texPixels.count))
+            putTexU32(0x08, UInt32(zTex.count))
+            putTexU16(0x14, width)
+            putTexU16(0x16, height)
+            texDat[entOff + 0x18] = format
+            texDat[entOff + 0x19] = 1
         }
-        func putTexU16(_ rel: Int, _ v: UInt16) {
-            var le = v.littleEndian
-            texDat.replaceSubrange((eyeOff + rel)..<(eyeOff + rel + 2), with: Data(bytes: &le, count: 2))
-        }
-        putTexU32(0x00, UInt32(texHdrSize))
-        putTexU32(0x04, UInt32(texPixels.count))
-        putTexU32(0x08, UInt32(zTex.count))
-        putTexU16(0x14, 16)
-        putTexU16(0x16, 8)
-        texDat[eyeOff + 0x18] = 3 // RGBA8
-        texDat[eyeOff + 0x19] = 1
+        // Populate eye 2 (134, RGBA8), noseline 1 (310, RGBA8), 2D faceline beard 5 (219, RGBA8)
+        writeTexEntry(134, width: 16, height: 8, format: 2)
+        writeTexEntry(310, width: 16, height: 8, format: 2)
+        writeTexEntry(219, width: 16, height: 8, format: 2)
         texDat.append(zTex)
 
         for name in NX18MiiPaths.textureFiles { try texDat.write(to: root.appending(path: name)) }
         for name in NX18MiiPaths.shapeFiles { try shapeDat.write(to: root.appending(path: name)) }
 
         let model3D = try #require(NX18MiiModel3D.load(from: root))
-        let mii = NX18MiiCharInfo.defaultMii(index: 0)
-        let scene = try #require(model3D.buildScene(for: mii))
-        #expect(!scene.rootNode.childNodes.isEmpty)
+        var mii = NX18MiiCharInfo.defaultMii(index: 0)
+        mii.beardType = 5
+        let sceneBeard5 = try #require(model3D.buildScene(for: mii))
+        #expect(!sceneBeard5.rootNode.childNodes.isEmpty)
+        let head5 = try #require(sceneBeard5.rootNode.childNode(withName: "mii_head_root", recursively: true))
+        #expect(head5.childNode(withName: "forehead", recursively: false) != nil)
+        #expect(head5.childNode(withName: "mask", recursively: false) != nil)
+        #expect(head5.childNode(withName: "noseline", recursively: false) != nil)
+        // beardType 4/5 are 2D jawline textures on Faceline — must NOT attach a 3D beard mesh
+        #expect(head5.childNode(withName: "beard", recursively: false) == nil)
+
+        // beardType 1..3 attach the corresponding 3D beard mesh
+        mii.beardType = 2
+        let sceneBeard2 = try #require(model3D.buildScene(for: mii))
+        let head2 = try #require(sceneBeard2.rootNode.childNode(withName: "mii_head_root", recursively: true))
+        #expect(head2.childNode(withName: "beard", recursively: false) != nil)
 
         // Corrupt / out-of-bounds .dat must return nil cleanly and avatar exporter must fall back to 2D
         let corruptDir = root.appending(path: "corrupt", directoryHint: .isDirectory)
@@ -161,5 +180,44 @@ struct MiiRendererTests {
         #expect(NX18MiiModel3D.load(from: corruptDir) == nil)
         let fallbackJPEG = try #require(NX18MiiAvatarExporter.renderAvatarJPEG(for: mii, prefer3D: true, model3D: nil))
         #expect(fallbackJPEG.count <= 131_072)
+    }
+
+    @Test func tegraTextureDecodersHandleBC4BC5ASTC4x4AndSNORMNormals() throws {
+        // 1. BC4 (format 3): 4x4 block with r0=200, r1=100, all indices = 0 -> constant 200
+        let bc4Block = Data([200, 100, 0, 0, 0, 0, 0, 0])
+        let bc4 = try #require(NX18MiiTegraTexture.decodeRawRGBA(raw: bc4Block, width: 4, height: 4, format: 3))
+        #expect(bc4.width == 4 && bc4.height == 4 && bc4.rgba.count == 64)
+        #expect(bc4.rgba[0] == 200 && bc4.rgba[3] == 200)
+        #expect(bc4.rgba[60] == 200 && bc4.rgba[63] == 200)
+
+        // 2. BC5 (format 4): R block constant 180, G block constant 240
+        let bc5Block = Data([180, 90, 0, 0, 0, 0, 0, 0, 240, 120, 0, 0, 0, 0, 0, 0])
+        let bc5 = try #require(NX18MiiTegraTexture.decodeRawRGBA(raw: bc5Block, width: 4, height: 4, format: 4))
+        #expect(bc5.rgba[0] == 180 && bc5.rgba[1] == 240 && bc5.rgba[3] == 240)
+
+        // 3. ASTC 4x4 (format 6): LDR void-extent constant color block (R=255, G=0, B=128, A=255)
+        // Header: 0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF + 4x UInt16 UNORM16 RGBA
+        let astcBlock = Data([
+            0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0x00, 0x00, 0x00, 0x80, 0xFF, 0xFF
+        ])
+        let astc = try #require(NX18MiiTegraTexture.decodeRawRGBA(raw: astcBlock, width: 4, height: 4, format: 6))
+        #expect(astc.width == 4 && astc.height == 4 && astc.rgba.count == 64)
+        #expect(astc.rgba[0] >= 250)
+        #expect(astc.rgba[1] <= 5)
+        #expect(astc.rgba[2] >= 122 && astc.rgba[2] <= 134)
+        #expect(astc.rgba[3] >= 250)
+
+        // 4. SNORM_10_10_10_2 vertex normal decoding (+Z and X-mirroring)
+        let nz = NX18MiiModel3D.decodeSNORM10_10_10_2(0x5FF0_0000, mirrorX: false)
+        #expect(abs(Double(nz.x)) < 0.01)
+        #expect(abs(Double(nz.y)) < 0.01)
+        #expect(abs(Double(nz.z) - 1.0) < 0.01)
+
+        // +X normal (511 in bits 0..9) mirrored -> -X
+        let nxMirrored = NX18MiiModel3D.decodeSNORM10_10_10_2(0x0000_01FF, mirrorX: true)
+        #expect(abs(Double(nxMirrored.x) + 1.0) < 0.01)
+        #expect(abs(Double(nxMirrored.y)) < 0.01)
+        #expect(abs(Double(nxMirrored.z)) < 0.01)
     }
 }

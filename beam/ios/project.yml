@@ -92,6 +92,7 @@ targets:
       - sdk: CryptoKit.framework
       - sdk: GSS.framework
       - sdk: SceneKit.framework
+      - sdk: ModelIO.framework
       - sdk: QuickLook.framework
       - sdk: CoreNFC.framework
       - sdk: CloudKit.framework

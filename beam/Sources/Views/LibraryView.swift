@@ -113,12 +113,13 @@ struct LibraryView: View {
                         }
                     }
                     .searchable(text: $searchText, placement: .sidebar, prompt: "Search library")
-                    .safeAreaInset(edge: .top, spacing: 0) {
+                    .safeAreaBar(edge: .top, spacing: 0) {
                         if !allGames.isEmpty {
                             LibraryFilterBar(selected: $filter, counts: counts)
                         }
                     }
-                    .safeAreaInset(edge: .bottom) { RebuildBar() }   // NX 18 moved on: the games it changed, rebuilt three at a time
+                    .safeAreaBar(edge: .bottom, spacing: 0) { RebuildBar() }   // NX 18 moved on: the games it changed, rebuilt three at a time
+                    .scrollEdgeEffectStyle(.hard, for: [.top, .bottom])
                     .navigationSplitViewColumnWidth(min: 240, ideal: 280)
                     .overlay {
                         if library.games.isEmpty {
@@ -440,11 +441,12 @@ private struct LibraryFilterBar: View {
         let visibleFilters = LibraryFilter.allCases.filter { f in
             f != .needsNX || needsNXCount > 0
         }
-        ScrollView(.horizontal, showsIndicators: false) {
+        ScrollView(.horizontal) {
             HStack(spacing: 6) {
                 ForEach(visibleFilters) { f in
                     let isOn = selected == f
                     let count = counts[f] ?? 0
+                    let accent = f == .virtualCarts ? NX18Palette.cyan : NX18Palette.coral
                     Button {
                         selected = f
                     } label: {
@@ -461,18 +463,16 @@ private struct LibraryFilterBar: View {
                         }
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
-                        .background(
-                            Capsule().fill(
-                                isOn
-                                    ? (f == .virtualCarts ? NX18Palette.cyan.opacity(0.24) : NX18Palette.coral.opacity(0.24))
-                                    : Color.primary.opacity(0.06)
-                            )
-                        )
+                        .background {
+                            Capsule()
+                                .fill(Color(nsColor: .underPageBackgroundColor).opacity(0.95))
+                                .overlay {
+                                    Capsule().fill(isOn ? accent.opacity(0.26) : Color.primary.opacity(0.08))
+                                }
+                        }
                         .overlay(
                             Capsule().strokeBorder(
-                                isOn
-                                    ? (f == .virtualCarts ? NX18Palette.cyan.opacity(0.65) : NX18Palette.coral.opacity(0.65))
-                                    : Color.primary.opacity(0.08),
+                                isOn ? accent.opacity(0.68) : Color.primary.opacity(0.13),
                                 lineWidth: 1
                             )
                         )
@@ -483,6 +483,19 @@ private struct LibraryFilterBar: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
+        }
+        .scrollIndicators(.hidden)
+        .background {
+            ZStack(alignment: .bottom) {
+                Rectangle()
+                    .fill(.ultraThickMaterial)
+                    .overlay(Color(nsColor: .underPageBackgroundColor).opacity(0.90))
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(height: 1)
+            }
+            .padding(.top, -200)
+            .allowsHitTesting(false)
         }
         .onChange(of: needsNXCount) { _, remaining in
             if remaining == 0 && selected == .needsNX { selected = .all }
@@ -574,27 +587,42 @@ private struct RebuildBar: View {
     @Environment(Library.self) private var library
     var body: some View {
         let n = library.rebuildCandidates.count
-        if let p = library.rebuildProgress {
-            HStack {
-                Text("Rebuilding updated games: \(min(p.done + 1, p.total)) to \(min(p.done + 3, p.total)) of \(p.total)").font(.callout).foregroundStyle(.secondary)
-                Spacer()
-                Button("Stop") { library.stopRebuilding() }.controlSize(.small)
+        if library.rebuildProgress != nil || library.tonight != nil || n > 0 {
+            Group {
+                if let p = library.rebuildProgress {
+                    HStack {
+                        Text("Rebuilding updated games: \(min(p.done + 1, p.total)) to \(min(p.done + 3, p.total)) of \(p.total)").font(.callout).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Stop") { library.stopRebuilding() }.controlSize(.small)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                } else if let t = library.tonight {
+                    HStack {
+                        Text("Rebuilding updated games at \(t.formatted(date: .omitted, time: .shortened))").font(.callout).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Cancel") { library.cancelTonight() }.controlSize(.small)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                } else {
+                    Button { library.rebuildUpdated() } label: {
+                        Label(n == 1 ? "Rebuild 1 Updated Game" : "Rebuild \(n) Updated Games", systemImage: "arrow.triangle.2.circlepath").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.glass)
+                    .help("NX 18 changed since these games were built. Beam rebuilds them three at a time and keeps this Mac awake until they are done.")
+                    .padding(.horizontal, 12).padding(.vertical, 10)
+                }
             }
-            .padding(.horizontal, 14).padding(.vertical, 10)
-        } else if let t = library.tonight {
-            HStack {
-                Text("Rebuilding updated games at \(t.formatted(date: .omitted, time: .shortened))").font(.callout).foregroundStyle(.secondary)
-                Spacer()
-                Button("Cancel") { library.cancelTonight() }.controlSize(.small)
+            .background {
+                ZStack(alignment: .top) {
+                    Rectangle()
+                        .fill(.ultraThickMaterial)
+                        .overlay(Color(nsColor: .underPageBackgroundColor).opacity(0.90))
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(height: 1)
+                }
+                .allowsHitTesting(false)
             }
-            .padding(.horizontal, 14).padding(.vertical, 10)
-        } else if n > 0 {
-            Button { library.rebuildUpdated() } label: {
-                Label(n == 1 ? "Rebuild 1 Updated Game" : "Rebuild \(n) Updated Games", systemImage: "arrow.triangle.2.circlepath").frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.glass)
-            .help("NX 18 changed since these games were built. Beam rebuilds them three at a time and keeps this Mac awake until they are done.")
-            .padding(.horizontal, 12).padding(.vertical, 10)
         }
     }
 }

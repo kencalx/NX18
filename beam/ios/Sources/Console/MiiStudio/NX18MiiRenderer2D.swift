@@ -325,6 +325,7 @@ public enum NX18MiiRenderer2D {
         let h = max(4.0, w * (0.42 + CGFloat(mii.eyeAspect) * 0.11))
         let rot = (CGFloat(mii.eyeRotate) - 4.0) * 0.10
         let style = Int(mii.eyeType) % 5
+        let isHalfLidded = (mii.eyeType == 31) || (Int(mii.eyeType) % 6 == 5 && style != 4)
 
         for side in [-1.0 as CGFloat, 1.0 as CGFloat] {
             ctx.saveGState()
@@ -337,6 +338,32 @@ public enum NX18MiiRenderer2D {
                 ctx.setLineCap(.round)
                 ctx.move(to: CGPoint(x: -w * 0.5, y: 2))
                 ctx.addQuadCurve(to: CGPoint(x: w * 0.5, y: 2), control: CGPoint(x: 0, y: -h * 0.7))
+                ctx.strokePath()
+            } else if isHalfLidded {
+                // Half-lidded flat-top Switch eye (e.g. eyeType 31)
+                let lidY = -h * 0.24
+                let clipRect = CGRect(x: -w * 0.55, y: lidY, width: w * 1.1, height: h * 0.85)
+                ctx.saveGState()
+                ctx.clip(to: clipRect)
+                let eyeRect = CGRect(x: -w * 0.5, y: -h * 0.5, width: w, height: h)
+                ctx.setFillColor(CGColor(srgbRed: 0.99, green: 0.99, blue: 1.0, alpha: 1))
+                ctx.fillEllipse(in: eyeRect)
+                let irisD = min(w * 0.54, h * 0.82)
+                ctx.setFillColor(eyeColor.cgColor)
+                ctx.fillEllipse(in: CGRect(x: -irisD * 0.5, y: -irisD * 0.42, width: irisD, height: irisD))
+                let pupilD = irisD * 0.48
+                ctx.setFillColor(CGColor(srgbRed: 0.06, green: 0.06, blue: 0.08, alpha: 1))
+                ctx.fillEllipse(in: CGRect(x: -pupilD * 0.5, y: -pupilD * 0.40, width: pupilD, height: pupilD))
+                let hl = max(1.5, pupilD * 0.42)
+                ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.95))
+                ctx.fillEllipse(in: CGRect(x: -irisD * 0.22, y: -irisD * 0.20, width: hl, height: hl))
+                ctx.restoreGState()
+                // Crisp half-lidded flat upper lid outline
+                ctx.setStrokeColor(CGColor(srgbRed: 0.08, green: 0.07, blue: 0.08, alpha: 0.96))
+                ctx.setLineWidth(2.6)
+                ctx.setLineCap(.round)
+                ctx.move(to: CGPoint(x: -w * 0.52, y: lidY + 2.5))
+                ctx.addQuadCurve(to: CGPoint(x: w * 0.52, y: lidY + 2.5), control: CGPoint(x: 0, y: lidY - 2.0))
                 ctx.strokePath()
             } else {
                 // Sclera
@@ -436,8 +463,29 @@ public enum NX18MiiRenderer2D {
         let w = 18.0 + CGFloat(mii.mouthScale) * 2.6
         let h = 4.0 + CGFloat(mii.mouthAspect) * 1.8
         let style = Int(mii.mouthType) % 5
+        let isOpenDarkTeeth = (mii.mouthType == 6) || (Int(mii.mouthType) % 6 == 5)
         ctx.saveGState()
         ctx.translateBy(x: 128, y: my)
+        if isOpenDarkTeeth {
+            // Open-mouth with white upper teeth arch and dark interior (e.g. mouthType 6)
+            let p = CGMutablePath()
+            p.move(to: CGPoint(x: -w * 0.46, y: h * 0.35))
+            p.addQuadCurve(to: CGPoint(x: w * 0.46, y: h * 0.35), control: CGPoint(x: 0, y: -h * 1.15))
+            p.addQuadCurve(to: CGPoint(x: -w * 0.46, y: h * 0.35), control: CGPoint(x: 0, y: h * 0.90))
+            p.closeSubpath()
+            ctx.setFillColor(CGColor(srgbRed: 0.08, green: 0.07, blue: 0.08, alpha: 1))
+            ctx.addPath(p); ctx.fillPath()
+            ctx.saveGState()
+            ctx.addPath(p); ctx.clip()
+            ctx.setFillColor(CGColor(srgbRed: 0.99, green: 0.99, blue: 1.0, alpha: 1))
+            ctx.fill(CGRect(x: -w * 0.5, y: -h * 0.85, width: w, height: h * 0.95))
+            ctx.restoreGState()
+            ctx.setStrokeColor(CGColor(srgbRed: 0.08, green: 0.07, blue: 0.08, alpha: 0.95))
+            ctx.setLineWidth(2.0)
+            ctx.addPath(p); ctx.strokePath()
+            ctx.restoreGState()
+            return
+        }
         switch style {
         case 0, 3: // Friendly open smile with teeth
             let p = CGMutablePath()
@@ -488,7 +536,7 @@ public enum NX18MiiRenderer2D {
         switch mii.beardType {
         case 1, 2: // Goatee / chin tuft
             ctx.fillEllipse(in: CGRect(x: 102, y: 168, width: 52, height: 34))
-        default: // Full jaw beard
+        default: // Full jaw beard (4 = jawline beard, 5 = full connected beard + mustache arch)
             let p = CGMutablePath()
             p.move(to: CGPoint(x: 70, y: 138))
             p.addQuadCurve(to: CGPoint(x: 128, y: 204), control: CGPoint(x: 76, y: 196))
@@ -498,6 +546,19 @@ public enum NX18MiiRenderer2D {
             p.closeSubpath()
             ctx.addPath(p)
             ctx.fillPath()
+            if mii.beardType == 5 {
+                // Connected upper-lip mustache arch around mouth (matching Switch faceline beard tex[219])
+                let arch = CGMutablePath()
+                arch.move(to: CGPoint(x: 92, y: 174))
+                arch.addQuadCurve(to: CGPoint(x: 128, y: 151), control: CGPoint(x: 98, y: 152))
+                arch.addQuadCurve(to: CGPoint(x: 164, y: 174), control: CGPoint(x: 158, y: 152))
+                arch.addLine(to: CGPoint(x: 156, y: 178))
+                arch.addQuadCurve(to: CGPoint(x: 128, y: 160), control: CGPoint(x: 148, y: 160))
+                arch.addQuadCurve(to: CGPoint(x: 100, y: 178), control: CGPoint(x: 108, y: 160))
+                arch.closeSubpath()
+                ctx.addPath(arch)
+                ctx.fillPath()
+            }
         }
         ctx.restoreGState()
     }

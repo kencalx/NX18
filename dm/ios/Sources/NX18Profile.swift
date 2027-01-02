@@ -147,7 +147,8 @@ final class NX18Profile: ObservableObject {
 
     private func afterEdit() {
         NotificationCenter.default.post(name: Self.changed, object: nil)
-        guard let folder = Self.folderURL() else { return }
+        guard local.standardizedFileURL == Self.localRoot().standardizedFileURL,
+              let folder = Self.folderURL() else { return }
         let local = self.local
         DispatchQueue.global(qos: .utility).async { NX18ProfileSync.push(local: local, folder: folder) }
     }
@@ -223,7 +224,8 @@ final class NX18Profile: ObservableObject {
     // At Gate open and at a start that skips it: a cheap look at the folder within the budget, never blocking past it; a timeout keeps the local copy
     func lookAtFolder(budget: TimeInterval = 1.0) {
         refreshFolderState()
-        guard enabled, let folder = Self.folderURL() else { return }
+        guard local.standardizedFileURL == Self.localRoot().standardizedFileURL,
+              enabled, let folder = Self.folderURL() else { return }
         let local = self.local
         let once = Self.lookOnce
         if once, !Self.pullInFlight.withLock({ busy in if busy { return false }; busy = true; return true }) {

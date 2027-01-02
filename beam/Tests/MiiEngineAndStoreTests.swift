@@ -291,4 +291,123 @@ struct MiiEngineAndStoreTests {
         let archResp = await server.handleMiiModelArchive(store: store)
         #expect(String(decoding: archResp.prefix(32), as: UTF8.self).contains("200 OK"))
     }
+
+    @MainActor
+    @Test func unitTestStoresRemainIsolatedAndSanitizerPurgesLeakedFixturesPreservingUserMiis() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: "nx18-mii-sanitize-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let miisDir = root.appending(path: "Miis", directoryHint: .isDirectory)
+        let modelDir = root.appending(path: "Model", directoryHint: .isDirectory)
+        let cloudDir = root.appending(path: "Cloud", directoryHint: .isDirectory)
+        let cloudMiisDir = cloudDir.appending(path: "Miis", directoryHint: .isDirectory)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: miisDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: cloudMiisDir, withIntermediateDirectories: true)
+
+        // Default test-constructed store must never implicitly push to the live iCloud folder.
+        let isolated = NX18MiiStore(miisRoot: miisDir, modelRoot: modelDir)
+        #expect(!isolated.allowsImplicitICloudSync)
+
+        // Build a polluted ledger with synthetic MiiEngineAndStoreTests entries + one real user Mii ("Ken").
+        var ken = NX18MiiCharInfo.random(gender: 0, seed: 0xABCDEF01, nickname: "Ken")
+        ken.hairColor = 2
+        var leaked: [NX18MiiCharInfo] = []
+        var m1 = NX18MiiCharInfo.defaultMii(index: 0); m1.nickname = "First"; leaked.append(m1)
+        var m2 = NX18MiiCharInfo.defaultMii(index: 1); m2.nickname = "Second"; leaked.append(m2)
+        var s3 = NX18MiiCharInfo.random(gender: 0, seed: 0x11223344); s3.nickname = "InGame"; leaked.append(s3)
+        for i in 0..<16 {
+            var f = NX18MiiCharInfo.random(seed: UInt64(1000 + i))
+            f.nickname = "M\(i)"
+            leaked.append(f)
+        }
+        var macMii = NX18MiiCharInfo.defaultMii(index: 0); macMii.nickname = "MacMii"; leaked.append(macMii)
+        var iosMii = NX18MiiCharInfo.defaultMii(index: 2); iosMii.nickname = "IOSMii"; leaked.append(iosMii)
+
+        let now = Date().timeIntervalSince1970
+        let allEntries: [NX18MiiRecord] = ([ken] + leaked).enumerated().map { idx, mii in
+            NX18MiiRecord(
+                createID: mii.createIDHex,
+                charInfoBase64: mii.toCharInfoData().base64EncodedString(),
+                updatedAt: now + Double(idx),
+                isDeleted: false
+            )
+        }
+        let pollutedLedger = NX18MiiDatabaseLedger(
+            version: 1,
+            primaryCreateID: ken.createIDHex,
+            primaryUpdatedAt: now,
+            entries: allEntries
+        )
+        let encodedPolluted = try JSONEncoder().encode(pollutedLedger)
+        try encodedPolluted.write(to: miisDir.appending(path: "database.json"), options: .atomic)
+        try encodedPolluted.write(to: cloudMiisDir.appending(path: "database.json"), options: .atomic)
+
+        var pollutedCharDB = Data("NXM1".utf8)
+        for w: UInt32 in [1, UInt32(allEntries.count), 0] {
+            var le = w.littleEndian
+            pollutedCharDB.append(Data(bytes: &le, count: 4))
+        }
+        for mii in [ken] + leaked {
+            pollutedCharDB.append(mii.toCharInfoData())
+        }
+        try pollutedCharDB.write(to: miisDir.appending(path: "charinfo.db"), options: .atomic)
+
+        // Live-mode sanitizer purges every leaked fixture locally and in the synced cloud folder while preserving "Ken".
+        let store = NX18MiiStore(
+            miisRoot: miisDir,
+            modelRoot: modelDir,
+            allowsImplicitICloudSync: false,
+            sanitizesLeakedTestFixtures: true
+        )
+        #expect(store.miis.count == 1)
+        #expect(store.miis.first?.nickname == "Ken")
+        #expect(store.primaryCreateID == ken.createIDHex)
+
+        await store.syncWithICloudFolder(cloudDir)
+        #expect(store.miis.count == 1)
+
+        // Merging another remote ledger full of leaked fixtures must reject them all.
+        _ = store.mergeRemoteLedger(pollutedLedger)
+        #expect(store.miis.count == 1)
+        #expect(store.miis.first?.nickname == "Ken")
+
+        let scrubbedCloudJSON = try JSONDecoder().decode(
+            NX18MiiDatabaseLedger.self,
+            from: try Data(contentsOf: cloudMiisDir.appending(path: "database.json"))
+        )
+        #expect(scrubbedCloudJSON.entries.count == 1)
+        #expect(scrubbedCloudJSON.entries.first?.createID == ken.createIDHex)
+        let scrubbedCloudDB = try Data(contentsOf: cloudMiisDir.appending(path: "charinfo.db"))
+        #expect(scrubbedCloudDB.count == 16 + 88)
+
+        // A store with ONLY leaked fixtures and zero real user Miis resets cleanly to 0 / 100 Miis.
+        let emptyOnlyDir = root.appending(path: "EmptyOnlyMiis", directoryHint: .isDirectory)
+        try fm.createDirectory(at: emptyOnlyDir, withIntermediateDirectories: true)
+        let onlyLeakedLedger = NX18MiiDatabaseLedger(
+            version: 1,
+            primaryCreateID: leaked.first?.createIDHex,
+            primaryUpdatedAt: now,
+            entries: leaked.enumerated().map { idx, mii in
+                NX18MiiRecord(
+                    createID: mii.createIDHex,
+                    charInfoBase64: mii.toCharInfoData().base64EncodedString(),
+                    updatedAt: now + Double(idx),
+                    isDeleted: false
+                )
+            }
+        )
+        try JSONEncoder().encode(onlyLeakedLedger).write(to: emptyOnlyDir.appending(path: "database.json"), options: .atomic)
+        let cleanedEmpty = NX18MiiStore(
+            miisRoot: emptyOnlyDir,
+            modelRoot: modelDir,
+            allowsImplicitICloudSync: false,
+            sanitizesLeakedTestFixtures: true
+        )
+        #expect(cleanedEmpty.miis.isEmpty)
+        #expect(cleanedEmpty.primaryCreateID == nil)
+        let emptyDB = try Data(contentsOf: emptyOnlyDir.appending(path: "charinfo.db"))
+        #expect(emptyDB.count == 16)
+        let emptyCount = emptyDB.subdata(in: 8..<12).withUnsafeBytes { $0.load(as: UInt32.self) }
+        #expect(emptyCount == 0)
+    }
 }
