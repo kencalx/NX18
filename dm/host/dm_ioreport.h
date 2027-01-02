@@ -14,6 +14,8 @@ typedef struct {
     uint32_t dram_mw;
     uint32_t pkg_mw;
     uint64_t updated_ns;
+    float    soc_temp_c;
+    float    max_temp_c;
 } dm_ioreport_sample_t;
 
 void dm_ioreport_start(void);

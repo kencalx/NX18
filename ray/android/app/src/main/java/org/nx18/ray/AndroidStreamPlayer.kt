@@ -18,6 +18,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.PerformanceHintManager
+import android.os.PowerManager
 import android.os.Process
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -132,6 +134,12 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
 
     private var wifiLock: WifiManager.WifiLock? = null
     private var activeSurface: Surface? = null
+
+    // ADPF PerformanceHintManager session (API 31+) & thermal headroom state (API 30+)
+    private val adpfLock = Any()
+    private var hintSession: PerformanceHintManager.Session? = null
+    private val adpfTids = LinkedHashSet<Int>(4)
+    private var lastThermalPollMs = 0L
 
     private val videoCodecLock = Any()
     private val opusCodecLock = Any()
@@ -256,6 +264,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     @Volatile var decodedFps: Int = 0
     @Volatile var queueDepth: Int = 0
     @Volatile var targetQueueDepth: Int = MIN_TARGET_DEPTH
+    @Volatile var thermalHeadroom: Float = 0f
 
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     @Volatile private var accelSnapshot: FloatArray? = null
@@ -297,6 +306,11 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         decodedFps = 0
         queueDepth = 0
         targetQueueDepth = MIN_TARGET_DEPTH
+        thermalHeadroom = 0f
+        lastThermalPollMs = 0L
+        synchronized(adpfLock) {
+            adpfTids.clear()
+        }
         synchronized(padLock) {
             padMasks.fill(0L)
             buttonsMask = 0L
@@ -368,6 +382,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         codecThread = ct
         codecHandler = ch
         ch.post {
+            registerAdpfTid(Process.myTid())
             configureVideoDecoderOnCodecThread(mime, streamWidth, streamHeight, surface, currentStreamHdr)
         }
 
@@ -475,6 +490,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                         queueDepth = decodedRing.size + compressedQueue.size
                     }
                     RayBridge.noteFrameDecoded(decodeUs)
+                    reportAdpfWorkDurationNs(decodeUs * 1000L)
                 }
 
                 override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
@@ -591,10 +607,52 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         } catch (_: Throwable) {}
     }
 
+    private fun registerAdpfTid(tid: Int) {
+        if (Build.VERSION.SDK_INT < 31 || tid <= 0 || !running.get()) return
+        synchronized(adpfLock) {
+            if (!running.get() || !adpfTids.add(tid)) return
+            val tids = adpfTids.toIntArray()
+            val targetNs = 1_000_000_000L / streamFps.coerceIn(30, 120)
+            try {
+                val existing = hintSession
+                if (existing != null && Build.VERSION.SDK_INT >= 34) {
+                    existing.setThreads(tids)
+                    return
+                }
+                existing?.close()
+                hintSession = null
+                val mgr = context.getSystemService(PerformanceHintManager::class.java) ?: return
+                hintSession = mgr.createHintSession(tids, targetNs)
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun reportAdpfWorkDurationNs(workNs: Long) {
+        if (Build.VERSION.SDK_INT < 31) return
+        val clamped = workNs.coerceIn(100_000L, 100_000_000L)
+        synchronized(adpfLock) {
+            try {
+                hintSession?.reportActualWorkDuration(clamped)
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun closeAdpfSession() {
+        if (Build.VERSION.SDK_INT < 31) return
+        synchronized(adpfLock) {
+            try {
+                hintSession?.close()
+            } catch (_: Throwable) {}
+            hintSession = null
+            adpfTids.clear()
+        }
+    }
+
     private fun runVideoRxLoop() {
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
         } catch (_: Throwable) {}
+        registerAdpfTid(Process.myTid())
 
         var directBuf = ByteBuffer.allocateDirect(512 * 1024).order(ByteOrder.LITTLE_ENDIAN)
 
@@ -922,7 +980,8 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
             latestJitterMs = jitterMs.coerceAtLeast(0f)
             if ((nowNs - lastAdaptNs) < 1_500_000_000L) return
             val periodMs = 1000f / streamFps.coerceIn(30, 120)
-            val needed = (kotlin.math.ceil(latestJitterMs / periodMs).toInt() + 1)
+            val thermalExtra = if (thermalHeadroom >= 0.95f) 1 else 0
+            val needed = (kotlin.math.ceil(latestJitterMs / periodMs).toInt() + 1 + thermalExtra)
                 .coerceIn(MIN_TARGET_DEPTH, MAX_TARGET_DEPTH)
             if (needed > targetDepth || underrunsInWindow > 0) {
                 val bump = if (underrunsInWindow > 0) (targetDepth + 1).coerceAtMost(MAX_TARGET_DEPTH) else targetDepth
@@ -1044,6 +1103,12 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
         } catch (_: Throwable) {}
+        registerAdpfTid(Process.myTid())
+        val powerMgr = if (Build.VERSION.SDK_INT >= 30) {
+            context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        } else {
+            null
+        }
         val motionBuf = FloatArray(6)
         var tick = 0
         while (running.get()) {
@@ -1067,17 +1132,33 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                 playHaptics(hJson)
             }
             if (++tick % 62 == 0) {
+                if (powerMgr != null && Build.VERSION.SDK_INT >= 30) {
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastThermalPollMs >= 2000L) {
+                        lastThermalPollMs = nowMs
+                        try {
+                            val hr = powerMgr.getThermalHeadroom(5)
+                            if (!hr.isNaN() && hr >= 0f) {
+                                thermalHeadroom = hr
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                }
                 val statsJson = RayBridge.getStreamStatsJson()
                 val decErr = codecError
-                latestStatsJson = if (decErr != null) {
+                val hr = thermalHeadroom
+                latestStatsJson = if (decErr != null || hr > 0f) {
                     try {
                         val obj = JSONObject(statsJson)
-                        if (obj.isNull("error") || obj.optString("error").isBlank()) {
+                        if (decErr != null && (obj.isNull("error") || obj.optString("error").isBlank())) {
                             obj.put("error", decErr)
+                        }
+                        if (hr > 0f) {
+                            obj.put("thermal_headroom", hr.toDouble())
                         }
                         obj.toString()
                     } catch (_: Exception) {
-                        JSONObject().put("error", decErr).toString()
+                        if (decErr != null) JSONObject().put("error", decErr).toString() else statsJson
                     }
                 } else {
                     statsJson
@@ -1137,6 +1218,8 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         touchFloats = null
         try { RayBridge.setNativeAudioActive(false) } catch (_: Throwable) {}
         if (!running.getAndSet(false)) return
+        closeAdpfSession()
+        thermalHeadroom = 0f
         try { RayBridge.wakeVideoWaiters() } catch (_: Throwable) {}
         sensorManager.unregisterListener(this)
 

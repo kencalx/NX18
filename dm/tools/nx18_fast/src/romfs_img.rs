@@ -65,51 +65,10 @@ fn crc32c_sw(data: &[u8]) -> u32 {
     crc ^ 0xFFFF_FFFF
 }
 
-#[cfg(target_arch = "aarch64")]
-#[inline]
-#[target_feature(enable = "crc")]
-unsafe fn crc32c_hw_arm64(data: &[u8]) -> u32 {
-    use core::arch::aarch64::{__crc32cb, __crc32cd, __crc32ch, __crc32cw};
-    let mut crc = 0xFFFF_FFFFu32;
-    let mut p = data;
-    while p.len() >= 8 {
-        let v = u64::from_le_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]);
-        crc = __crc32cd(crc, v);
-        p = &p[8..];
-    }
-    if p.len() >= 4 {
-        let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-        crc = __crc32cw(crc, v);
-        p = &p[4..];
-    }
-    if p.len() >= 2 {
-        let v = u16::from_le_bytes([p[0], p[1]]);
-        crc = __crc32ch(crc, v);
-        p = &p[2..];
-    }
-    if !p.is_empty() {
-        crc = __crc32cb(crc, p[0]);
-    }
-    crc ^ 0xFFFF_FFFF
-}
-
-/// Castagnoli CRC-32C (reflected polynomial 0x82F63B78), hardware-accelerated on AArch64.
+/// Castagnoli CRC-32C (reflected polynomial 0x82F63B78), hardware-accelerated on
+/// x86_64 (SSE4.2 `crc32q`) and AArch64 (ARMv8 `crc32cd`) via the `crc32c` crate.
 pub fn crc32c(data: &[u8]) -> u32 {
-    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
-    {
-        // All Apple Silicon (M-series, A11+) ARM64 CPUs support ARMv8 CRC32 instructions.
-        unsafe { crc32c_hw_arm64(data) }
-    }
-    #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
-    {
-        #[cfg(target_arch = "aarch64")]
-        {
-            if std::arch::is_aarch64_feature_detected!("crc") {
-                return unsafe { crc32c_hw_arm64(data) };
-            }
-        }
-        crc32c_sw(data)
-    }
+    crc32c::crc32c(data)
 }
 
 #[allow(dead_code)]

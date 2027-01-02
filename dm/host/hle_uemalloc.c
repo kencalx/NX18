@@ -33,6 +33,9 @@
 #include <stdatomic.h>
 #include <time.h>
 #include "dm_line.h"   // DM_LINE (g_fast, g_ue_trim_gen, g_ue_trim_ns)
+#ifdef DM_RPMALLOC
+#include "rpmalloc.h"
+#endif
 #define dm_uemalloc_trim dm_uemalloc_trim_weak_decl_
 #include "dm_gov.h"
 #undef dm_uemalloc_trim
@@ -120,13 +123,47 @@ static unsigned freed_class(size_t n) {
 }
 DM_LINE(int, g_fast);   // set by zone_ready before guest code runs
 #define g_fast (g_fast_line_.g_fast)
+#ifdef DM_RPMALLOC
+// Hybrid rpmalloc v1.4.5 fast-path (DM_UE_RPMALLOC, on by default when g_fast is active; =0 disables):
+// - Small/medium allocations (n <= 28 KiB, alignment <= 4 KiB) come from rpmalloc's 64 KiB spans (128 B span header => (ptr & 0xFFFF) != 0 ALWAYS).
+// - Large or > 4 KiB aligned allocations come from g_zone with >= 64 KiB alignment ((ptr & 0xFFFF) == 0 ALWAYS), preserving Wwise span masking & malloc_size() shrink.
+// Ownership is therefore a 1-instruction bit test on the pointer with zero metadata overhead.
+enum { UE_RP_MAX = 28672, UE_RP_MAX_ALIGN = 4096 };
+DM_LINE(int, g_rp_on);
+#define g_rp_on (g_rp_on_line_.g_rp_on)
+static _Atomic int g_rp_inited;
+static _Thread_local int t_rp_inited;
+static void rp_global_init(void) {
+    if (rpmalloc_initialize() == 0) atomic_store_explicit(&g_rp_inited, 1, memory_order_release);
+}
+static inline void rp_thread_ensure(void) {
+    if (__builtin_expect(!t_rp_inited, 0)) {
+        rpmalloc_thread_initialize();
+        t_rp_inited = 1;
+    }
+}
+static inline int is_rp_ptr(const void *p) {
+    return g_rp_on && (((uintptr_t)p & 0xFFFFu) != 0);
+}
+#endif
 DM_LINE(_Atomic uint32_t, g_ue_trim_gen);
 #define g_ue_trim_gen (g_ue_trim_gen_line_.g_ue_trim_gen)
 DM_LINE(_Atomic uint64_t, g_ue_trim_ns);
 #define g_ue_trim_ns (g_ue_trim_ns_line_.g_ue_trim_ns)
 static pthread_key_t g_ue_key;
 static _Thread_local ue_tls_t *t_ue_tls;
-static size_t sz(const void *p) { return g_fast ? g_zone->size(g_zone, p) : malloc_size(p); }
+static size_t sz(const void *p) {
+#ifdef DM_RPMALLOC
+    if (is_rp_ptr(p)) return rpmalloc_usable_size((void *)p);
+#endif
+    return g_fast ? g_zone->size(g_zone, p) : malloc_size(p);
+}
+static inline void free_block(malloc_zone_t *z, void *p) {
+#ifdef DM_RPMALLOC
+    if (is_rp_ptr(p)) { rp_thread_ensure(); rpfree(p); return; }
+#endif
+    if (z) malloc_zone_free(z, p);
+}
 static void ue_tls_reg_add(ue_tls_t *s) {
     os_unfair_lock_lock(&g_ue_tls_reg_line_.v.mu);
     s->prev = NULL;
@@ -165,7 +202,7 @@ static void ue_tls_trim_large(ue_tls_t *s, uint32_t gen) {
             s->late[i].p = NULL;
             s->late[i].n = 0;
             freed_bytes += (int64_t)n;
-            malloc_zone_free(z, p);
+            free_block(z, p);
         }
     }
     os_unfair_lock_unlock(&s->lock);
@@ -180,7 +217,7 @@ static void ue_tls_give_back(ue_tls_t *s) {   // the held blocks to the zone and
     int64_t freed_bytes = 0;
     for (int i = 0; i < FREED_SLOTS; i++) if (s->late[i].p) {
         freed_bytes += (int64_t)s->late[i].n;
-        if (z && s->zone == z) malloc_zone_free(z, s->late[i].p);
+        if (z && s->zone == z) free_block(z, s->late[i].p);
         s->late[i].p = NULL;
         s->late[i].n = 0;
     }
@@ -189,7 +226,17 @@ static void ue_tls_give_back(ue_tls_t *s) {   // the held blocks to the zone and
     s->d = 0;
     if (pending) used(pending);
 }
-static void ue_tls_exit(void *p) { t_ue_tls = NULL; ue_tls_give_back(p); free(p); }
+static void ue_tls_exit(void *p) {
+    t_ue_tls = NULL;
+    ue_tls_give_back(p);
+    free(p);
+#ifdef DM_RPMALLOC
+    if (t_rp_inited) {
+        rpmalloc_thread_finalize(1);
+        t_rp_inited = 0;
+    }
+#endif
+}
 static ue_tls_t *ue_tls(void) {
     if (__builtin_expect(t_ue_tls != NULL, 1)) return t_ue_tls;
     ue_tls_t *s = pthread_getspecific(g_ue_key);
@@ -231,6 +278,18 @@ static void zone_ready(void) {
     const char *e = getenv("DM_UE_HEAP_FAST");
     g_fast = !e || atoi(e) != 0;
     if (g_fast && pthread_key_create(&g_ue_key, ue_tls_exit)) g_fast = 0;
+#ifdef DM_RPMALLOC
+    const char *rpe = getenv("DM_UE_RPMALLOC");
+    int want_rp = g_fast && (!rpe || atoi(rpe) != 0);
+    if (want_rp) {
+        static pthread_once_t rp_once = PTHREAD_ONCE_INIT;
+        pthread_once(&rp_once, rp_global_init);
+        g_rp_on = atomic_load_explicit(&g_rp_inited, memory_order_acquire);
+        if (g_rp_on) rp_thread_ensure();
+    } else {
+        g_rp_on = 0;
+    }
+#endif
 }
 // Unreal's virtual allocator provides a 64 KiB-aligned base for span-sized blocks. Wwise masks an
 // interior pointer to that boundary to find its header, even though it requests only 4 KiB alignment.
@@ -252,8 +311,23 @@ static void *alloc(size_t n, uint32_t a) {
         if (__builtin_expect(atomic_load_explicit(&s->trim_gen, memory_order_relaxed) != tg, 0)) ue_tls_trim_large(s, tg);
     }
     size_t alignment = align_of(n, a);
+#ifdef DM_RPMALLOC
+    if (g_rp_on && n <= UE_RP_MAX && alignment <= UE_RP_MAX_ALIGN && (alignment <= 16 || n + alignment <= UE_RP_MAX)) {
+        rp_thread_ensure();
+        size_t req = n ? n : 1;
+        void *p = alignment <= 16 ? rpmalloc(req) : rpaligned_alloc(alignment, req);
+        if (__builtin_expect(p != NULL, 1)) {
+            if (__builtin_expect(((uintptr_t)p & 0xFFFFu) != 0, 1)) {
+                count((int64_t)rpmalloc_usable_size(p));
+                return p;
+            }
+            rpfree(p);
+        }
+    }
+    if (g_rp_on && alignment < 0x10000) alignment = 0x10000;
+#endif
     void *p = alignment == 16 ? malloc_zone_malloc(g_zone, n ? n : 1) : malloc_zone_memalign(g_zone, alignment, n ? n : 1);
-    if (p) count((int64_t)sz(p));
+    if (p) count((int64_t)(g_fast ? g_zone->size(g_zone, p) : malloc_size(p)));
     return p;
 }
 // Freed small blocks keep their contents for a while (the last LATE_N frees of blocks up to LATE_MAX bytes go to the zone only when later frees push them out). Unreal's
@@ -289,7 +363,7 @@ static void release_n(void *p, size_t n) {   // n: p's size (sz)
             if (!q) return;
             p = q; n = qn;
         }
-        used_fast(-(int64_t)n); malloc_zone_free(g_zone, p);
+        used_fast(-(int64_t)n); free_block(g_zone, p);
         return;
     }
     if (n <= LATE_MAX) {
@@ -337,6 +411,9 @@ void dm_uemalloc_trim(int level) {
         }
     }
     malloc_zone_pressure_relief(g_zone, 0);
+#ifdef DM_RPMALLOC
+    if (g_rp_on && t_rp_inited) rpmalloc_thread_collect();
+#endif
 }
 static void late_flush(void) {   // tests: give every held block to the zone (with the switch, the calling thread's)
     if (g_fast) { ue_tls_give_back(ue_tls()); return; }
@@ -348,7 +425,11 @@ static void *realloc_aligned(void *p, size_t n, uint32_t a) {
     // A small block is moved by hand, so the old one is released as above and keeps its contents: a block that still holds the new size at its boundary stays where it is
     // (unless it would be more than half empty), as Binned3's realloc keeps a block whose bin holds the new size
     size_t have = sz(p);
+#ifdef DM_RPMALLOC
+    if (is_rp_ptr(p) || have <= LATE_MAX) {
+#else
     if (have <= LATE_MAX) {
+#endif
         size_t alignment = align_of(n, a);
         if (n <= have && n * 2 >= have && !((uintptr_t)p & (alignment - 1))) return p;
         void *r = alloc(n, a); if (!r) return NULL;
@@ -356,17 +437,31 @@ static void *realloc_aligned(void *p, size_t n, uint32_t a) {
         if (g_fast) release_n(p, have); else release(p);
         return r;
     }
+#ifdef DM_RPMALLOC
+    // When hybrid rpmalloc is active, never shrink a g_zone block below 64 KiB in place (it could lose its 64 KiB alignment invariant);
+    // move it cleanly into alloc(n, a) and release the old g_zone block.
+    if (g_rp_on && n < 0x10000) {
+        void *r = alloc(n, a); if (!r) return NULL;
+        memcpy(r, p, have < n ? have : n);
+        release_n(p, have);
+        return r;
+    }
+#endif
     // The zone's realloc first: it grows in place and gives back what a shrink leaves, and an in-place block keeps its boundary. Only a block it leaves off the boundary is copied
     size_t old = g_fast ? have : malloc_size(p), alignment = align_of(n, a);
     void *q = malloc_zone_realloc(g_zone, p, n); if (!q) return NULL;
-    count((int64_t)sz(q) - (int64_t)old);
+    size_t qsz = g_fast ? g_zone->size(g_zone, q) : malloc_size(q);
+    count((int64_t)qsz - (int64_t)old);
     if (!((uintptr_t)q & (alignment - 1))) return q;
     void *r = alloc(n, a);
     if (!r) {
         if (q == p) return NULL;   // resized in place: the caller's pointer still holds its contents
         die("Unreal heap: out of memory aligning a moved block (%zu bytes, alignment %zu, %.2f GB in use)", n, alignment, atomic_load(&g_used) / 1073741824.0);   // the caller's pointer is gone, so NULL would leave it dangling
     }
-    memcpy(r, q, old < n ? old : n); release(q); return r;
+    memcpy(r, q, old < n ? old : n);
+    count(-(int64_t)qsz);
+    malloc_zone_free(g_zone, q);
+    return r;
 }
 
 static void *m_Malloc(void *self, size_t n, uint32_t a) {

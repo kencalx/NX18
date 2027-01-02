@@ -73,6 +73,16 @@ gen/libdeflate/%.o: $(LIBDEFLATE)/%.c $(LIBDEFLATE_H) ../mac/min_os.mk
 	clang $(CFLAGS_LIBDEFLATE) -c $< -o $@
 $(LIBDEFLATE_LIB): $(LIBDEFLATE_OBJ)
 	rm -f $@; ar rcs $@ $^
+# Third party: Mattias Jansson's rpmalloc (v1.4.5, 64 KiB spans) for lock-free per-thread Unreal Engine small/medium allocation (hle_uemalloc.c, DM_RPMALLOC=1).
+RPMALLOC=../third_party/rpmalloc
+RPMALLOC_OBJ=gen/rpmalloc/rpmalloc.o
+RPMALLOC_LIB=gen/rpmalloc/librpmalloc.a
+CFLAGS_RPMALLOC=-O3 -g -mmacosx-version-min=$(MACOS_MIN) $(ARCH_CFLAGS) -fvisibility=hidden -DENABLE_OVERRIDE=0 -DENABLE_PRELOAD=0 -I$(RPMALLOC)
+$(RPMALLOC_OBJ): $(RPMALLOC)/rpmalloc.c $(RPMALLOC)/rpmalloc.h ../mac/min_os.mk
+	@mkdir -p $(dir $@)
+	clang $(CFLAGS_RPMALLOC) -c $< -o $@
+$(RPMALLOC_LIB): $(RPMALLOC_OBJ)
+	rm -f $@; ar rcs $@ $^
 # NO_DAV1D=1 (the iOS build: dm/ios/tools/gen_build.py and compile_check.py) leaves dav1d out of the host: every supported iPhone and iPad (iPhone 18 on, iPad with M3 on) decodes
 # AV1 in hardware, so hle_movie_av1.c (DM_NO_DAV1D) has VideoToolbox only. Every Mac build keeps it: an M1 or M2 Mac has no AV1 decoder
 ifeq ($(NO_DAV1D),1)
@@ -117,7 +127,7 @@ LIBZT_CFLAGS =
 LIBZT_DEP =
 LIBZT_LINK =
 endif
-HOST_CFLAGS = $(CFLAGS) -I../gfx/nvn/include -I$(dir $(MSL_H)) -I$(dir $(GAME_H)) -I$(VPX) $(DAV1D_CFLAGS) $(LIBZT_CFLAGS) -DDM_ZSTD=1 -DDM_LIBDEFLATE=1 -DDM_ACCELERATE=1 -DNX18_HAS_BIGSTACK=1 -I$(ZSTD) -I$(LIBDEFLATE) -I../third_party/stb_vorbis -fobjc-arc $(PGO_FLAGS)
+HOST_CFLAGS = $(CFLAGS) -I../gfx/nvn/include -I$(dir $(MSL_H)) -I$(dir $(GAME_H)) -I$(VPX) $(DAV1D_CFLAGS) $(LIBZT_CFLAGS) -DDM_ZSTD=1 -DDM_LIBDEFLATE=1 -DDM_RPMALLOC=1 -DDM_ACCELERATE=1 -DNX18_HAS_BIGSTACK=1 -I$(ZSTD) -I$(LIBDEFLATE) -I$(RPMALLOC) -I../third_party/stb_vorbis -fobjc-arc $(PGO_FLAGS)
 # Profile-guided optimization of the host's C / ObjC (docs/development.md, PGO): the committed profile dm/pgo/host.profdata (dm/tools/pgo.py trains and merges it), the one
 # build option NX18_PGO (environment or make variable): unset or 1 = use the profile when it is there and this toolchain reads it; 0 = off; gen = the training build, instrumented
 # (-fprofile-instr-generate; pgo.c writes the counts). Only the host's own objects take it, not libvpx or dav1d. A stale profile only warns (-Wprofile-instr-out-of-date: the functions
@@ -192,8 +202,8 @@ $(OBJ_DIR)/host/%.o: % Makefile ../mac/min_os.mk $(PGO_DEP) | $(GAME_H) $(MSL_H)
 $(OBJ_DIR)/gfx/%.o: ../gfx/% Makefile ../mac/min_os.mk $(PGO_DEP) | $(GAME_H) $(MSL_H)
 	@mkdir -p $(dir $@)
 	clang $(HOST_CFLAGS) $(if $(filter %.S,$<),,$(LTO_CFLAGS)) -MMD -MP -c $< -o $@
-$(HOST_BIN): $(HOST_OBJ) $(MENU_OBJ) $(VPX_LIB) $(DAV1D_LINK) $(ZSTD_LIB) $(LIBDEFLATE_LIB) $(LIBZT_DEP) $(PGO_STAMP) $(ORDER_FILE) Makefile ../mac/min_os.mk
-	clang $(HOST_CFLAGS) $(LTO_LDFLAGS) $(ORDER_LDFLAGS) -Wl,-dead_strip -o $@ $(HOST_OBJ) $(MENU_OBJ) $(VPX_LIB) $(DAV1D_LINK) $(ZSTD_LIB) $(LIBDEFLATE_LIB) $(LIBZT_LINK) $(HOST_FRAMEWORKS) $(MENU_LIBS)
+$(HOST_BIN): $(HOST_OBJ) $(MENU_OBJ) $(VPX_LIB) $(DAV1D_LINK) $(ZSTD_LIB) $(LIBDEFLATE_LIB) $(RPMALLOC_LIB) $(LIBZT_DEP) $(PGO_STAMP) $(ORDER_FILE) Makefile ../mac/min_os.mk
+	clang $(HOST_CFLAGS) $(LTO_LDFLAGS) $(ORDER_LDFLAGS) -Wl,-dead_strip -o $@ $(HOST_OBJ) $(MENU_OBJ) $(VPX_LIB) $(DAV1D_LINK) $(ZSTD_LIB) $(LIBDEFLATE_LIB) $(RPMALLOC_LIB) $(LIBZT_LINK) $(HOST_FRAMEWORKS) $(MENU_LIBS)
 	dsymutil $@
 ifneq ($(strip $(GAME)),)
 -include $(HOST_OBJ:.o=.d)

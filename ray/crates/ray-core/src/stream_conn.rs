@@ -5,7 +5,7 @@
 
 use crate::stream_proto::{
     self, AssembledFrame, AudioPacket, FeedbackPacket, FrameAssembler, HapticsPacket, InputPacket,
-    ReplayWindow, VideoConfig,
+    ReplayWindow, StreamAead, VideoConfig,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use std::io::{Read, Write};
@@ -75,15 +75,19 @@ pub struct StreamWorker {
 }
 
 /// Raises UDP socket receive/send buffers (`8 MB` RX / `1 MB` TX) so high-bitrate keyframe bursts
-/// (up to 250 KB in <1 ms) never overflow Winsock's 64 KB default `SO_RCVBUF`, and disables
-/// Windows `SIO_UDP_CONNRESET` so transient ICMP errors never interrupt `recv`.
+/// (up to 250 KB in <1 ms) never overflow Winsock's 64 KB default `SO_RCVBUF`, disables
+/// Windows `SIO_UDP_CONNRESET` so transient ICMP errors never interrupt `recv`, and marks
+/// packets DSCP CS4 + L4S ECT(1) (`0x81`, WMM `AC_VI`).
 pub fn configure_udp_socket(sock: &UdpSocket) {
+    let sref = socket2::SockRef::from(sock);
+    if sref.set_recv_buffer_size(8 * 1024 * 1024).is_err() {
+        let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
+    }
+    let _ = sref.set_send_buffer_size(1024 * 1024);
+
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawSocket;
-        const SOL_SOCKET: i32 = 0xFFFF;
-        const SO_SNDBUF: i32 = 0x1001;
-        const SO_RCVBUF: i32 = 0x1002;
         const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
 
         #[link(name = "ws2_32")]
@@ -110,22 +114,6 @@ pub fn configure_udp_socket(sock: &UdpSocket) {
 
         let raw = sock.as_raw_socket() as usize;
         unsafe {
-            let rcv_sz: i32 = 8 * 1024 * 1024;
-            let snd_sz: i32 = 1024 * 1024;
-            let _ = setsockopt(
-                raw,
-                SOL_SOCKET,
-                SO_RCVBUF,
-                &rcv_sz as *const i32 as *const u8,
-                std::mem::size_of::<i32>() as i32,
-            );
-            let _ = setsockopt(
-                raw,
-                SOL_SOCKET,
-                SO_SNDBUF,
-                &snd_sz as *const i32 as *const u8,
-                std::mem::size_of::<i32>() as i32,
-            );
             let disable_connreset: u32 = 0;
             let mut bytes_returned: u32 = 0;
             let _ = WSAIoctl(
@@ -141,7 +129,7 @@ pub fn configure_udp_socket(sock: &UdpSocket) {
             );
             const IPPROTO_IP: i32 = 0;
             const IP_TOS: i32 = 3;
-            let tos: i32 = 0x80; // DSCP CS4 / WMM AC_VI
+            let tos: i32 = 0x81; // DSCP CS4 / WMM AC_VI + L4S ECT(1)
             let _ = setsockopt(
                 raw,
                 IPPROTO_IP,
@@ -157,27 +145,7 @@ pub fn configure_udp_socket(sock: &UdpSocket) {
         use std::os::fd::AsRawFd;
         let fd = sock.as_raw_fd();
         unsafe {
-            for rcv_sz in [8 * 1024 * 1024i32, 4 * 1024 * 1024i32] {
-                if libc::setsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_RCVBUF,
-                    &rcv_sz as *const i32 as *const libc::c_void,
-                    std::mem::size_of::<i32>() as libc::socklen_t,
-                ) == 0
-                {
-                    break;
-                }
-            }
-            let snd_sz: i32 = 1024 * 1024;
-            let _ = libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                &snd_sz as *const i32 as *const libc::c_void,
-                std::mem::size_of::<i32>() as libc::socklen_t,
-            );
-            let tos: i32 = 0x80; // DSCP CS4 / WMM AC_VI (matches Mac dm_stream.m)
+            let tos: i32 = 0x81; // DSCP CS4 / WMM AC_VI + L4S ECT(1) (matches Mac dm_stream.m)
             let _ = libc::setsockopt(
                 fd,
                 libc::IPPROTO_IP,
@@ -237,24 +205,26 @@ fn try_direct_udp_punch(
     let caps = [stream_proto::HELLO_CAP_RS_FEC | stream_proto::HELLO_CAP_ECN];
     let deadline = Instant::now() + Duration::from_millis(750);
     let mut probes = 0u32;
+    let aead = StreamAead::new(key);
+    let mut tx_wire = [0u8; 2048];
     let mut buf = [0u8; 2048];
     while Instant::now() < deadline {
         if probes < 6 {
             let seq = c2h_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            if let Some(wire) = stream_proto::pack_packet(
-                key,
+            if let Some(n) = aead.pack_into(
                 stream_proto::DIR_C2H,
                 stream_proto::PKT_HELLO,
                 0,
                 seq,
                 &caps,
+                &mut tx_wire,
             ) {
-                let _ = sock.send(&wire);
+                let _ = sock.send(&tx_wire[..n]);
             }
             probes += 1;
         }
         if let Ok(n) = sock.recv(&mut buf) {
-            if stream_proto::unpack_packet(key, stream_proto::DIR_H2C, &buf[..n]).is_some() {
+            if aead.unpack_in_place(stream_proto::DIR_H2C, &mut buf[..n]).is_some() {
                 let _ = sock.set_read_timeout(Some(Duration::from_millis(12)));
                 let next_seq = c2h_seq.load(Ordering::Relaxed) + 1;
                 return Some((sock, next_seq));
@@ -293,6 +263,7 @@ impl StreamWorker {
             decode_watchdog: AtomicBool::new(false),
             assigned_player: cfg.assigned_player,
         });
+        let aead = Arc::new(StreamAead::new(&key));
         let on_event = Arc::new(on_event);
         let t0 = Instant::now();
 
@@ -329,17 +300,19 @@ impl StreamWorker {
                 let sock_send = punched_sock.try_clone()?;
                 let send_fn: Arc<dyn Fn(u8, &[u8]) + Send + Sync> = {
                     let shared = Arc::clone(&shared);
+                    let aead_tx = Arc::clone(&aead);
                     Arc::new(move |pkt_type: u8, payload: &[u8]| {
                         let seq = shared.c2h_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                        if let Some(wire) = stream_proto::pack_packet(
-                            &key,
+                        let mut wire = [0u8; 2048];
+                        if let Some(n) = aead_tx.pack_into(
                             stream_proto::DIR_C2H,
                             pkt_type,
                             0,
                             seq,
                             payload,
+                            &mut wire,
                         ) {
-                            let _ = sock_send.send(&wire);
+                            let _ = sock_send.send(&wire[..n]);
                         }
                     })
                 };
@@ -352,10 +325,19 @@ impl StreamWorker {
                     let shared = Arc::clone(&shared);
                     let on_event = Arc::clone(&on_event);
                     let send_fn = Arc::clone(&send_fn);
+                    let aead_rx = Arc::clone(&aead);
                     thread::Builder::new()
                         .name("nx18-ray-stream-p2p".to_string())
                         .spawn(move || {
-                            run_udp_rx_loop(punched_sock, key, t0, stop, shared, on_event, send_fn)
+                            run_udp_rx_loop(
+                                punched_sock,
+                                aead_rx,
+                                t0,
+                                stop,
+                                shared,
+                                on_event,
+                                send_fn,
+                            )
                         })?
                 };
                 let input_thread = {
@@ -379,17 +361,22 @@ impl StreamWorker {
             let send_fn: Arc<dyn Fn(u8, &[u8]) + Send + Sync> = {
                 let writer = Arc::clone(&tcp_writer);
                 let shared = Arc::clone(&shared);
+                let aead_tx = Arc::clone(&aead);
                 Arc::new(move |pkt_type: u8, payload: &[u8]| {
                     let seq = shared.c2h_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                    if let Some(wire) =
-                        stream_proto::pack_packet(&key, stream_proto::DIR_C2H, pkt_type, 0, seq, payload)
-                    {
-                        if wire.len() <= 2048 {
-                            let mut framed = Vec::with_capacity(2 + wire.len());
-                            framed.extend_from_slice(&(wire.len() as u16).to_be_bytes());
-                            framed.extend_from_slice(&wire);
+                    let mut framed = [0u8; 2050];
+                    if let Some(n) = aead_tx.pack_into(
+                        stream_proto::DIR_C2H,
+                        pkt_type,
+                        0,
+                        seq,
+                        payload,
+                        &mut framed[2..],
+                    ) {
+                        if n <= 2048 {
+                            framed[0..2].copy_from_slice(&(n as u16).to_be_bytes());
                             if let Ok(mut w) = writer.lock() {
-                                let _ = w.write_all(&framed);
+                                let _ = w.write_all(&framed[..2 + n]);
                             }
                         }
                     }
@@ -407,13 +394,14 @@ impl StreamWorker {
                 let shared = Arc::clone(&shared);
                 let on_event = Arc::clone(&on_event);
                 let send_fn = Arc::clone(&send_fn);
+                let aead_rx = Arc::clone(&aead);
                 thread::Builder::new()
                     .name("nx18-ray-stream-tcp".to_string())
                     .spawn(move || {
                         run_tunnel_rx_loop(
                             stream,
                             remainder,
-                            key,
+                            aead_rx,
                             t0,
                             stop,
                             shared,
@@ -456,12 +444,19 @@ impl StreamWorker {
 
             let send_fn: Arc<dyn Fn(u8, &[u8]) + Send + Sync> = {
                 let shared = Arc::clone(&shared);
+                let aead_tx = Arc::clone(&aead);
                 Arc::new(move |pkt_type: u8, payload: &[u8]| {
                     let seq = shared.c2h_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                    if let Some(wire) =
-                        stream_proto::pack_packet(&key, stream_proto::DIR_C2H, pkt_type, 0, seq, payload)
-                    {
-                        let _ = sock_send.send(&wire);
+                    let mut wire = [0u8; 2048];
+                    if let Some(n) = aead_tx.pack_into(
+                        stream_proto::DIR_C2H,
+                        pkt_type,
+                        0,
+                        seq,
+                        payload,
+                        &mut wire,
+                    ) {
+                        let _ = sock_send.send(&wire[..n]);
                     }
                 })
             };
@@ -476,9 +471,12 @@ impl StreamWorker {
                 let shared = Arc::clone(&shared);
                 let on_event = Arc::clone(&on_event);
                 let send_fn = Arc::clone(&send_fn);
+                let aead_rx = Arc::clone(&aead);
                 thread::Builder::new()
                     .name("nx18-ray-stream-udp".to_string())
-                    .spawn(move || run_udp_rx_loop(sock, key, t0, stop, shared, on_event, send_fn))?
+                    .spawn(move || {
+                        run_udp_rx_loop(sock, aead_rx, t0, stop, shared, on_event, send_fn)
+                    })?
             };
 
             let input_thread = {
@@ -626,6 +624,8 @@ struct RxProcessor {
     watchdog_decoded_snap: u64,
     current_loss_ppm: u32,
     rtt_us: u32,
+    ecn_ce_count: u64,
+    last_reported_ecn_ce: u64,
 }
 
 impl RxProcessor {
@@ -649,18 +649,25 @@ impl RxProcessor {
             watchdog_decoded_snap: 0,
             current_loss_ppm: 0,
             rtt_us: 0,
+            ecn_ce_count: 0,
+            last_reported_ecn_ce: 0,
         }
     }
 
-    fn handle_datagram(
+    #[cfg(not(target_vendor = "apple"))]
+    fn record_ecn_ce(&mut self, count: u64) {
+        self.ecn_ce_count = self.ecn_ce_count.saturating_add(count);
+    }
+
+    fn handle_datagram_in_place(
         &mut self,
-        key: &[u8; 32],
-        datagram: &[u8],
+        aead: &StreamAead,
+        datagram: &mut [u8],
         t0: Instant,
         shared: &SharedState,
         on_event: &dyn Fn(StreamEvent),
     ) {
-        let Some((hdr, payload)) = stream_proto::unpack_packet(key, stream_proto::DIR_H2C, datagram) else {
+        let Some((hdr, payload)) = aead.unpack_in_place(stream_proto::DIR_H2C, datagram) else {
             return;
         };
         if !self.replay.check(hdr.seq) {
@@ -668,7 +675,7 @@ impl RxProcessor {
         }
         match hdr.pkt_type {
             stream_proto::PKT_VIDEO_CONFIG => {
-                if let Some(cfg) = stream_proto::decode_video_config(&payload) {
+                if let Some(cfg) = stream_proto::decode_video_config(payload) {
                     if let Ok(mut st) = shared.stats.lock() {
                         st.width = cfg.width;
                         st.height = cfg.height;
@@ -688,7 +695,7 @@ impl RxProcessor {
                 if self.video_config.is_none() {
                     shared.need_idr.store(true, Ordering::Relaxed);
                 }
-                if let Some(frag) = stream_proto::decode_video_frag(&payload, hdr.flags) {
+                if let Some(frag) = stream_proto::decode_video_frag(payload, hdr.flags) {
                     let (frames, req_idr) = self.assembler.push_frag(frag);
                     if req_idr {
                         shared.need_idr.store(true, Ordering::Relaxed);
@@ -697,7 +704,7 @@ impl RxProcessor {
                 }
             }
             stream_proto::PKT_VIDEO_FEC => {
-                if let Some(fec) = stream_proto::decode_video_fec(&payload) {
+                if let Some(fec) = stream_proto::decode_video_fec(payload) {
                     let (frames, req_idr) = self.assembler.push_fec(fec);
                     if req_idr {
                         shared.need_idr.store(true, Ordering::Relaxed);
@@ -706,7 +713,7 @@ impl RxProcessor {
                 }
             }
             stream_proto::PKT_VIDEO_FEC_RS => {
-                if let Some(fec) = stream_proto::decode_video_fec_rs(&payload) {
+                if let Some(fec) = stream_proto::decode_video_fec_rs(payload) {
                     let (frames, req_idr) = self.assembler.push_fec_rs(fec);
                     if req_idr {
                         shared.need_idr.store(true, Ordering::Relaxed);
@@ -715,19 +722,19 @@ impl RxProcessor {
                 }
             }
             stream_proto::PKT_AUDIO_OPUS => {
-                if let Some(ap) = stream_proto::decode_audio(&payload, hdr.flags) {
+                if let Some(ap) = stream_proto::decode_audio(payload, hdr.flags) {
                     on_event(StreamEvent::Audio(ap));
                 }
             }
             stream_proto::PKT_HAPTICS => {
-                if let Some(hp) = stream_proto::decode_haptics(&payload) {
+                if let Some(hp) = stream_proto::decode_haptics(payload) {
                     if hp.player == shared.assigned_player {
                         on_event(StreamEvent::Haptics(hp));
                     }
                 }
             }
             stream_proto::PKT_PONG => {
-                if let Some(echoed) = stream_proto::decode_pong(&payload) {
+                if let Some(echoed) = stream_proto::decode_pong(payload) {
                     let sample = mono_us(t0).wrapping_sub(echoed);
                     if sample < 2_000_000 {
                         self.rtt_us = if self.rtt_us == 0 {
@@ -834,15 +841,22 @@ impl RxProcessor {
             self.last_loss_eval = now;
         }
         let need_idr = shared.need_idr.load(Ordering::Relaxed);
-        if need_idr || now.duration_since(self.last_fb) >= fb_interval {
+        let ce_delta = self.ecn_ce_count.saturating_sub(self.last_reported_ecn_ce);
+        if need_idr || ce_delta > 0 || now.duration_since(self.last_fb) >= fb_interval {
             let req_idr = shared.need_idr.swap(false, Ordering::Relaxed);
+            let mut flags = stream_proto::FB_SUPPORTS_RS_FEC
+                | if req_idr { stream_proto::FB_REQ_IDR } else { 0 };
+            if ce_delta > 0 {
+                flags |= stream_proto::FB_ECN_CE
+                    | ((ce_delta.min(0xFFFF) as u32) << stream_proto::FB_ECN_CE_SHIFT);
+                self.last_reported_ecn_ce = self.ecn_ce_count;
+            }
             let fb = FeedbackPacket {
                 last_frame_id: shared.last_frame_id.load(Ordering::Relaxed) as u32,
                 rtt_us: self.rtt_us,
                 loss_ppm: self.current_loss_ppm,
                 decode_us: shared.decode_us.load(Ordering::Relaxed) as u32,
-                flags: stream_proto::FB_SUPPORTS_RS_FEC
-                    | if req_idr { stream_proto::FB_REQ_IDR } else { 0 },
+                flags,
                 client_ts_us: mono_us(t0),
             };
             let enc = stream_proto::encode_feedback(&fb);
@@ -852,9 +866,32 @@ impl RxProcessor {
     }
 }
 
+#[cfg(windows)]
+fn wait_udp_readable_ms(sock: &UdpSocket, timeout_ms: i32) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    #[repr(C)]
+    struct WsaPollFd {
+        fd: usize,
+        events: i16,
+        revents: i16,
+    }
+    const POLLRDNORM: i16 = 0x0100;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAPoll(fdarray: *mut WsaPollFd, fds: u32, timeout: i32) -> i32;
+    }
+    let mut pfd = WsaPollFd {
+        fd: sock.as_raw_socket() as usize,
+        events: POLLRDNORM,
+        revents: 0,
+    };
+    let rc = unsafe { WSAPoll(&mut pfd, 1, timeout_ms) };
+    rc > 0 && (pfd.revents & POLLRDNORM) != 0
+}
+
 fn run_udp_rx_loop(
     sock: UdpSocket,
-    key: [u8; 32],
+    aead: Arc<StreamAead>,
     t0: Instant,
     stop: Arc<AtomicBool>,
     shared: Arc<SharedState>,
@@ -862,6 +899,73 @@ fn run_udp_rx_loop(
     send_fn: Arc<dyn Fn(u8, &[u8]) + Send + Sync>,
 ) {
     let mut proc = RxProcessor::new();
+
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        // Use quinn-udp on Windows/Linux/Android for batched recvmmsg / WSARecvMsg + real ECN-CE cmsg reading.
+        if let Ok(udp_state) = quinn_udp::UdpSocketState::new((&sock).into()) {
+            let batch_cap = udp_state.gro_segments().clamp(1, 32);
+            let mut bufs: Vec<Vec<u8>> = (0..batch_cap).map(|_| vec![0u8; 2048]).collect();
+            let mut metas = vec![quinn_udp::RecvMeta::default(); batch_cap];
+            let _ = sock.set_nonblocking(true);
+            while !stop.load(Ordering::Relaxed) {
+                #[cfg(unix)]
+                let readable = {
+                    use std::os::fd::AsRawFd;
+                    let mut pfd = libc::pollfd {
+                        fd: sock.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let pr = unsafe { libc::poll(&mut pfd, 1, 12) };
+                    pr > 0 && (pfd.revents & libc::POLLIN) != 0
+                };
+                #[cfg(windows)]
+                let readable = wait_udp_readable_ms(&sock, 12);
+                #[cfg(not(any(unix, windows)))]
+                let readable = true;
+
+                if readable {
+                    loop {
+                        let mut slices: Vec<std::io::IoSliceMut<'_>> = bufs
+                            .iter_mut()
+                            .map(|b| std::io::IoSliceMut::new(b.as_mut_slice()))
+                            .collect();
+                        match udp_state.recv((&sock).into(), &mut slices, &mut metas) {
+                            Ok(count) if count > 0 => {
+                                drop(slices);
+                                for i in 0..count {
+                                    let meta = metas[i];
+                                    if meta.ecn == Some(quinn_udp::EcnCodepoint::Ce) {
+                                        proc.record_ecn_ce(1);
+                                    }
+                                    let stride = meta.stride.max(1);
+                                    let total = meta.len.min(bufs[i].len());
+                                    let mut off = 0usize;
+                                    while off < total {
+                                        let end = (off + stride).min(total);
+                                        proc.handle_datagram_in_place(
+                                            &aead,
+                                            &mut bufs[i][off..end],
+                                            t0,
+                                            &shared,
+                                            &*on_event,
+                                        );
+                                        off = end;
+                                    }
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                proc.tick_timers(t0, &shared, &*send_fn, Duration::from_millis(25));
+            }
+            send_fn(stream_proto::PKT_BYE, &[]);
+            return;
+        }
+    }
+
     let mut buf = [0u8; 2048];
     #[cfg(unix)]
     {
@@ -879,7 +983,13 @@ fn run_udp_rx_loop(
                 loop {
                     match sock.recv(&mut buf) {
                         Ok(n) if n > 0 => {
-                            proc.handle_datagram(&key, &buf[..n], t0, &shared, &*on_event);
+                            proc.handle_datagram_in_place(
+                                &aead,
+                                &mut buf[..n],
+                                t0,
+                                &shared,
+                                &*on_event,
+                            );
                         }
                         _ => break,
                     }
@@ -892,12 +1002,18 @@ fn run_udp_rx_loop(
     {
         while !stop.load(Ordering::Relaxed) {
             if let Ok(n) = sock.recv(&mut buf) {
-                proc.handle_datagram(&key, &buf[..n], t0, &shared, &*on_event);
+                proc.handle_datagram_in_place(&aead, &mut buf[..n], t0, &shared, &*on_event);
                 // Drain burst
                 let _ = sock.set_nonblocking(true);
                 while !stop.load(Ordering::Relaxed) {
                     match sock.recv(&mut buf) {
-                        Ok(m) if m > 0 => proc.handle_datagram(&key, &buf[..m], t0, &shared, &*on_event),
+                        Ok(m) if m > 0 => proc.handle_datagram_in_place(
+                            &aead,
+                            &mut buf[..m],
+                            t0,
+                            &shared,
+                            &*on_event,
+                        ),
                         _ => break,
                     }
                 }
@@ -914,7 +1030,7 @@ fn run_udp_rx_loop(
 fn run_tunnel_rx_loop(
     mut stream: TcpStream,
     initial_remainder: Vec<u8>,
-    key: [u8; 32],
+    aead: Arc<StreamAead>,
     t0: Instant,
     stop: Arc<AtomicBool>,
     shared: Arc<SharedState>,
@@ -947,7 +1063,13 @@ fn run_tunnel_rx_loop(
                         break;
                     }
                     let start = read_off + 2;
-                    proc.handle_datagram(&key, &acc[start..start + flen], t0, &shared, &*on_event);
+                    proc.handle_datagram_in_place(
+                        &aead,
+                        &mut acc[start..start + flen],
+                        t0,
+                        &shared,
+                        &*on_event,
+                    );
                     read_off += 2 + flen;
                 }
                 if read_off == acc.len() {

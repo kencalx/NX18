@@ -92,6 +92,7 @@ enum WorkerMsg {
     EnrichDone(Result<EnrichNxResult, String>),
     ToolDone(Result<String, String>),
     PairDone(Result<PairedMacConfig, String>),
+    LanScanDone(Vec<nx18_ray_core::beam_client::DiscoveredBeamHost>),
     MacGamesDone(Result<Vec<RemoteGame>, String>),
     MacArtDone { title_id: String, bytes: Vec<u8> },
     MacLogoDone { title_id: String, bytes: Vec<u8> },
@@ -340,6 +341,7 @@ struct ActiveStream {
     last_hud_rect: Option<egui::Rect>,
     error: Option<String>,
     _audio: AudioOutput,
+    _gamemode: crate::gamemode::GameModeGuard,
 }
 
 pub struct RayApp {
@@ -373,6 +375,8 @@ pub struct RayApp {
     pair_host: String,
     pair_port: String,
     pair_code: String,
+    discovered_hosts: Vec<nx18_ray_core::beam_client::DiscoveredBeamHost>,
+    lan_scanning: bool,
     gs_host: String,
     gs_port: String,
     gs_code: String,
@@ -475,6 +479,8 @@ impl RayApp {
             pair_host: String::new(),
             pair_port: "41818".to_string(),
             pair_code: String::new(),
+            discovered_hosts: Vec::new(),
+            lan_scanning: false,
             gs_host: String::new(),
             gs_port: "41818".to_string(),
             gs_code: String::new(),
@@ -742,6 +748,20 @@ impl RayApp {
                     self.busy_label = None;
                     self.status_error = Some(e);
                 }
+                WorkerMsg::LanScanDone(hosts) => {
+                    self.lan_scanning = false;
+                    if hosts.is_empty() {
+                        self.status_info = Some(
+                            "No NX 18 Beam hosts found via mDNS — ensure Mac Beam is running on the same LAN or enter its IP manually.".to_string(),
+                        );
+                    } else {
+                        self.status_info = Some(format!(
+                            "Found {} NX 18 Beam host(s) on LAN — click one to auto-fill.",
+                            hosts.len()
+                        ));
+                    }
+                    self.discovered_hosts = hosts;
+                }
                 WorkerMsg::MacGamesDone(Ok(games)) => {
                     self.mac_games = games;
                 }
@@ -956,6 +976,7 @@ impl RayApp {
                     last_hud_rect: None,
                     error: None,
                     _audio: audio,
+                    _gamemode: crate::gamemode::GameModeGuard::acquire(),
                 });
             }
             Err(e) => {
@@ -1184,16 +1205,18 @@ impl RayApp {
                         st.decode_ms = decoded.decode_us as f32 / 1000.0;
                         st.last_frame_size = Some(decoded.image.size);
                         if pfx_available {
-                            if let Ok(mut pfx) = gpu_postfx.lock() {
-                                pfx.stage_color_image(&decoded.image);
-                            }
-                            // Seed st.texture once so toggling post-FX back to Off never flashes "Connecting...".
                             if st.texture.is_none() {
+                                if let Ok(mut pfx) = gpu_postfx.lock() {
+                                    pfx.stage_color_image(&decoded.image);
+                                }
+                                // Seed st.texture once so toggling post-FX back to Off never flashes "Connecting...".
                                 st.texture = Some(ctx.load_texture(
                                     "stream_video",
                                     decoded.image,
                                     egui::TextureOptions::LINEAR,
                                 ));
+                            } else if let Ok(mut pfx) = gpu_postfx.lock() {
+                                pfx.stage_owned_color_image(decoded.image);
                             }
                         } else if let Some(tex) = st.texture.as_mut() {
                             tex.set(decoded.image, egui::TextureOptions::LINEAR);
@@ -1709,7 +1732,34 @@ impl RayApp {
                                     ctx_c.request_repaint();
                                 });
                             }
+                            let scan_lbl = if self.lan_scanning { "Scanning…" } else { "Scan LAN" };
+                            if ui
+                                .add_enabled(!self.lan_scanning, egui::Button::new(scan_lbl).min_size(Vec2::new(86.0, 32.0)))
+                                .clicked()
+                            {
+                                self.lan_scanning = true;
+                                let tx = self.tx.clone();
+                                let ctx_c = ctx.clone();
+                                thread::spawn(move || {
+                                    let hosts = beam_client::discover_lan_hosts(Duration::from_millis(1600));
+                                    let _ = tx.send(WorkerMsg::LanScanDone(hosts));
+                                    ctx_c.request_repaint();
+                                });
+                            }
                         });
+                        if !self.discovered_hosts.is_empty() {
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new("Discovered on LAN:").small().color(TEXT_MUTED));
+                                for h in &self.discovered_hosts {
+                                    let label = format!("{} ({}:{})", h.name, h.host, h.port);
+                                    if theme::secondary_button(ui, &label).clicked() {
+                                        self.pair_host = h.host.clone();
+                                        self.pair_port = h.port.to_string();
+                                    }
+                                }
+                            });
+                        }
                     });
                 });
             });

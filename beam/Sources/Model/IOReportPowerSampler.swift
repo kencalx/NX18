@@ -10,15 +10,146 @@ struct IOReportPowerSnapshot: Equatable, Sendable {
     var gpuWatts: Double = 0
     var aneWatts: Double = 0
     var dramWatts: Double = 0
+    var socTempC: Double? = nil
 
     var totalWatts: Double { cpuWatts + gpuWatts + aneWatts + dramWatts }
 
     var summaryLine: String {
         guard available else { return "Unavailable" }
-        return String(
+        let base = String(
             format: "CPU %.1f W · GPU %.1f W · ANE %.1f W · Total %.1f W",
             cpuWatts, gpuWatts, aneWatts, totalWatts
         )
+        if let temp = socTempC {
+            return String(format: "%@ · %.1f °C", base, temp)
+        }
+        return base
+    }
+}
+
+/// Off-MainActor cached Apple Silicon IOHID SoC die-temperature reader (resolved dynamically via dlsym).
+private final class DieTempReader: @unchecked Sendable {
+    private typealias HidCreateFn = @convention(c) (CFAllocator?) -> UnsafeMutableRawPointer?
+    private typealias HidSetMatchFn = @convention(c) (UnsafeMutableRawPointer, CFDictionary) -> Int32
+    private typealias HidCopySvcsFn = @convention(c) (UnsafeMutableRawPointer) -> Unmanaged<CFArray>?
+    private typealias HidSvcPropFn = @convention(c) (UnsafeMutableRawPointer, CFString) -> Unmanaged<CFTypeRef>?
+    private typealias HidSvcEventFn = @convention(c) (UnsafeMutableRawPointer, Int64, Int32, Int64) -> UnsafeMutableRawPointer?
+    private typealias HidEvFloatFn = @convention(c) (UnsafeMutableRawPointer, Int32) -> Double
+
+    private let lock = NSLock()
+    private var iokitHandle: UnsafeMutableRawPointer?
+    private var hidClient: UnsafeMutableRawPointer?
+    private var svcEventFn: HidSvcEventFn?
+    private var evFloatFn: HidEvFloatFn?
+    private var tempSvcs: [UnsafeMutableRawPointer] = []
+    private var initialized = false
+
+    deinit {
+        for svc in tempSvcs {
+            Unmanaged<AnyObject>.fromOpaque(svc).release()
+        }
+        tempSvcs.removeAll()
+        if let c = hidClient {
+            Unmanaged<AnyObject>.fromOpaque(c).release()
+            hidClient = nil
+        }
+        if let dl = iokitHandle {
+            dlclose(dl)
+            iokitHandle = nil
+        }
+    }
+
+    private static func isSocDieSensor(_ prod: String) -> Bool {
+        prod.contains("tdie")
+            || prod.contains("SOC MTR Temp Sensor")
+            || prod.contains("pACC MTR Temp Sensor")
+            || prod.contains("eACC MTR Temp Sensor")
+            || prod.contains("GPU MTR Temp Sensor")
+            || prod.contains("ANE MTR Temp Sensor")
+    }
+
+    private func ensureInitLocked() {
+        guard !initialized else { return }
+        initialized = true
+        guard let dl = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL) else {
+            return
+        }
+        guard let pCreate = dlsym(dl, "IOHIDEventSystemClientCreate"),
+              let pMatch = dlsym(dl, "IOHIDEventSystemClientSetMatching"),
+              let pSvcs = dlsym(dl, "IOHIDEventSystemClientCopyServices"),
+              let pProp = dlsym(dl, "IOHIDServiceClientCopyProperty"),
+              let pEvent = dlsym(dl, "IOHIDServiceClientCopyEvent"),
+              let pFloat = dlsym(dl, "IOHIDEventGetFloatValue") else {
+            dlclose(dl)
+            return
+        }
+        let fCreate = unsafeBitCast(pCreate, to: HidCreateFn.self)
+        let fMatch = unsafeBitCast(pMatch, to: HidSetMatchFn.self)
+        let fSvcs = unsafeBitCast(pSvcs, to: HidCopySvcsFn.self)
+        let fProp = unsafeBitCast(pProp, to: HidSvcPropFn.self)
+        let fEvent = unsafeBitCast(pEvent, to: HidSvcEventFn.self)
+        let fFloat = unsafeBitCast(pFloat, to: HidEvFloatFn.self)
+
+        guard let client = fCreate(kCFAllocatorDefault) else {
+            dlclose(dl)
+            return
+        }
+        let matchDict: CFDictionary = [
+            "PrimaryUsagePage": 0xFF00,
+            "PrimaryUsage": 5
+        ] as CFDictionary
+        _ = fMatch(client, matchDict)
+
+        guard let svcsRef = fSvcs(client) else {
+            Unmanaged<AnyObject>.fromOpaque(client).release()
+            dlclose(dl)
+            return
+        }
+        let svcs = svcsRef.takeRetainedValue()
+        let count = CFArrayGetCount(svcs)
+        var kept: [UnsafeMutableRawPointer] = []
+        for idx in 0..<count where kept.count < 32 {
+            guard let raw = CFArrayGetValueAtIndex(svcs, idx) else { continue }
+            let svc = UnsafeMutableRawPointer(mutating: raw)
+            if let propRef = fProp(svc, "Product" as CFString) {
+                let prop = propRef.takeRetainedValue()
+                if let name = prop as? String, Self.isSocDieSensor(name) {
+                    _ = Unmanaged<AnyObject>.fromOpaque(svc).retain()
+                    kept.append(svc)
+                }
+            }
+        }
+        if kept.isEmpty {
+            Unmanaged<AnyObject>.fromOpaque(client).release()
+            dlclose(dl)
+            return
+        }
+        iokitHandle = dl
+        hidClient = client
+        svcEventFn = fEvent
+        evFloatFn = fFloat
+        tempSvcs = kept
+    }
+
+    func readMeanCelsius() -> Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        ensureInitLocked()
+        guard let fEvent = svcEventFn, let fFloat = evFloatFn, !tempSvcs.isEmpty else {
+            return nil
+        }
+        var sum = 0.0
+        var cnt = 0
+        for svc in tempSvcs {
+            guard let ev = fEvent(svc, 15, 0, 0) else { continue }
+            let t = fFloat(ev, 15 << 16)
+            Unmanaged<AnyObject>.fromOpaque(ev).release()
+            if t > 10.0 && t < 130.0 {
+                sum += t
+                cnt += 1
+            }
+        }
+        return cnt > 0 ? sum / Double(cnt) : nil
     }
 }
 
@@ -49,6 +180,9 @@ final class IOReportPowerSampler {
     @ObservationIgnored private var getNameFn: GetStrFn?
     @ObservationIgnored private var getUnitFn: GetStrFn?
     @ObservationIgnored private var getSimpleFn: GetSimpleFn?
+    @ObservationIgnored private let dieTempReader = DieTempReader()
+    @ObservationIgnored private var latestSocTempC: Double? = nil
+    @ObservationIgnored private var tempPollInFlight = false
 
     private init() {}
 
@@ -185,11 +319,28 @@ final class IOReportPowerSampler {
                     cpuWatts: cpuW,
                     gpuWatts: gpuW,
                     aneWatts: aneW,
-                    dramWatts: dramW
+                    dramWatts: dramW,
+                    socTempC: latestSocTempC
                 )
             }
         }
         prevSample = cur
         prevTime = now
+
+        if !tempPollInFlight {
+            tempPollInFlight = true
+            let reader = dieTempReader
+            Task.detached(priority: .utility) {
+                let temp = reader.readMeanCelsius()
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.tempPollInFlight = false
+                    self.latestSocTempC = temp
+                    if self.snapshot.available {
+                        self.snapshot.socTempC = temp
+                    }
+                }
+            }
+        }
     }
 }

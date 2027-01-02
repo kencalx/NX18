@@ -263,11 +263,99 @@ static inline void dm_stream_memzero(void *p, size_t n) {
     while (n--) *v++ = 0;
 }
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+static inline uint32x4_t dm_cc_rotl16_q(uint32x4_t v) {
+    return vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(v)));
+}
+
+#define DM_CC_ROTL_Q(v, n) veorq_u32(vshlq_n_u32((v), (n)), vshrq_n_u32((v), 32 - (n)))
+
+#define DM_CC_QR_Q(a, b, c, d) do { \
+    (a) = vaddq_u32((a), (b)); (d) = veorq_u32((d), (a)); (d) = dm_cc_rotl16_q((d)); \
+    (c) = vaddq_u32((c), (d)); (b) = veorq_u32((b), (c)); (b) = DM_CC_ROTL_Q((b), 12); \
+    (a) = vaddq_u32((a), (b)); (d) = veorq_u32((d), (a)); (d) = DM_CC_ROTL_Q((d), 8); \
+    (c) = vaddq_u32((c), (d)); (b) = veorq_u32((b), (c)); (b) = DM_CC_ROTL_Q((b), 7); \
+} while (0)
+
+static inline void dm_cc_xor_transpose4(uint32x4_t r0, uint32x4_t r1, uint32x4_t r2, uint32x4_t r3,
+                                        const uint8_t *in, uint8_t *out, size_t word_off) {
+    uint32x4_t t0 = vtrn1q_u32(r0, r1);
+    uint32x4_t t1 = vtrn2q_u32(r0, r1);
+    uint32x4_t t2 = vtrn1q_u32(r2, r3);
+    uint32x4_t t3 = vtrn2q_u32(r2, r3);
+
+    uint8x16_t b0 = vreinterpretq_u8_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+    uint8x16_t b1 = vreinterpretq_u8_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+    uint8x16_t b2 = vreinterpretq_u8_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+    uint8x16_t b3 = vreinterpretq_u8_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+
+    vst1q_u8(out + 0 * 64 + word_off, veorq_u8(vld1q_u8(in + 0 * 64 + word_off), b0));
+    vst1q_u8(out + 1 * 64 + word_off, veorq_u8(vld1q_u8(in + 1 * 64 + word_off), b1));
+    vst1q_u8(out + 2 * 64 + word_off, veorq_u8(vld1q_u8(in + 2 * 64 + word_off), b2));
+    vst1q_u8(out + 3 * 64 + word_off, veorq_u8(vld1q_u8(in + 3 * 64 + word_off), b3));
+}
+
+static inline size_t dm_chacha20_xor_neon4(const uint8_t key[32], uint32_t *counter_io,
+                                           const uint8_t nonce[12], const uint8_t *in,
+                                           size_t len, uint8_t *out) {
+    uint32x4_t c0 = vdupq_n_u32(0x61707865u), c1 = vdupq_n_u32(0x3320646eu);
+    uint32x4_t c2 = vdupq_n_u32(0x79622d32u), c3 = vdupq_n_u32(0x6b206574u);
+    uint32x4_t k0 = vdupq_n_u32(dm_srd_u32(key + 0)),  k1 = vdupq_n_u32(dm_srd_u32(key + 4));
+    uint32x4_t k2 = vdupq_n_u32(dm_srd_u32(key + 8)),  k3 = vdupq_n_u32(dm_srd_u32(key + 12));
+    uint32x4_t k4 = vdupq_n_u32(dm_srd_u32(key + 16)), k5 = vdupq_n_u32(dm_srd_u32(key + 20));
+    uint32x4_t k6 = vdupq_n_u32(dm_srd_u32(key + 24)), k7 = vdupq_n_u32(dm_srd_u32(key + 28));
+    uint32x4_t n0 = vdupq_n_u32(dm_srd_u32(nonce + 0));
+    uint32x4_t n1 = vdupq_n_u32(dm_srd_u32(nonce + 4));
+    uint32x4_t n2 = vdupq_n_u32(dm_srd_u32(nonce + 8));
+
+    static const uint32_t lane_inc[4] = { 0u, 1u, 2u, 3u };
+    uint32x4_t inc = vld1q_u32(lane_inc);
+    uint32_t ctr = *counter_io;
+    size_t off = 0;
+
+    while (off + 256 <= len) {
+        uint32x4_t vctr = vaddq_u32(vdupq_n_u32(ctr), inc);
+        uint32x4_t x0 = c0, x1 = c1, x2 = c2, x3 = c3;
+        uint32x4_t x4 = k0, x5 = k1, x6 = k2, x7 = k3;
+        uint32x4_t x8 = k4, x9 = k5, x10 = k6, x11 = k7;
+        uint32x4_t x12 = vctr, x13 = n0, x14 = n1, x15 = n2;
+
+        for (int i = 0; i < 10; i++) {
+            DM_CC_QR_Q(x0, x4, x8,  x12);
+            DM_CC_QR_Q(x1, x5, x9,  x13);
+            DM_CC_QR_Q(x2, x6, x10, x14);
+            DM_CC_QR_Q(x3, x7, x11, x15);
+            DM_CC_QR_Q(x0, x5, x10, x15);
+            DM_CC_QR_Q(x1, x6, x11, x12);
+            DM_CC_QR_Q(x2, x7, x8,  x13);
+            DM_CC_QR_Q(x3, x4, x9,  x14);
+        }
+
+        dm_cc_xor_transpose4(vaddq_u32(x0, c0), vaddq_u32(x1, c1), vaddq_u32(x2, c2), vaddq_u32(x3, c3), in + off, out + off, 0);
+        dm_cc_xor_transpose4(vaddq_u32(x4, k0), vaddq_u32(x5, k1), vaddq_u32(x6, k2), vaddq_u32(x7, k3), in + off, out + off, 16);
+        dm_cc_xor_transpose4(vaddq_u32(x8, k4), vaddq_u32(x9, k5), vaddq_u32(x10, k6), vaddq_u32(x11, k7), in + off, out + off, 32);
+        dm_cc_xor_transpose4(vaddq_u32(x12, vctr), vaddq_u32(x13, n0), vaddq_u32(x14, n1), vaddq_u32(x15, n2), in + off, out + off, 48);
+
+        ctr += 4u;
+        off += 256;
+    }
+    *counter_io = ctr;
+    return off;
+}
+#undef DM_CC_QR_Q
+#undef DM_CC_ROTL_Q
+#endif
+
 static inline void dm_chacha20_xor(const uint8_t key[32], uint32_t counter,
                                    const uint8_t nonce[12], const uint8_t *in,
                                    size_t len, uint8_t *out) {
-    uint8_t blk[64];
     size_t off = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (len >= 256) {
+        off = dm_chacha20_xor_neon4(key, &counter, nonce, in, len, out);
+    }
+#endif
+    uint8_t blk[64];
     while (off < len) {
         dm_chacha20_block(key, counter++, nonce, blk);
         size_t n = len - off;

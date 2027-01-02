@@ -92,6 +92,7 @@ struct GlResources {
 pub struct GlowPostFxRenderer {
     gl_res: Option<GlResources>,
     init_failed: bool,
+    pending_image: Option<egui::ColorImage>,
     staging_rgba: Vec<u8>,
     staging_size: (usize, usize),
     has_pending: bool,
@@ -110,6 +111,7 @@ impl GlowPostFxRenderer {
         Self {
             gl_res: None,
             init_failed: false,
+            pending_image: None,
             staging_rgba: Vec::new(),
             staging_size: (0, 0),
             has_pending: false,
@@ -127,6 +129,7 @@ impl GlowPostFxRenderer {
     }
 
     pub fn reset_stream(&mut self) {
+        self.pending_image = None;
         self.staging_rgba.clear();
         self.staging_size = (0, 0);
         self.has_pending = false;
@@ -134,22 +137,32 @@ impl GlowPostFxRenderer {
         self.frame_seq = 0;
     }
 
-    /// Stage decoded RGBA8 pixels from `egui::ColorImage` for upload on the next GL draw callback,
-    /// reusing a persistent staging buffer to avoid per-frame allocations.
+    /// Zero-copy staging: transfers ownership of a decoded `egui::ColorImage` directly to the
+    /// next GL draw callback (`0` bytes copied on CPU; uploads `image.as_raw()` directly).
+    pub fn stage_owned_color_image(&mut self, image: egui::ColorImage) {
+        let w = image.size[0];
+        let h = image.size[1];
+        if w == 0 || h == 0 {
+            return;
+        }
+        self.staging_size = (w, h);
+        self.last_size = (w, h);
+        self.pending_image = Some(image);
+        self.has_pending = true;
+    }
+
+    /// Stage borrowed RGBA8 pixels from `egui::ColorImage` using a single vectorized bulk copy.
+    #[allow(dead_code)]
     pub fn stage_color_image(&mut self, image: &egui::ColorImage) {
         let w = image.size[0];
         let h = image.size[1];
         if w == 0 || h == 0 {
             return;
         }
-        let needed = image.pixels.len() * 4;
+        self.pending_image = None;
+        let raw = image.as_raw();
         self.staging_rgba.clear();
-        if self.staging_rgba.capacity() < needed {
-            self.staging_rgba.reserve(needed - self.staging_rgba.len());
-        }
-        for c in &image.pixels {
-            self.staging_rgba.extend_from_slice(&c.to_array());
-        }
+        self.staging_rgba.extend_from_slice(raw);
         self.staging_size = (w, h);
         self.last_size = (w, h);
         self.has_pending = true;
@@ -272,12 +285,24 @@ impl GlowPostFxRenderer {
         }
         let upload = self.has_pending;
         self.has_pending = false;
+        let owned_img = if upload { self.pending_image.take() } else { None };
         let (uw, uh) = self.staging_size;
         let frame_idx = self.frame_seq;
         self.frame_seq = self.frame_seq.wrapping_add(1);
 
         let Some(res) = self.gl_res.as_mut() else {
             return;
+        };
+
+        let upload_slice: Option<&[u8]> = if upload && uw > 0 && uh > 0 {
+            let expected = uw * uh * 4;
+            owned_img
+                .as_ref()
+                .map(|img| img.as_raw())
+                .filter(|b| b.len() == expected)
+                .or_else(|| (self.staging_rgba.len() == expected).then_some(self.staging_rgba.as_slice()))
+        } else {
+            None
         };
 
         unsafe {
@@ -287,7 +312,7 @@ impl GlowPostFxRenderer {
 
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(res.texture));
-            if upload && uw > 0 && uh > 0 && self.staging_rgba.len() == uw * uh * 4 {
+            if let Some(pixels) = upload_slice {
                 gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
                 if res.tex_w != uw || res.tex_h != uh {
                     gl.tex_image_2d(
@@ -299,7 +324,7 @@ impl GlowPostFxRenderer {
                         0,
                         glow::RGBA,
                         glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(Some(&self.staging_rgba)),
+                        glow::PixelUnpackData::Slice(Some(pixels)),
                     );
                     res.tex_w = uw;
                     res.tex_h = uh;
@@ -313,7 +338,7 @@ impl GlowPostFxRenderer {
                         uh as i32,
                         glow::RGBA,
                         glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(Some(&self.staging_rgba)),
+                        glow::PixelUnpackData::Slice(Some(pixels)),
                     );
                 }
                 gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, prev_unpack_align);

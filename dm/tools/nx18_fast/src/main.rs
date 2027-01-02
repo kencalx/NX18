@@ -10,6 +10,10 @@ use nx18_ios_core::{
 };
 use std::path::PathBuf;
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(name = "nx18-fast", about = "Native build accelerator for NX 18")]
 struct Cli {

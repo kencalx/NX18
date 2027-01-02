@@ -38,6 +38,10 @@ if _HERE not in sys.path:
 _REPO_TOOLS = os.path.normpath(os.path.join(_HERE, '..', '..', 'tools'))
 if os.path.isdir(_REPO_TOOLS) and _REPO_TOOLS not in sys.path:
     sys.path.insert(0, _REPO_TOOLS)
+try:
+    import fast_json as json  # noqa: E402 (msgspec -> orjson -> stdlib json)
+except ImportError:
+    pass
 
 
 def _bootstrap_dmsh_abi():

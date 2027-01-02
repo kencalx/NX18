@@ -1,9 +1,10 @@
 use crate::par::{default_threads, par_map};
 use crate::romfs_img::RomfsImage;
 use anyhow::{Context, Result};
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use regex::Regex;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};

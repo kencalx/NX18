@@ -3,9 +3,9 @@
 //! ordered frame reassembler, AVCC/HVCC -> Annex-B NALU conversion, and
 //! zero-delay AV1 IVF framing. Matches `dm/host/dm_stream_proto.h` byte-for-byte.
 
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
+use ring::aead::{Aad, LessSafeKey, Nonce as RingNonce, UnboundKey, CHACHA20_POLY1305};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 pub const MAGIC: u32 = 0x5331_584E; // "NX1S" LE
 pub const VERSION: u8 = 1;
@@ -361,6 +361,96 @@ fn make_nonce(dir_salt: u32, seq: u64) -> [u8; 12] {
     n
 }
 
+/// Pre-expanded BoringSSL/ring ChaCha20-Poly1305 AEAD context (AVX2 / NEON assembly)
+/// supporting zero-allocation in-place packet encryption and decryption.
+pub struct StreamAead {
+    key: LessSafeKey,
+}
+
+impl StreamAead {
+    pub fn new(key: &[u8; 32]) -> Self {
+        let unbound = UnboundKey::new(&CHACHA20_POLY1305, key)
+            .expect("CHACHA20_POLY1305 accepts all 32-byte keys");
+        Self {
+            key: LessSafeKey::new(unbound),
+        }
+    }
+
+    pub fn pack_into(
+        &self,
+        dir_salt: u32,
+        pkt_type: u8,
+        flags: u16,
+        seq: u64,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize> {
+        if seq == 0 {
+            return None;
+        }
+        let total = HDR_LEN + payload.len() + TAG_LEN;
+        if total > out.len() {
+            return None;
+        }
+        out[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+        out[4] = VERSION;
+        out[5] = pkt_type;
+        out[6..8].copy_from_slice(&flags.to_le_bytes());
+        out[8..16].copy_from_slice(&seq.to_le_bytes());
+        let mut hdr_copy = [0u8; HDR_LEN];
+        hdr_copy.copy_from_slice(&out[..HDR_LEN]);
+        let payload_end = HDR_LEN + payload.len();
+        out[HDR_LEN..payload_end].copy_from_slice(payload);
+        let nonce = RingNonce::assume_unique_for_key(make_nonce(dir_salt, seq));
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(
+                nonce,
+                Aad::from(&hdr_copy),
+                &mut out[HDR_LEN..payload_end],
+            )
+            .ok()?;
+        out[payload_end..total].copy_from_slice(tag.as_ref());
+        Some(total)
+    }
+
+    pub fn unpack_in_place<'a>(
+        &self,
+        dir_salt: u32,
+        datagram: &'a mut [u8],
+    ) -> Option<(PacketHeader, &'a [u8])> {
+        if datagram.len() < HDR_LEN + TAG_LEN {
+            return None;
+        }
+        let magic = u32::from_le_bytes(datagram[0..4].try_into().ok()?);
+        let ver = datagram[4];
+        if magic != MAGIC || ver != VERSION {
+            return None;
+        }
+        let pkt_type = datagram[5];
+        let flags = u16::from_le_bytes(datagram[6..8].try_into().ok()?);
+        let seq = u64::from_le_bytes(datagram[8..16].try_into().ok()?);
+        if seq == 0 {
+            return None;
+        }
+        let mut hdr_copy = [0u8; HDR_LEN];
+        hdr_copy.copy_from_slice(&datagram[..HDR_LEN]);
+        let nonce = RingNonce::assume_unique_for_key(make_nonce(dir_salt, seq));
+        let plain = self
+            .key
+            .open_in_place(nonce, Aad::from(&hdr_copy), &mut datagram[HDR_LEN..])
+            .ok()?;
+        Some((
+            PacketHeader {
+                pkt_type,
+                flags,
+                seq,
+            },
+            plain,
+        ))
+    }
+}
+
 pub fn pack_packet(
     key: &[u8; 32],
     dir_salt: u32,
@@ -372,21 +462,10 @@ pub fn pack_packet(
     if seq == 0 {
         return None;
     }
-    let mut out = Vec::with_capacity(HDR_LEN + payload.len() + TAG_LEN);
-    out.extend_from_slice(&MAGIC.to_le_bytes());
-    out.push(VERSION);
-    out.push(pkt_type);
-    out.extend_from_slice(&flags.to_le_bytes());
-    out.extend_from_slice(&seq.to_le_bytes());
-    let hdr_copy: [u8; HDR_LEN] = out[..HDR_LEN].try_into().ok()?;
-    let mut buf = payload.to_vec();
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
-    let nonce_bytes = make_nonce(dir_salt, seq);
-    let tag = cipher
-        .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), &hdr_copy, &mut buf)
-        .ok()?;
-    out.extend_from_slice(&buf);
-    out.extend_from_slice(tag.as_slice());
+    let aead = StreamAead::new(key);
+    let mut out = vec![0u8; HDR_LEN + payload.len() + TAG_LEN];
+    let n = aead.pack_into(dir_salt, pkt_type, flags, seq, payload, &mut out)?;
+    out.truncate(n);
     Some(out)
 }
 
@@ -398,33 +477,10 @@ pub fn unpack_packet(
     if datagram.len() < HDR_LEN + TAG_LEN {
         return None;
     }
-    let magic = u32::from_le_bytes(datagram[0..4].try_into().ok()?);
-    let ver = datagram[4];
-    if magic != MAGIC || ver != VERSION {
-        return None;
-    }
-    let pkt_type = datagram[5];
-    let flags = u16::from_le_bytes(datagram[6..8].try_into().ok()?);
-    let seq = u64::from_le_bytes(datagram[8..16].try_into().ok()?);
-    if seq == 0 {
-        return None;
-    }
-    let ct_end = datagram.len() - TAG_LEN;
-    let mut buf = datagram[HDR_LEN..ct_end].to_vec();
-    let tag = Tag::from_slice(&datagram[ct_end..]);
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
-    let nonce_bytes = make_nonce(dir_salt, seq);
-    cipher
-        .decrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), &datagram[..HDR_LEN], &mut buf, tag)
-        .ok()?;
-    Some((
-        PacketHeader {
-            pkt_type,
-            flags,
-            seq,
-        },
-        buf,
-    ))
+    let aead = StreamAead::new(key);
+    let mut buf = datagram.to_vec();
+    let (hdr, plain) = aead.unpack_in_place(dir_salt, &mut buf)?;
+    Some((hdr, plain.to_vec()))
 }
 
 pub fn decode_video_config(buf: &[u8]) -> Option<VideoConfig> {
@@ -1149,23 +1205,122 @@ pub fn gf256_cauchy_coeff(parity_idx: u8, data_idx: u8) -> u8 {
     gf256_inv(0x80u8.wrapping_add(parity_idx) ^ data_idx)
 }
 
+struct Gf256Tables {
+    lo: [[u8; 16]; 256],
+    hi: [[u8; 16]; 256],
+}
+
+fn gf256_tables() -> &'static Gf256Tables {
+    static TABLES: OnceLock<Gf256Tables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut lo = [[0u8; 16]; 256];
+        let mut hi = [[0u8; 16]; 256];
+        for c in 0..256usize {
+            for i in 0..16u8 {
+                lo[c][i as usize] = gf256_mul(c as u8, i);
+                hi[c][i as usize] = gf256_mul(c as u8, i << 4);
+            }
+        }
+        Gf256Tables { lo, hi }
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gf256_mul_add_avx2(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) -> usize {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(src.len());
+    let lo128 = _mm_loadu_si128(lo.as_ptr() as *const __m128i);
+    let hi128 = _mm_loadu_si128(hi.as_ptr() as *const __m128i);
+    let vlo = _mm256_broadcastsi128_si256(lo128);
+    let vhi = _mm256_broadcastsi128_si256(hi128);
+    let mask = _mm256_set1_epi8(0x0F);
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let s = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+        let d = _mm256_loadu_si256(dst.as_ptr().add(i) as *const __m256i);
+        let s_lo = _mm256_and_si256(s, mask);
+        let s_hi = _mm256_and_si256(_mm256_srli_epi16(s, 4), mask);
+        let prod = _mm256_xor_si256(_mm256_shuffle_epi8(vlo, s_lo), _mm256_shuffle_epi8(vhi, s_hi));
+        _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, _mm256_xor_si256(d, prod));
+        i += 32;
+    }
+    i
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn gf256_mul_add_ssse3(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) -> usize {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(src.len());
+    let vlo = _mm_loadu_si128(lo.as_ptr() as *const __m128i);
+    let vhi = _mm_loadu_si128(hi.as_ptr() as *const __m128i);
+    let mask = _mm_set1_epi8(0x0F);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let s = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+        let d = _mm_loadu_si128(dst.as_ptr().add(i) as *const __m128i);
+        let s_lo = _mm_and_si128(s, mask);
+        let s_hi = _mm_and_si128(_mm_srli_epi16(s, 4), mask);
+        let prod = _mm_xor_si128(_mm_shuffle_epi8(vlo, s_lo), _mm_shuffle_epi8(vhi, s_hi));
+        _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, _mm_xor_si128(d, prod));
+        i += 16;
+    }
+    i
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn gf256_mul_add_neon(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) -> usize {
+    use std::arch::aarch64::*;
+    let n = dst.len().min(src.len());
+    let vlo = vld1q_u8(lo.as_ptr());
+    let vhi = vld1q_u8(hi.as_ptr());
+    let mask = vdupq_n_u8(0x0F);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let s = vld1q_u8(src.as_ptr().add(i));
+        let d = vld1q_u8(dst.as_ptr().add(i));
+        let s_lo = vandq_u8(s, mask);
+        let s_hi = vshrq_n_u8(s, 4);
+        let prod = veorq_u8(vqtbl1q_u8(vlo, s_lo), vqtbl1q_u8(vhi, s_hi));
+        vst1q_u8(dst.as_mut_ptr().add(i), veorq_u8(d, prod));
+        i += 16;
+    }
+    i
+}
+
 fn gf256_mul_add(dst: &mut [u8], src: &[u8], coeff: u8) {
-    if coeff == 0 || src.is_empty() {
+    let n = dst.len().min(src.len());
+    if coeff == 0 || n == 0 {
         return;
     }
     if coeff == 1 {
-        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        for (d, &s) in dst[..n].iter_mut().zip(src[..n].iter()) {
             *d ^= s;
         }
         return;
     }
-    let mut lo = [0u8; 16];
-    let mut hi = [0u8; 16];
-    for i in 0..16u8 {
-        lo[i as usize] = gf256_mul(coeff, i);
-        hi[i as usize] = gf256_mul(coeff, i << 4);
+    let tables = gf256_tables();
+    let lo = &tables.lo[coeff as usize];
+    let hi = &tables.hi[coeff as usize];
+    let mut off = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            off = unsafe { gf256_mul_add_avx2(&mut dst[..n], &src[..n], lo, hi) };
+        }
+        if n - off >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+            off += unsafe { gf256_mul_add_ssse3(&mut dst[off..n], &src[off..n], lo, hi) };
+        }
     }
-    for (d, &v) in dst.iter_mut().zip(src.iter()) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if n >= 16 {
+            off = unsafe { gf256_mul_add_neon(&mut dst[..n], &src[..n], lo, hi) };
+        }
+    }
+    for (d, &v) in dst[off..n].iter_mut().zip(src[off..n].iter()) {
         *d ^= lo[(v & 0x0F) as usize] ^ hi[(v >> 4) as usize];
     }
 }
@@ -1497,5 +1652,62 @@ mod roi_fec_tests {
         // 4) Already Annex-B multi-NALU buffer passes through unchanged.
         let raw_annex = vec![0, 0, 0, 1, 0x40, 0x01, 0x0C, 0, 0, 0, 1, 0x42, 0x01, 0x01];
         assert_eq!(avcc_frame_to_annex_b(&raw_annex, None), raw_annex);
+    }
+
+    #[test]
+    fn stream_aead_matches_chacha20poly1305_wire_format() {
+        use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+        use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+
+        let key: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(11).wrapping_add(3));
+        let payload: Vec<u8> = (0..1150).map(|i| ((i * 7 + 5) & 0xFF) as u8).collect();
+        let seq = 0x1234_5678_9ABC_DEF0u64;
+        let flags = FLAG_KEYFRAME | FLAG_10BIT;
+
+        let aead = StreamAead::new(&key);
+        let mut wire = [0u8; 2048];
+        let n = aead
+            .pack_into(DIR_H2C, PKT_VIDEO_FRAG, flags, seq, &payload, &mut wire)
+            .expect("pack_into");
+
+        // Compare byte-for-byte with pure-Rust chacha20poly1305 reference.
+        let mut ref_ct = payload.clone();
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
+        let nonce_bytes = make_nonce(DIR_H2C, seq);
+        let tag = cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), &wire[..HDR_LEN], &mut ref_ct)
+            .expect("ref encrypt");
+        assert_eq!(&wire[HDR_LEN..HDR_LEN + payload.len()], ref_ct.as_slice());
+        assert_eq!(&wire[HDR_LEN + payload.len()..n], tag.as_slice());
+
+        // Round-trip unpack_in_place and tamper rejection.
+        let mut copy = wire[..n].to_vec();
+        let (hdr, plain) = aead.unpack_in_place(DIR_H2C, &mut copy).expect("unpack_in_place");
+        assert_eq!(hdr.pkt_type, PKT_VIDEO_FRAG);
+        assert_eq!(hdr.flags, flags);
+        assert_eq!(hdr.seq, seq);
+        assert_eq!(plain, payload.as_slice());
+
+        let mut tampered = wire[..n].to_vec();
+        tampered[HDR_LEN + 10] ^= 0x01;
+        assert!(aead.unpack_in_place(DIR_H2C, &mut tampered).is_none());
+    }
+
+    #[test]
+    fn gf256_simd_matches_scalar_across_lengths_and_coeffs() {
+        for len in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 1152, 1400] {
+            let src: Vec<u8> = (0..len).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+            for coeff in [0u8, 1, 2, 0x1D, 0x53, 0xA7, 0xFF] {
+                let init: Vec<u8> = (0..len).map(|i| ((i * 19 + 7) & 0xFF) as u8).collect();
+                let mut got = init.clone();
+                gf256_mul_add(&mut got, &src, coeff);
+
+                let mut expect = init;
+                for (d, &s) in expect.iter_mut().zip(src.iter()) {
+                    *d ^= gf256_mul(coeff, s);
+                }
+                assert_eq!(got, expect, "mismatch for len={len}, coeff={coeff:#x}");
+            }
+        }
     }
 }

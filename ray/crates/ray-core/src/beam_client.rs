@@ -1194,6 +1194,88 @@ pub fn leave_gameshare(host: &str, port: u16, join_code: &str, assigned_player: 
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveredBeamHost {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub host_id: Option<String>,
+}
+
+/// Discovers NX18 Beam hosts advertising `_nx18beam._tcp.local.` on the local LAN via mDNS-SD.
+pub fn discover_lan_hosts(timeout: Duration) -> Vec<DiscoveredBeamHost> {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        use std::collections::HashSet;
+        use std::time::Instant;
+
+        let Ok(daemon) = mdns_sd::ServiceDaemon::new() else {
+            return Vec::new();
+        };
+        let Ok(receiver) = daemon.browse("_nx18beam._tcp.local.") else {
+            let _ = daemon.shutdown();
+            return Vec::new();
+        };
+        let deadline = Instant::now() + timeout;
+        let mut seen: HashSet<(String, u16)> = HashSet::new();
+        let mut found: Vec<DiscoveredBeamHost> = Vec::new();
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            if rem.is_zero() {
+                break;
+            }
+            match receiver.recv_timeout(rem.min(Duration::from_millis(120))) {
+                Ok(mdns_sd::ServiceEvent::ServiceResolved(info)) => {
+                    let ip = info
+                        .get_addresses_v4()
+                        .into_iter()
+                        .next()
+                        .map(|a| a.to_string())
+                        .or_else(|| info.get_addresses().iter().next().map(|a| a.to_string()));
+                    let Some(host) = ip else {
+                        continue;
+                    };
+                    let port = info.get_port();
+                    if port == 0 || !seen.insert((host.clone(), port)) {
+                        continue;
+                    }
+                    let txt_name = info
+                        .get_property_val_str("name")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let fallback_name = info
+                        .get_fullname()
+                        .split("._nx18beam.")
+                        .next()
+                        .unwrap_or(&host)
+                        .trim();
+                    let name = txt_name.unwrap_or(fallback_name).to_string();
+                    let host_id = info
+                        .get_property_val_str("host_id")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string());
+                    found.push(DiscoveredBeamHost {
+                        name,
+                        host,
+                        port,
+                        host_id,
+                    });
+                }
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        let _ = daemon.shutdown();
+        found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        found
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = timeout;
+        Vec::new()
+    }
+}
+
 fn extract_url_host(base_url: &str) -> Option<String> {
     let s = base_url
         .trim()

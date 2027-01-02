@@ -143,9 +143,7 @@ fn read_u64(b: &[u8], off: usize) -> u64 {
 }
 
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(data);
-    h.finalize().into()
+    crate::ffi::sha256_bytes(data)
 }
 
 fn valid_lang_tag(raw: &[u8]) -> bool {

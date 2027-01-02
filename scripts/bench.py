@@ -74,9 +74,35 @@ def summary(ft, shown, gpu, dropped, n, secs, budget):
     return d
 
 
+def power_stats(tsv, t0, t1):
+    """Median package power (W) and SoC die temperature (°C) from DM_IOREPORT_TSV inside [t0, t1)."""
+    if not tsv.is_file():
+        return None, None
+    pkg_w, temps = [], []
+    with open(tsv, errors='replace') as fh:
+        for ln in fh:
+            c = ln.rstrip('\n').split('\t')
+            if len(c) < 7 or c[0] == 't_s':
+                continue
+            try:
+                ts = float(c[0])
+                if not (t0 <= ts < t1):
+                    continue
+                pmw = float(c[5])
+                if pmw > 0:
+                    pkg_w.append(pmw / 1000.0)
+                tc = float(c[6])
+                if 10.0 < tc < 130.0:
+                    temps.append(tc)
+            except ValueError:
+                continue
+    return (round(statistics.median(pkg_w), 2) if pkg_w else None,
+            round(statistics.median(temps), 1) if temps else None)
+
+
 def _clean_run_dir(out):
     """Clear this script's own files in a run's folder, so a rerun into the same --out never reads an earlier run's frames, log, screenshots or temporary files (upstream ed044282c)."""
-    for name in ('frames.tsv', 'log.txt', 'ctl'):
+    for name in ('frames.tsv', 'power.tsv', 'log.txt', 'ctl'):
         (out / name).unlink(missing_ok=True)
     for p in out.iterdir():
         if re.fullmatch(r'shot_\d+s\.png', p.name) and (p.is_file() or p.is_symlink()):
@@ -134,7 +160,7 @@ def run_one(a, gid, build, var, route, out, lock):
     shutil.copytree(a.save, save); temp.mkdir(exist_ok=True)
     env.update(DM_ROOT=str(build), DM_ROMFS=str(romfs), DM_SAVE=str(save), DM_TEMP=str(temp), DM_MSL_DIR=str(var.get('msl') or build / 'shader/cache'),
                DM_FONT_DIR=str(build / 'font'), DM_NVN_SHMAP=str(var.get('shmap') or prof / 'shader_map.tsv'), DM_WINDOW='1', DM_AUDIO='0', DM_KEYS=route['keys'],
-               DM_NVN_TSV=str(out / 'frames.tsv'), DM_NVN_TSV_CALLS='0', DM_CTL=str(out / 'ctl'), DM_METAL_HUD='0' if a.no_hud else '1')
+               DM_NVN_TSV=str(out / 'frames.tsv'), DM_NVN_TSV_CALLS='0', DM_IOREPORT_TSV=str(out / 'power.tsv'), DM_CTL=str(out / 'ctl'), DM_METAL_HUD='0' if a.no_hud else '1')
     if (build / 'pso/mac').is_dir(): env.setdefault('DM_PSO_BUNDLE', str(build / 'pso/mac'))   # the offline pipeline archive the Mac app bundles (launcher.c sets it there); without it an NVN game rebuilds every base before its first frame
     if (build / 'aoc').is_dir(): env['DM_AOC_DIR'] = str(build / 'aoc')
     archive = var.get('pso') or a.pso_archive
@@ -174,6 +200,9 @@ def run_one(a, gid, build, var, route, out, lock):
         if lock: lock.unlink(missing_ok=True)
     budget = 1000.0 / (a.fps or 60)
     s = summary(*frames(out / 'frames.tsv', route['from'], route['from'] + route['secs']), route['secs'], budget) if (out / 'frames.tsv').is_file() else {'frames': 0}
+    pkg_w, soc_temp_c = power_stats(out / 'power.tsv', route['from'], route['from'] + route['secs'])
+    if pkg_w is not None: s['pkg_w'] = pkg_w
+    if soc_temp_c is not None: s['soc_temp_c'] = soc_temp_c
     log_text = (out / 'log.txt').read_text(errors='replace')
     m = re.findall(r'frame step: game time [\d.]+ s in [\d.]+ s \(([\d.]+) of real time\)', log_text)
     if m: s['game_speed'] = float(m[-1])
@@ -268,7 +297,7 @@ def main():
                 if s.get('host_exit') is not None: print(f'  {label} run {i + 1}: host exited early with {s["host_exit"]} (see {d / "log.txt"})', flush=True)
                 elif s.get('frames'): print(f'  {label} run {i + 1}: {s["fps"]} fps, frame p50 {s["frame_p50"]} / p99 {s["frame_p99"]} / max {s["frame_max"]} ms, GPU p50 {s["gpu_p50"]} ms', flush=True)
                 else: print(f'  {label} run {i + 1}: no frames (see {d / "log.txt"})', flush=True)
-        keys = ['fps', 'frame_p50', 'frame_p95', 'frame_p99', 'frame_max', 'shown_p99', 'shown_max', 'dropped', 'over_budget', 'gpu_p50', 'gpu_p95', 'game_speed', 'red_lines']
+        keys = ['fps', 'frame_p50', 'frame_p95', 'frame_p99', 'frame_max', 'shown_p99', 'shown_max', 'dropped', 'over_budget', 'gpu_p50', 'gpu_p95', 'pkg_w', 'soc_temp_c', 'game_speed', 'red_lines']
         md = (f'{gid}, route `{a.route}` ({route["about"]}), window {route["secs"]:g} s, fps target {a.fps or "profile"}, render scale {a.scale or "profile"}; '
               f'medians over runs (range); times in ms; over_budget = frames longer than 1.5 frame times\n\n' + table(results, keys) + '\n')
         _write_atomic(out / 'results.md', md); _write_atomic(out / 'results.json', json.dumps({'game': gid, 'route': a.route, **{k: v for k, v in vars(a).items() if k != 'build' and k != 'save'}, 'save': str(a.save), 'variants': variants, 'results': results}, indent=1, default=str))

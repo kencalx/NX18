@@ -18,8 +18,10 @@ test-helpers = []
 [dependencies]
 anyhow = "1.0.104"
 clap = { version = "4.6.8", features = ["derive"] }
+crc32c = "0.6"
 fARM64 = { version = "0.1", features = ["std", "crypto"] }
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+foldhash = "0.1"
 meshopt-rs = "0.1"
 regex = "1.13.1"
 rspirv = "0.13"
@@ -33,8 +35,13 @@ libc = "0.2.191"
 
 [target.'cfg(not(target_vendor = "apple"))'.dependencies]
 aes = "0.8"
+ctr = "0.9"
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
+ring = "0.17"
 zstd-sys = { version = "2.0", default-features = false, features = ["std", "zdict_builder"] }
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+mimalloc = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Security_Cryptography"] }

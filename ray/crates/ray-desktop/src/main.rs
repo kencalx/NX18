@@ -1,10 +1,14 @@
 mod audio_out;
 mod cli;
+mod gamemode;
 mod gpu_postfx;
 mod gui;
 mod settings;
 mod theme;
 mod video_dec;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use clap::Parser;
 

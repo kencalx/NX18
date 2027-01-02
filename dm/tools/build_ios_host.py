@@ -148,6 +148,7 @@ def main():
     vpx_dir = dm_dir / "third_party" / "libvpx"
     zstd_dir = dm_dir / "third_party" / "zstd"
     libdeflate_dir = dm_dir / "third_party" / "libdeflate"
+    rpmalloc_dir = dm_dir / "third_party" / "rpmalloc"
 
     out_dir = Path(args.out_dir).resolve()
     gen_dir = out_dir / "gen"
@@ -207,12 +208,14 @@ def main():
         f"-I{vpx_dir}",
         f"-I{zstd_dir}",
         f"-I{libdeflate_dir}",
+        f"-I{rpmalloc_dir}",
         f"-I{dm_dir / 'third_party' / 'stb_vorbis'}",
     ]
     host_defs = [
         "-DDM_NO_DAV1D",
         "-DDM_ZSTD=1",
         "-DDM_LIBDEFLATE=1",
+        "-DDM_RPMALLOC=1",
         "-DDM_ACCELERATE=1",
         "-DNX18_HAS_BIGSTACK=1",
     ]
@@ -290,6 +293,14 @@ def main():
     for src in sorted((libdeflate_dir / "lib").rglob("*.c")):
         fl = [*common_target, "-O3", "-g", "-fvisibility=hidden", *WARN_FLAGS, f"-I{libdeflate_dir}"]
         add_job(src, f"libdeflate/{src.relative_to(libdeflate_dir)}", fl)
+
+    # Third-party rpmalloc (v1.4.5, lock-free per-thread Unreal small/medium allocator)
+    rpmalloc_c = rpmalloc_dir / "rpmalloc.c"
+    add_job(
+        rpmalloc_c,
+        "rpmalloc/rpmalloc.c",
+        [*common_target, "-O3", "-g", "-fvisibility=hidden", "-DENABLE_OVERRIDE=0", "-DENABLE_PRELOAD=0", *WARN_FLAGS, f"-I{rpmalloc_dir}"],
+    )
 
     rebuilt_any = False
 

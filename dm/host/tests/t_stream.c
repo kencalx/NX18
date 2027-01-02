@@ -702,8 +702,42 @@ static void test_rfc8489_stun(void) {
     printf("PASS: RFC 8489 STUN Binding req/resp (IPv4 + IPv6 + NX1S disambiguation)\n");
 }
 
+static void test_chacha20_neon_parity(void) {
+    uint8_t key[32], nonce[12];
+    for (int i = 0; i < 32; i++) key[i] = (uint8_t)(i * 13 + 7);
+    for (int i = 0; i < 12; i++) nonce[i] = (uint8_t)(i * 29 + 5);
+    static const size_t lens[] = { 0, 1, 63, 64, 65, 191, 255, 256, 257, 511, 512, 513, 1150, 1400 };
+    static const uint32_t ctrs[] = { 0u, 1u, 7u, 1023u };
+    uint8_t in[1400], got[1400], ref[1400], blk[64];
+    for (size_t i = 0; i < sizeof in; i++) in[i] = (uint8_t)((i * 37 + 11) & 0xFF);
+
+    for (size_t ci = 0; ci < sizeof ctrs / sizeof ctrs[0]; ci++) {
+        uint32_t ctr0 = ctrs[ci];
+        for (size_t li = 0; li < sizeof lens / sizeof lens[0]; li++) {
+            size_t len = lens[li];
+            memset(got, 0xCC, sizeof got);
+            memset(ref, 0xCC, sizeof ref);
+            dm_chacha20_xor(key, ctr0, nonce, in, len, got);
+
+            uint32_t c = ctr0;
+            size_t off = 0;
+            while (off < len) {
+                dm_chacha20_block(key, c++, nonce, blk);
+                size_t n = len - off;
+                if (n > 64) n = 64;
+                for (size_t i = 0; i < n; i++) ref[off + i] = in[off + i] ^ blk[i];
+                off += n;
+            }
+            assert(memcmp(got, ref, len) == 0);
+            if (len < sizeof got) assert(got[len] == 0xCC);
+        }
+    }
+    printf("PASS: ChaCha20 NEON 4-block parity across lengths 0..1400 and counters\n");
+}
+
 int main(void) {
     test_rfc8439_vector();
+    test_chacha20_neon_parity();
     test_pack_unpack_and_replay();
     test_gameshare_slot_keys();
     test_xor_fec_recovery();

@@ -986,6 +986,33 @@ mod cc_sys {
         ) -> i32;
 
         pub fn CCCryptorRelease(cryptor_ref: *mut c_void) -> i32;
+
+        pub fn CC_SHA256(data: *const c_void, len: u32, md: *mut u8) -> *mut u8;
+    }
+}
+
+/// Hardware-accelerated one-shot SHA-256:
+/// - Apple Silicon: CommonCrypto `CC_SHA256` (ARMv8 SHA2 instructions)
+/// - Windows/Linux/Android: BoringSSL/`ring` SHA-256 (SHA-NI / AVX2 / NEON assembly)
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    #[cfg(target_vendor = "apple")]
+    {
+        if data.len() <= u32::MAX as usize {
+            let mut out = [0u8; 32];
+            unsafe {
+                cc_sys::CC_SHA256(data.as_ptr() as *const c_void, data.len() as u32, out.as_mut_ptr());
+            }
+            return out;
+        }
+        use sha2::{Digest, Sha256};
+        Sha256::digest(data).into()
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let d = ring::digest::digest(&ring::digest::SHA256, data);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(d.as_ref());
+        out
     }
 }
 
@@ -1108,42 +1135,10 @@ pub fn aes128_ctr_crypt(key: &[u8; 16], iv: &[u8; 16], data: &mut [u8]) -> Resul
     }
     #[cfg(not(target_vendor = "apple"))]
     {
-        use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
-        let cipher = aes::Aes128::new(GenericArray::from_slice(key));
-        let mut ctr = u128::from_be_bytes(*iv);
-        let mut pos = 0usize;
-        // Batch 8 blocks at a time so AES-NI pipelines full 8-way encryption.
-        while pos + 128 <= data.len() {
-            let mut blks = [
-                GenericArray::from(ctr.to_be_bytes()),
-                GenericArray::from(ctr.wrapping_add(1).to_be_bytes()),
-                GenericArray::from(ctr.wrapping_add(2).to_be_bytes()),
-                GenericArray::from(ctr.wrapping_add(3).to_be_bytes()),
-                GenericArray::from(ctr.wrapping_add(4).to_be_bytes()),
-                GenericArray::from(ctr.wrapping_add(5).to_be_bytes()),
-                GenericArray::from(ctr.wrapping_add(6).to_be_bytes()),
-                GenericArray::from(ctr.wrapping_add(7).to_be_bytes()),
-            ];
-            cipher.encrypt_blocks(&mut blks);
-            for (b_idx, blk) in blks.iter().enumerate() {
-                let slice = &mut data[pos + b_idx * 16..pos + (b_idx + 1) * 16];
-                for i in 0..16 {
-                    slice[i] ^= blk[i];
-                }
-            }
-            ctr = ctr.wrapping_add(8);
-            pos += 128;
-        }
-        while pos < data.len() {
-            let mut blk = GenericArray::from(ctr.to_be_bytes());
-            cipher.encrypt_block(&mut blk);
-            let take = (data.len() - pos).min(16);
-            for i in 0..take {
-                data[pos + i] ^= blk[i];
-            }
-            ctr = ctr.wrapping_add(1);
-            pos += take;
-        }
+        use ctr::cipher::{KeyIvInit, StreamCipher};
+        type Aes128Ctr = ctr::Ctr128BE<aes::Aes128>;
+        let mut cipher = Aes128Ctr::new(key.into(), iv.into());
+        cipher.apply_keystream(data);
         Ok(())
     }
 }

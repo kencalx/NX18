@@ -16,6 +16,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdio.h>
 #include <time.h>
 
 typedef CFDictionaryRef (*ior_copy_group_fn)(CFStringRef, CFStringRef, uint64_t, uint64_t, uint64_t);
@@ -25,6 +26,15 @@ typedef CFDictionaryRef (*ior_create_delta_fn)(CFDictionaryRef, CFDictionaryRef,
 typedef void (*ior_iterate_fn)(CFDictionaryRef, int (^)(CFDictionaryRef));
 typedef CFStringRef (*ior_str_fn)(CFDictionaryRef);
 typedef int64_t (*ior_simple_fn)(CFDictionaryRef, int);
+
+typedef void *(*hid_create_fn)(CFAllocatorRef);
+typedef int   (*hid_set_match_fn)(void *, CFDictionaryRef);
+typedef CFArrayRef (*hid_copy_svcs_fn)(void *);
+typedef CFTypeRef (*hid_svc_prop_fn)(void *, CFStringRef);
+typedef void *(*hid_svc_event_fn)(void *, int64_t, int32_t, int64_t);
+typedef double (*hid_ev_float_fn)(void *, int32_t);
+
+enum { DM_IOR_MAX_TEMP_SVCS = 32 };
 
 typedef struct {
     void                 *dl;
@@ -40,6 +50,14 @@ typedef struct {
     CFMutableDictionaryRef sub_ch;
     CFDictionaryRef       prev_sample;
     uint64_t              prev_ns;
+    uint64_t              start_ns;
+    void                 *iokit_dl;
+    void                 *hid_client;
+    hid_svc_event_fn      hid_svc_event;
+    hid_ev_float_fn       hid_ev_float;
+    void                 *temp_svcs[DM_IOR_MAX_TEMP_SVCS];
+    int                   temp_svc_count;
+    FILE                 *tsv_fp;
     dispatch_queue_t      queue;
     dispatch_source_t     timer;
     int                   active;
@@ -56,10 +74,24 @@ static _Atomic uint32_t g_ior_ane_mw = 0;
 static _Atomic uint32_t g_ior_dram_mw = 0;
 static _Atomic uint32_t g_ior_pkg_mw = 0;
 static _Atomic uint64_t g_ior_updated_ns = 0;
+static _Atomic uint32_t g_ior_soc_temp_bits = 0;
+static _Atomic uint32_t g_ior_max_temp_bits = 0;
+
+static inline uint32_t ior_f32_to_bits(float v) {
+    uint32_t u = 0;
+    memcpy(&u, &v, sizeof u);
+    return u;
+}
+
+static inline float ior_bits_to_f32(uint32_t u) {
+    float v = 0.0f;
+    memcpy(&v, &u, sizeof v);
+    return v;
+}
 
 static void ior_publish_snapshot(int32_t avail, uint32_t cpu_mw, uint32_t gpu_mw,
                                  uint32_t ane_mw, uint32_t dram_mw, uint32_t pkg_mw,
-                                 uint64_t updated_ns) {
+                                 uint64_t updated_ns, float soc_temp_c, float max_temp_c) {
     atomic_fetch_add_explicit(&g_ior_seq, 1u, memory_order_acq_rel);
     atomic_store_explicit(&g_ior_avail, avail, memory_order_relaxed);
     atomic_store_explicit(&g_ior_cpu_mw, cpu_mw, memory_order_relaxed);
@@ -68,7 +100,114 @@ static void ior_publish_snapshot(int32_t avail, uint32_t cpu_mw, uint32_t gpu_mw
     atomic_store_explicit(&g_ior_dram_mw, dram_mw, memory_order_relaxed);
     atomic_store_explicit(&g_ior_pkg_mw, pkg_mw, memory_order_relaxed);
     atomic_store_explicit(&g_ior_updated_ns, updated_ns, memory_order_relaxed);
+    atomic_store_explicit(&g_ior_soc_temp_bits, ior_f32_to_bits(soc_temp_c), memory_order_relaxed);
+    atomic_store_explicit(&g_ior_max_temp_bits, ior_f32_to_bits(max_temp_c), memory_order_relaxed);
     atomic_fetch_add_explicit(&g_ior_seq, 1u, memory_order_release);
+}
+
+static int ior_is_soc_die_sensor(const char *prod) {
+    if (!prod || !prod[0]) return 0;
+    return strstr(prod, "tdie") != NULL ||
+           strstr(prod, "SOC MTR Temp Sensor") != NULL ||
+           strstr(prod, "pACC MTR Temp Sensor") != NULL ||
+           strstr(prod, "eACC MTR Temp Sensor") != NULL ||
+           strstr(prod, "GPU MTR Temp Sensor") != NULL ||
+           strstr(prod, "ANE MTR Temp Sensor") != NULL;
+}
+
+static void ior_init_die_temps_locked(void) {
+    void *sym_src = RTLD_DEFAULT;
+    hid_create_fn f_create = (hid_create_fn)dlsym(sym_src, "IOHIDEventSystemClientCreate");
+    if (!f_create) {
+        g_ior.iokit_dl = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+        if (!g_ior.iokit_dl) return;
+        sym_src = g_ior.iokit_dl;
+        f_create = (hid_create_fn)dlsym(sym_src, "IOHIDEventSystemClientCreate");
+    }
+    hid_set_match_fn f_match = (hid_set_match_fn)dlsym(sym_src, "IOHIDEventSystemClientSetMatching");
+    hid_copy_svcs_fn f_svcs = (hid_copy_svcs_fn)dlsym(sym_src, "IOHIDEventSystemClientCopyServices");
+    hid_svc_prop_fn f_prop = (hid_svc_prop_fn)dlsym(sym_src, "IOHIDServiceClientCopyProperty");
+    hid_svc_event_fn f_ev = (hid_svc_event_fn)dlsym(sym_src, "IOHIDServiceClientCopyEvent");
+    hid_ev_float_fn f_flt = (hid_ev_float_fn)dlsym(sym_src, "IOHIDEventGetFloatValue");
+    if (!f_create || !f_match || !f_svcs || !f_prop || !f_ev || !f_flt) return;
+
+    void *client = f_create(kCFAllocatorDefault);
+    if (!client) return;
+
+    int page = 0xFF00, usage = 5;
+    CFNumberRef n_page = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &page);
+    CFNumberRef n_usage = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &usage);
+    const void *keys[2] = { CFSTR("PrimaryUsagePage"), CFSTR("PrimaryUsage") };
+    const void *vals[2] = { n_page, n_usage };
+    CFDictionaryRef match = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 2,
+                                               &kCFTypeDictionaryKeyCallBacks,
+                                               &kCFTypeDictionaryValueCallBacks);
+    if (n_page) CFRelease(n_page);
+    if (n_usage) CFRelease(n_usage);
+    if (match) {
+        f_match(client, match);
+        CFRelease(match);
+    }
+
+    CFArrayRef svcs = f_svcs(client);
+    if (!svcs) {
+        CFRelease((CFTypeRef)client);
+        return;
+    }
+    CFIndex n = CFArrayGetCount(svcs);
+    int kept = 0;
+    for (CFIndex i = 0; i < n && kept < DM_IOR_MAX_TEMP_SVCS; i++) {
+        void *svc = (void *)CFArrayGetValueAtIndex(svcs, i);
+        if (!svc) continue;
+        CFTypeRef prop = f_prop(svc, CFSTR("Product"));
+        if (!prop) continue;
+        int ok = 0;
+        if (CFGetTypeID(prop) == CFStringGetTypeID()) {
+            char pbuf[128];
+            if (CFStringGetCString((CFStringRef)prop, pbuf, sizeof pbuf, kCFStringEncodingUTF8)) {
+                ok = ior_is_soc_die_sensor(pbuf);
+            }
+        }
+        CFRelease(prop);
+        if (ok) {
+            CFRetain((CFTypeRef)svc);
+            g_ior.temp_svcs[kept++] = svc;
+        }
+    }
+    CFRelease(svcs);
+    if (kept == 0) {
+        CFRelease((CFTypeRef)client);
+        return;
+    }
+    g_ior.hid_client = client;
+    g_ior.hid_svc_event = f_ev;
+    g_ior.hid_ev_float = f_flt;
+    g_ior.temp_svc_count = kept;
+}
+
+static void ior_read_die_temps_locked(float *out_mean, float *out_max) {
+    *out_mean = 0.0f;
+    *out_max = 0.0f;
+    if (!g_ior.hid_client || !g_ior.hid_svc_event || !g_ior.hid_ev_float || g_ior.temp_svc_count <= 0) {
+        return;
+    }
+    double sum = 0.0, hi = 0.0;
+    int cnt = 0;
+    for (int i = 0; i < g_ior.temp_svc_count; i++) {
+        void *ev = g_ior.hid_svc_event(g_ior.temp_svcs[i], 15 /* kIOHIDEventTypeTemperature */, 0, 0);
+        if (!ev) continue;
+        double t = g_ior.hid_ev_float(ev, 15 << 16);
+        CFRelease((CFTypeRef)ev);
+        if (t > 10.0 && t < 130.0) {
+            sum += t;
+            if (t > hi) hi = t;
+            cnt++;
+        }
+    }
+    if (cnt > 0) {
+        *out_mean = (float)(sum / (double)cnt);
+        *out_max = (float)hi;
+    }
 }
 
 static uint64_t ior_now_ns(void) {
@@ -119,13 +258,20 @@ static void ior_sample_once_locked(void) {
                     return 0;
                 });
                 double pkg = cpu_mw + gpu_mw + ane_mw + dram_mw;
-                ior_publish_snapshot(1,
-                                     (uint32_t)(cpu_mw + 0.5),
-                                     (uint32_t)(gpu_mw + 0.5),
-                                     (uint32_t)(ane_mw + 0.5),
-                                     (uint32_t)(dram_mw + 0.5),
-                                     (uint32_t)(pkg + 0.5),
-                                     now_ns);
+                float soc_temp_c = 0.0f, max_temp_c = 0.0f;
+                ior_read_die_temps_locked(&soc_temp_c, &max_temp_c);
+                uint32_t u_cpu = (uint32_t)(cpu_mw + 0.5);
+                uint32_t u_gpu = (uint32_t)(gpu_mw + 0.5);
+                uint32_t u_ane = (uint32_t)(ane_mw + 0.5);
+                uint32_t u_dram = (uint32_t)(dram_mw + 0.5);
+                uint32_t u_pkg = (uint32_t)(pkg + 0.5);
+                ior_publish_snapshot(1, u_cpu, u_gpu, u_ane, u_dram, u_pkg, now_ns, soc_temp_c, max_temp_c);
+                if (g_ior.tsv_fp) {
+                    double t_s = now_ns >= g_ior.start_ns ? (double)(now_ns - g_ior.start_ns) * 1e-9 : 0.0;
+                    fprintf(g_ior.tsv_fp, "%.3f\t%u\t%u\t%u\t%u\t%u\t%.2f\t%.2f\n",
+                            t_s, u_cpu, u_gpu, u_ane, u_dram, u_pkg, soc_temp_c, max_temp_c);
+                    fflush(g_ior.tsv_fp);
+                }
                 CFRelease(delta);
             }
         }
@@ -198,7 +344,17 @@ void dm_ioreport_start(void) {
 
     g_ior.sub = sub;
     g_ior.sub_ch = sub_ch;
+    g_ior.start_ns = ior_now_ns();
     g_ior.active = 1;
+    ior_init_die_temps_locked();
+    const char *tsv_path = getenv("DM_IOREPORT_TSV");
+    if (tsv_path && tsv_path[0]) {
+        g_ior.tsv_fp = fopen(tsv_path, "w");
+        if (g_ior.tsv_fp) {
+            fputs("t_s\tcpu_mw\tgpu_mw\tane_mw\tdram_mw\tpkg_mw\tsoc_temp_c\tmax_temp_c\n", g_ior.tsv_fp);
+            fflush(g_ior.tsv_fp);
+        }
+    }
     // Take baseline sample immediately so first read after 100 ms+ produces a valid delta.
     ior_sample_once_locked();
 
@@ -240,12 +396,19 @@ void dm_ioreport_stop(void) {
     if (q) dispatch_release(q);
 
     pthread_mutex_lock(&g_ior_mu);
+    if (g_ior.tsv_fp) { fclose(g_ior.tsv_fp); g_ior.tsv_fp = NULL; }
+    for (int i = 0; i < g_ior.temp_svc_count; i++) {
+        if (g_ior.temp_svcs[i]) CFRelease((CFTypeRef)g_ior.temp_svcs[i]);
+    }
+    g_ior.temp_svc_count = 0;
+    if (g_ior.hid_client) { CFRelease((CFTypeRef)g_ior.hid_client); g_ior.hid_client = NULL; }
+    if (g_ior.iokit_dl) { dlclose(g_ior.iokit_dl); g_ior.iokit_dl = NULL; }
     if (g_ior.prev_sample) { CFRelease(g_ior.prev_sample); g_ior.prev_sample = NULL; }
     if (g_ior.sub_ch) { CFRelease(g_ior.sub_ch); g_ior.sub_ch = NULL; }
     if (g_ior.sub) { CFRelease((CFTypeRef)g_ior.sub); g_ior.sub = NULL; }
     if (g_ior.dl) { dlclose(g_ior.dl); g_ior.dl = NULL; }
     memset(&g_ior, 0, sizeof g_ior);
-    ior_publish_snapshot(0, 0, 0, 0, 0, 0, 0);
+    ior_publish_snapshot(0, 0, 0, 0, 0, 0, 0, 0.0f, 0.0f);
     pthread_mutex_unlock(&g_ior_mu);
 }
 
@@ -270,6 +433,8 @@ int dm_ioreport_read(dm_ioreport_sample_t *out) {
         snap.dram_mw = atomic_load_explicit(&g_ior_dram_mw, memory_order_relaxed);
         snap.pkg_mw = atomic_load_explicit(&g_ior_pkg_mw, memory_order_relaxed);
         snap.updated_ns = atomic_load_explicit(&g_ior_updated_ns, memory_order_relaxed);
+        snap.soc_temp_c = ior_bits_to_f32(atomic_load_explicit(&g_ior_soc_temp_bits, memory_order_relaxed));
+        snap.max_temp_c = ior_bits_to_f32(atomic_load_explicit(&g_ior_max_temp_bits, memory_order_relaxed));
         atomic_thread_fence(memory_order_acquire);
         uint32_t seq2 = atomic_load_explicit(&g_ior_seq, memory_order_acquire);
         if (seq1 == seq2) {

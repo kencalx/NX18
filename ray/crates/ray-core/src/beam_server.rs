@@ -79,6 +79,8 @@ pub struct BeamLinkHandle {
     pub local_ip: String,
     stop: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    mdns: Option<mdns_sd::ServiceDaemon>,
 }
 
 impl BeamLinkHandle {
@@ -106,6 +108,10 @@ impl BeamLinkHandle {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        if let Some(daemon) = self.mdns.take() {
+            let _ = daemon.shutdown();
+        }
         // Unblock accept() with a localhost loopback ping.
         let _ = TcpStream::connect_timeout(
             &format!("127.0.0.1:{}", self.port).parse().unwrap(),
@@ -344,13 +350,55 @@ pub fn start_server(cart_dir: PathBuf, port: u16) -> Result<BeamLinkHandle> {
         }
     });
 
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let mdns = if local_ip != "127.0.0.1" {
+        start_mdns_advert(&state.host_name, &local_ip, actual_port)
+    } else {
+        None
+    };
+
     Ok(BeamLinkHandle {
         state,
         port: actual_port,
         local_ip,
         stop,
         join: Some(join),
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        mdns,
     })
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn start_mdns_advert(host_name: &str, local_ip: &str, port: u16) -> Option<mdns_sd::ServiceDaemon> {
+    let daemon = mdns_sd::ServiceDaemon::new().ok()?;
+    let safe_host: String = host_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .collect();
+    let host_fqdn = format!(
+        "{}.local.",
+        if safe_host.is_empty() { "nx18-ray" } else { safe_host.as_str() }
+    );
+    let port_str = port.to_string();
+    let props = [
+        ("name", host_name),
+        ("port", port_str.as_str()),
+        ("role", "ray"),
+    ];
+    let info = mdns_sd::ServiceInfo::new(
+        "_nx18beam._tcp.local.",
+        host_name,
+        &host_fqdn,
+        local_ip,
+        port,
+        &props[..],
+    )
+    .ok()?;
+    if daemon.register(info).is_err() {
+        let _ = daemon.shutdown();
+        return None;
+    }
+    Some(daemon)
 }
 
 fn parse_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
@@ -793,20 +841,53 @@ fn handle_connection(mut stream: TcpStream, state: &BeamLinkState) -> Result<()>
                     );
                     stream.write_all(head.as_bytes())?;
                     if method == "GET" && length > 0 {
-                        file.seek(SeekFrom::Start(start))?;
                         let mut remaining = length;
-                        let buf = transfer_buf.get_or_insert_with(|| vec![0u8; 512 * 1024]);
-                        while remaining > 0 {
-                            let want = (remaining as usize).min(buf.len());
-                            let n = file.read(&mut buf[..want])?;
-                            if n == 0 {
-                                anyhow::bail!(
-                                    "unexpected EOF while reading {} (remaining {remaining} bytes)",
-                                    nx_path.display()
-                                );
+                        #[allow(unused_mut)]
+                        let mut cur_offset = start;
+                        #[cfg(target_os = "linux")]
+                        {
+                            use std::os::fd::AsRawFd;
+                            stream.flush()?;
+                            let sock_fd = stream.as_raw_fd();
+                            let file_fd = file.as_raw_fd();
+                            let mut sf_off = cur_offset as libc::off_t;
+                            while remaining > 0 {
+                                let chunk = (remaining as usize).min(16 * 1024 * 1024);
+                                let sent = unsafe {
+                                    libc::sendfile(sock_fd, file_fd, &mut sf_off, chunk)
+                                };
+                                if sent > 0 {
+                                    let s = sent as u64;
+                                    remaining -= s;
+                                    cur_offset += s;
+                                } else if sent == 0 {
+                                    break;
+                                } else {
+                                    let err = std::io::Error::last_os_error();
+                                    match err.raw_os_error() {
+                                        Some(libc::EINTR) => continue,
+                                        Some(libc::EINVAL) | Some(libc::ENOSYS) => break,
+                                        _ => return Err(err.into()),
+                                    }
+                                }
                             }
-                            stream.write_all(&buf[..n])?;
-                            remaining -= n as u64;
+                        }
+                        if remaining > 0 {
+                            file.seek(SeekFrom::Start(cur_offset))?;
+                            let buf =
+                                transfer_buf.get_or_insert_with(|| vec![0u8; 2 * 1024 * 1024]);
+                            while remaining > 0 {
+                                let want = (remaining as usize).min(buf.len());
+                                let n = file.read(&mut buf[..want])?;
+                                if n == 0 {
+                                    anyhow::bail!(
+                                        "unexpected EOF while reading {} (remaining {remaining} bytes)",
+                                        nx_path.display()
+                                    );
+                                }
+                                stream.write_all(&buf[..n])?;
+                                remaining -= n as u64;
+                            }
                         }
                     }
                     stream.flush()?;

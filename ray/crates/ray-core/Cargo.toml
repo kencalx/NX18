@@ -14,9 +14,11 @@ getrandom = "0.2"
 hkdf = "0.12"
 hmac = "0.12"
 rand_core = { version = "0.6", features = ["getrandom"] }
+ring = "0.17"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+socket2 = { version = "0.5", features = ["all"] }
 tempfile = "3.19"
 tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -26,6 +28,12 @@ x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+quinn-udp = "0.5"
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+mdns-sd = "0.11"
 
 [dev-dependencies]
 nx18_ios_core = { package = "nx18-fast", path = "../../../dm/tools/nx18_fast", features = ["test-helpers"] }

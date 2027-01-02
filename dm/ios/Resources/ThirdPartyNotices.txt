@@ -11,15 +11,16 @@ Contents
   6. stb_vorbis
   7. Zstandard (zstd) v1.6.0
   8. libdeflate v1.27
-  9. nvn.h
-  10. deko3d
-  11. CMAA2 (Conservative Morphological Anti-Aliasing 2.3)
-  12. MiniEngine pixel packing
-  13. FidelityFX FSR 1.0
-  14. AstralChain-Dynamic-FPS v1.1.1
-  15. Ryujinx shader translator 1.3.2
-  16. SPIRV-Cross
-  17. Switch Button Icons and Controls
+  9. rpmalloc v1.4.5
+  10. nvn.h
+  11. deko3d
+  12. CMAA2 (Conservative Morphological Anti-Aliasing 2.3)
+  13. MiniEngine pixel packing
+  14. FidelityFX FSR 1.0
+  15. AstralChain-Dynamic-FPS v1.1.1
+  16. Ryujinx shader translator 1.3.2
+  17. SPIRV-Cross
+  18. Switch Button Icons and Controls
 
 ==============================================================================
 1. nxnative
@@ -325,7 +326,66 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-9. nvn.h
+9. rpmalloc v1.4.5
+By Mattias Jansson. License: Public Domain or MIT.
+https://github.com/mjansson/rpmalloc
+
+Provides lock-free thread-caching small and medium block allocation behind Unreal Engine's heap takeover in the runtime host.
+------------------------------------------------------------------------------
+
+This is free and unencumbered software released into the public domain.
+
+Anyone is free to copy, modify, publish, use, compile, sell, or
+distribute this software, either in source code form or as a compiled
+binary, for any purpose, commercial or non-commercial, and by any
+means.
+
+In jurisdictions that recognize copyright laws, the author or authors
+of this software dedicate any and all copyright interest in the
+software to the public domain. We make this dedication for the benefit
+of the public at large and to the detriment of our heirs and
+successors. We intend this dedication to be an overt act of
+relinquishment in perpetuity of all present and future rights to this
+software under copyright law.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+
+For more information, please refer to <http://unlicense.org>
+
+You can also use this software under the MIT license if public domain
+is not recognized in your country
+
+The MIT License (MIT)
+
+Copyright (c) 2017 Mattias Jansson
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+==============================================================================
+10. nvn.h
 By h1k421. License: MIT.
 
 The NVN type definitions the graphics layer is built on (dm/gfx/nvn/include/nvn.h).
@@ -352,7 +412,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-10. deko3d
+11. deko3d
 By fincs. License: zlib.
 https://github.com/devkitPro/deko3d
 
@@ -381,7 +441,7 @@ redistribute it freely, subject to the following restrictions:
    distribution.
 
 ==============================================================================
-11. CMAA2 (Conservative Morphological Anti-Aliasing 2.3)
+12. CMAA2 (Conservative Morphological Anti-Aliasing 2.3)
 By Intel Corporation. License: Apache-2.0.
 https://github.com/GameTechDev/CMAA2
 
@@ -611,7 +671,7 @@ More info:       https://github.com/GameTechDev/CMAA2
    limitations under the License.
 
 ==============================================================================
-12. MiniEngine pixel packing
+13. MiniEngine pixel packing
 By Microsoft. License: MIT.
 https://github.com/Microsoft/DirectX-Graphics-Samples
 
@@ -645,7 +705,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-13. FidelityFX FSR 1.0
+14. FidelityFX FSR 1.0
 By Advanced Micro Devices, Inc. License: MIT.
 https://github.com/GPUOpen-Effects/FidelityFX-FSR
 
@@ -670,7 +730,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-14. AstralChain-Dynamic-FPS v1.1.1
+15. AstralChain-Dynamic-FPS v1.1.1
 By yogesh1239. License: MIT.
 https://github.com/yogesh1239/AstralChain-Dynamic-FPS
 
@@ -696,7 +756,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-15. Ryujinx shader translator 1.3.2
+16. Ryujinx shader translator 1.3.2
 By Ryujinx Team and Contributors. License: MIT.
 https://github.com/Ryubing
 
@@ -714,17 +774,17 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-16. SPIRV-Cross
+17. SPIRV-Cross
 By The Khronos Group Inc. License: Apache-2.0.
 https://github.com/KhronosGroup/SPIRV-Cross
 
 Converts the translated shaders to the Metal Shading Language on the Mac. The code it writes, with its helper functions, is compiled into the app's shader libraries.
 ------------------------------------------------------------------------------
 
-The same license text as under 11. CMAA2 (Conservative Morphological Anti-Aliasing 2.3) above.
+The same license text as under 12. CMAA2 (Conservative Morphological Anti-Aliasing 2.3) above.
 
 ==============================================================================
-17. Switch Button Icons and Controls
+18. Switch Button Icons and Controls
 By Zacksly. License: CC BY 3.0.
 https://zacksly.itch.io
 

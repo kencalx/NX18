@@ -88,6 +88,10 @@ _DM_ROOT = Path(os.environ['NX18_REPO']) / 'dm' if os.environ.get('NX18_REPO') e
 sys.path.insert(0, str(_DM_ROOT / 'tools'))
 sys.path.insert(0, str(_DM_ROOT / 'gfx' / 'tools'))
 import romfs, shader_lib, shared_cache   # the libraries may be one file (shader_lib.py), read in place; metal-tt alone needs files of its own (real_libraries)
+try:
+    import fast_json as json  # noqa: E402 (msgspec -> orjson -> stdlib json)
+except ImportError:
+    pass
 import dmsh_abi as abi, dmsh_side
 import vol_space   # the space metal-tt may write, with what APFS frees on demand
 
