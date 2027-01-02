@@ -12,6 +12,7 @@ Packs a Zip64-safe <game_dir>/shader_job.zip with all profile tables and raw sha
 from __future__ import annotations
 
 import concurrent.futures as cf
+import concurrent.futures.process as cf_proc
 import contextlib
 import hashlib
 import json
@@ -26,6 +27,7 @@ import signal
 import struct
 import sys
 import threading
+from typing import Any
 import zipfile
 
 
@@ -82,31 +84,28 @@ class _ExecveRerun(BaseException):
         self.env = dict(env)
 
 
-class _DummyFuture:
-    def __init__(self, fn, args, kwargs):
-        self._exc = None
-        self._res = None
+class _InProcessAsyncResult:
+    def __init__(self, fn, args=(), kwargs=None):
+        self._exc: BaseException | None = None
+        self._res: Any = None
         try:
-            self._res = fn(*args, **kwargs)
+            self._res = fn(*args, **(kwargs or {}))
         except BaseException as exc:
             self._exc = exc
 
-    def result(self, timeout=None):
+    def get(self, timeout=None):
         if self._exc is not None:
             raise self._exc
         return self._res
 
-    def exception(self, timeout=None):
-        return self._exc
+    def wait(self, timeout=None) -> None:
+        return None
 
-    def done(self) -> bool:
+    def ready(self) -> bool:
         return True
 
-    def cancel(self) -> bool:
-        return False
-
-    def cancelled(self) -> bool:
-        return False
+    def successful(self) -> bool:
+        return self._exc is None
 
 
 class _InProcessPool:
@@ -143,8 +142,23 @@ class _InProcessPool:
         self._run_finalizers()
         return False
 
+    def apply(self, func, args=(), kwds=None):
+        return func(*args, **(kwds or {}))
+
+    def apply_async(self, func, args=(), kwds=None, callback=None, error_callback=None):
+        res = _InProcessAsyncResult(func, args, kwds)
+        if res.successful():
+            if callback is not None:
+                callback(res.get())
+        elif error_callback is not None:
+            error_callback(res._exc)
+        return res
+
     def map(self, func, iterable, chunksize=None):
         return [func(x) for x in iterable]
+
+    def map_async(self, func, iterable, chunksize=None, callback=None, error_callback=None):
+        return self.apply_async(self.map, (func, iterable, chunksize), callback=callback, error_callback=error_callback)
 
     def imap(self, func, iterable, chunksize=1):
         for x in iterable:
@@ -157,6 +171,9 @@ class _InProcessPool:
     def starmap(self, func, iterable, chunksize=None):
         return [func(*args) for args in iterable]
 
+    def starmap_async(self, func, iterable, chunksize=None, callback=None, error_callback=None):
+        return self.apply_async(self.starmap, (func, iterable, chunksize), callback=callback, error_callback=error_callback)
+
     def close(self):
         self._run_finalizers()
 
@@ -167,7 +184,7 @@ class _InProcessPool:
         self._run_finalizers()
 
 
-class _InProcessExecutor:
+class _InProcessExecutor(cf.Executor):
     def __init__(self, max_workers=None, initializer=None, initargs=(), **kwargs):
         self._reg_before = set(getattr(mp_util, '_finalizer_registry', {}).keys())
         self._reg_keys: list = []
@@ -191,11 +208,20 @@ class _InProcessExecutor:
                 fin()
                 reg.pop(k, None)
 
-    def map(self, fn, *iterables, timeout=None, chunksize=1):
+    def map(self, fn, *iterables, timeout=None, chunksize=1, **kwargs):
         return (fn(*args) for args in zip(*iterables))
 
-    def submit(self, fn, /, *args, **kwargs):
-        return _DummyFuture(fn, args, kwargs)
+    def submit(self, fn, /, *args, **kwargs) -> cf.Future[Any]:
+        fut: cf.Future[Any] = cf.Future()
+        if not fut.set_running_or_notify_cancel():
+            return fut
+        try:
+            res = fn(*args, **kwargs)
+        except BaseException as exc:
+            fut.set_exception(exc)
+        else:
+            fut.set_result(res)
+        return fut
 
     def shutdown(self, wait=True, *, cancel_futures=False):
         self._run_finalizers()
@@ -215,6 +241,10 @@ def _scoped_in_process_env(extra_env: dict[str, str]):
     old_mp_pool = multiprocessing.Pool
     old_ctx_pool = mp_ctx.BaseContext.Pool
     old_cf_exec = cf.ProcessPoolExecutor
+    old_cf_proc_exec = cf_proc.ProcessPoolExecutor
+    nro_mod = sys.modules.get('nro_collect')
+    had_nro_pool = nro_mod is not None and hasattr(nro_mod, 'Pool')
+    old_nro_pool = getattr(nro_mod, 'Pool', None) if had_nro_pool else None
     old_signal = signal.signal
     old_sigmask = getattr(signal, 'pthread_sigmask', None)
     old_execve = os.execve
@@ -238,7 +268,10 @@ def _scoped_in_process_env(extra_env: dict[str, str]):
     os.environ.update(extra_env)
     multiprocessing.Pool = _InProcessPool
     mp_ctx.BaseContext.Pool = lambda self, *a, **kw: _InProcessPool(*a, **kw)  # pyright: ignore[reportAttributeAccessIssue]
-    cf.ProcessPoolExecutor = _InProcessExecutor
+    cf.ProcessPoolExecutor = _InProcessExecutor  # pyright: ignore[reportAttributeAccessIssue]
+    cf_proc.ProcessPoolExecutor = _InProcessExecutor  # pyright: ignore[reportAttributeAccessIssue]
+    if had_nro_pool and nro_mod is not None:
+        nro_mod.Pool = _InProcessPool  # pyright: ignore[reportAttributeAccessIssue]
     signal.signal = _patched_signal
     if old_sigmask is not None:
         signal.pthread_sigmask = _patched_sigmask
@@ -252,6 +285,9 @@ def _scoped_in_process_env(extra_env: dict[str, str]):
         multiprocessing.Pool = old_mp_pool
         mp_ctx.BaseContext.Pool = old_ctx_pool
         cf.ProcessPoolExecutor = old_cf_exec
+        cf_proc.ProcessPoolExecutor = old_cf_proc_exec
+        if had_nro_pool and nro_mod is not None:
+            nro_mod.Pool = old_nro_pool  # pyright: ignore[reportAttributeAccessIssue]
         signal.signal = old_signal
         if old_sigmask is not None:
             signal.pthread_sigmask = old_sigmask

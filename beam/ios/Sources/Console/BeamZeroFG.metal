@@ -2,7 +2,13 @@
 // ZeroFG 1.4 Metal 4.1 kernels (canonical source in dm/gfx/msl/zerofg.metal) plus
 // Beam Stream NV12 / P010 -> RGB compute conversion for iOS/iPadOS streaming.
 
+#if __has_include("../../../../dm/gfx/msl/zerofg.metal")
 #include "../../../../dm/gfx/msl/zerofg.metal"
+#elif __has_include("zerofg_shared.h")
+#include "zerofg_shared.h"
+#else
+#include "zerofg.metal"
+#endif
 
 // ---- Beam Stream NV12 / P010 -> RGB compute conversion for ZeroFG 1.4 ----
 struct BeamZfgYuvParams {

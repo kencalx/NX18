@@ -56,6 +56,7 @@ beam/ios/Resources/WidgetSeed/bundled_profiles.json
 beam/ios/Resources/x3-mark.png
 beam/ios/Sources/Boot/Codecs/
 beam/ios/Sources/Boot/dmsh_chain.h
+beam/ios/Sources/Console/zerofg_shared.h
 beam/ios/Sources/Boot/nx18_*.h
 beam/ios/Sources/Boot/nx18_*.c
 beam/ios/Sources/Boot/romfs_image.h

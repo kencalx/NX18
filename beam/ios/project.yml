@@ -208,6 +208,10 @@ targets:
           - $(SRCROOT)/../../dm/third_party/lzham/lzhamdecomp
           - $(SRCROOT)/Sources/Boot
           - $(SRCROOT)/Sources/GateUI
+        MTL_HEADER_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/../../dm/gfx/msl
+          - $(SRCROOT)/Sources/Console
         OTHER_CFLAGS:
           - $(inherited)
           - $(NX18_IOS_OFFLINE_SHADER_CFLAGS)

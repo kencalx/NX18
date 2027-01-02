@@ -322,6 +322,17 @@ enum BeamIOSInstaller {
         return "HEADER_SEARCH_PATHS=$(inherited) " + dirs.joined(separator: " ")
     }
 
+    /// Returns `MTL_HEADER_SEARCH_PATHS` matching `beam/ios/project.yml` when building `NX18BeamIOS`
+    /// out of a staged build root outside `checkoutFolder/beam/ios`.
+    nonisolated static func unifiedMetalHeaderSearchPathsArg(checkoutFolder: URL) -> String {
+        let p = checkoutFolder.path
+        let dirs = [
+            "\"\(p)/dm/gfx/msl\"",
+            "\"$(SRCROOT)/Sources/Console\"",
+        ]
+        return "MTL_HEADER_SEARCH_PATHS=$(inherited) " + dirs.joined(separator: " ")
+    }
+
     /// Returns `NX18_IOS_OFFLINE_SHADER_CFLAGS=...` and `NX18_IOS_OFFLINE_SHADER_LDFLAGS=...`
     /// when all Milestone 5 + canonical prep static libraries (`libspirv_cross_ios.a`, `libdmsh_xlate_ios.a`,
     /// `libpython3.13.a`, `libcapstone_ios.a`) and their `ldflags.txt` / headers exist on disk.
@@ -1379,6 +1390,17 @@ enum IOSWidgetInstaller {
             try? fm.removeItem(at: chainDst)
             try fm.copyItem(at: chainSrc, to: chainDst)
         }
+        // Stage canonical ZeroFG 1.4 Metal shader as a `.h` include beside BeamZeroFG.metal so
+        // staged out-of-tree IOSWidgetBuild builds never depend on relative repo paths and Xcode
+        // does not compile a duplicate `.metal` translation unit.
+        let zfgSrc = checkoutFolder.appending(path: "dm/gfx/msl/zerofg.metal")
+        if fm.fileExists(atPath: zfgSrc.path) {
+            let consoleDir = root.appending(path: "Sources/Console", directoryHint: .isDirectory)
+            try fm.createDirectory(at: consoleDir, withIntermediateDirectories: true)
+            let zfgDst = consoleDir.appending(path: "zerofg_shared.h")
+            try? fm.removeItem(at: zfgDst)
+            try fm.copyItem(at: zfgSrc, to: zfgDst)
+        }
 
         // Stage Yaz0 & LZHAM codec sources for NX18BeamIOS.
         let codecsStage = bootDir.appending(path: "Codecs", directoryHint: .isDirectory)
@@ -2375,6 +2397,7 @@ private final class TransferRateEstimator: @unchecked Sendable {
                 ]
                 if spec.isUnifiedBeam {
                     buildArgs.append(BeamIOSInstaller.unifiedHeaderSearchPathsArg(checkoutFolder: checkoutFolder))
+                    buildArgs.append(BeamIOSInstaller.unifiedMetalHeaderSearchPathsArg(checkoutFolder: checkoutFolder))
                     if let coreFlags = BeamIOSInstaller.iosCoreLDFlags(checkoutFolder: checkoutFolder) {
                         buildArgs.append("NX18_IOS_CORE_LDFLAGS=\(coreFlags)")
                     }
@@ -2499,6 +2522,7 @@ private final class TransferRateEstimator: @unchecked Sendable {
                 var extraUnified: [String] = []
                 if spec.isUnifiedBeam {
                     extraUnified.append(BeamIOSInstaller.unifiedHeaderSearchPathsArg(checkoutFolder: checkoutFolder))
+                    extraUnified.append(BeamIOSInstaller.unifiedMetalHeaderSearchPathsArg(checkoutFolder: checkoutFolder))
                     if let coreFlags = BeamIOSInstaller.iosCoreLDFlags(checkoutFolder: checkoutFolder) {
                         extraUnified.append("NX18_IOS_CORE_LDFLAGS=\(coreFlags)")
                     }
@@ -2709,6 +2733,7 @@ private final class TransferRateEstimator: @unchecked Sendable {
             ]
             if spec.isUnifiedBeam {
                 exportArgs.append(BeamIOSInstaller.unifiedHeaderSearchPathsArg(checkoutFolder: library.settings.checkout.folder))
+                exportArgs.append(BeamIOSInstaller.unifiedMetalHeaderSearchPathsArg(checkoutFolder: library.settings.checkout.folder))
                 if let coreFlags = BeamIOSInstaller.iosCoreLDFlags(checkoutFolder: library.settings.checkout.folder) {
                     exportArgs.append("NX18_IOS_CORE_LDFLAGS=\(coreFlags)")
                 }

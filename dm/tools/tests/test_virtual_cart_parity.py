@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import concurrent.futures as cf
 import ctypes
 import gc
 import importlib.util
@@ -444,6 +445,103 @@ class TestCanonicalInProcessPipeline(unittest.TestCase):
             out = list(ex.map(lambda x: x * 2, [1, 2, 3]))
         self.assertEqual(out, [2, 4, 6])
         self.assertEqual(ran, ['fin:spool'])
+
+    def test_in_process_executor_supports_cf_wait_and_as_completed(self):
+        callbacks: list[object] = []
+
+        def _work(x: int) -> int:
+            if x < 0:
+                raise ValueError(f'bad:{x}')
+            return x * 10
+
+        with icp._InProcessExecutor(1) as ex:
+            f_ok1 = ex.submit(_work, 2)
+            f_ok2 = ex.submit(_work, 5)
+            f_err = ex.submit(_work, -1)
+            futs = [f_ok1, f_ok2, f_err]
+            for f in futs:
+                self.assertIsInstance(f, cf.Future)
+                f.add_done_callback(callbacks.append)
+
+            finished, pending = cf.wait(set(futs), timeout=0.5)
+            self.assertEqual(pending, set())
+            self.assertEqual(finished, set(futs))
+            completed = list(cf.as_completed(futs, timeout=0.5))
+            self.assertEqual(set(completed), set(futs))
+
+        self.assertEqual(len(callbacks), 3)
+        self.assertEqual(f_ok1.result(), 20)
+        self.assertEqual(f_ok2.result(), 50)
+        self.assertIsInstance(f_err.exception(), ValueError)
+        with self.assertRaisesRegex(ValueError, 'bad:-1'):
+            f_err.result()
+
+    def test_in_process_shader_split_matches_cli_with_romfs_files(self):
+        with tempfile.TemporaryDirectory(prefix='nx18_split_parity_') as td:
+            root = Path(td)
+            romfs_dir = root / 'romfs'
+            romfs_dir.mkdir()
+            for i in range(20):
+                (romfs_dir / f'asset_{i:02d}.bin').write_bytes(b'NX18_DUMMY_ASSET_' + bytes([i]) * 64)
+
+            # Minimal valid uncompressed NSO0 `main` binary
+            text = bytes(0x1000)
+            ro = bytes(0x1000)
+            data = bytes(0x1000)
+            hdr = bytearray(0x100)
+            hdr[0:4] = b'NSO0'
+            struct.pack_into('<III', hdr, 0x10, 0x100, 0x0, len(text))
+            struct.pack_into('<III', hdr, 0x20, 0x1100, 0x1000, len(ro))
+            struct.pack_into('<III', hdr, 0x30, 0x2100, 0x2000, len(data))
+            struct.pack_into('<I', hdr, 0x3C, 0x1000)
+            main_nso = root / 'main'
+            main_nso.write_bytes(bytes(hdr) + text + ro + data)
+
+            cli_dir = root / 'cli'
+            inp_dir = root / 'inp'
+            (cli_dir / 'pkg').mkdir(parents=True)
+            (inp_dir / 'pkg').mkdir(parents=True)
+
+            cli_args = [
+                '--json-paths',
+                json.dumps([str(romfs_dir)]),
+                json.dumps([str(main_nso)]),
+                str(cli_dir / 'pkg'),
+                str(cli_dir / 'shader_map.tsv'),
+                str(cli_dir / 'shader_facts.tsv'),
+                str(cli_dir / 'shader_pairs.tsv'),
+                str(cli_dir / 'pso_pairs.tsv'),
+            ]
+            inp_args = [
+                '--json-paths',
+                json.dumps([str(romfs_dir)]),
+                json.dumps([str(main_nso)]),
+                str(inp_dir / 'pkg'),
+                str(inp_dir / 'shader_map.tsv'),
+                str(inp_dir / 'shader_facts.tsv'),
+                str(inp_dir / 'shader_pairs.tsv'),
+                str(inp_dir / 'pso_pairs.tsv'),
+            ]
+
+            env = dict(os.environ, DM_GAME='010015100B514000', J='1')
+            r = subprocess.run(
+                [sys.executable, str(GFX_TOOLS / 'shader_split.py'), *cli_args],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr or r.stdout)
+
+            rc = icp._run_script_in_process(
+                GFX_TOOLS / 'shader_split.py',
+                inp_args,
+                {'DM_GAME': '010015100B514000', 'J': '1'},
+            )
+            self.assertEqual(rc, 0)
+            for fname in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv'):
+                self.assertEqual(
+                    (cli_dir / fname).read_text(encoding='utf-8'),
+                    (inp_dir / fname).read_text(encoding='utf-8'),
+                    f'{fname} mismatch between CLI and in-process shader_split.py',
+                )
 
     def test_in_process_patch_nso_matches_cli(self):
         with tempfile.TemporaryDirectory(prefix='nx18_patch_parity_') as td:

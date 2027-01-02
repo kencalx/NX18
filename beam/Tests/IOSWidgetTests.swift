@@ -215,6 +215,7 @@ import Testing
             "Sources/Boot/nx18_capstone_py.c",
             "Sources/Boot/Codecs/yaz0.c",
             "Sources/Boot/Codecs/lzham_api.cpp",
+            "Sources/Console/zerofg_shared.h",
             "Resources/WidgetSeed/bundled_profiles.json",
             "Resources/OfflineShaders/profiles.zip",
             "Resources/OfflineShaders/ios_shims/capstone/__init__.py",
@@ -233,6 +234,9 @@ import Testing
         #expect(headerArg.contains("dm/third_party/zstd"))
         #expect(headerArg.contains("dm/third_party/lzham/include"))
         #expect(headerArg.contains("dm/third_party/lzham/lzhamdecomp"))
+        let metalHeaderArg = BeamIOSInstaller.unifiedMetalHeaderSearchPathsArg(checkoutFolder: repoRoot)
+        #expect(metalHeaderArg.contains("dm/gfx/msl"))
+        #expect(metalHeaderArg.contains("$(SRCROOT)/Sources/Console"))
 
         let lacieCapstone = "/Volumes/LaCie/tools/capstone-ios/iphoneos/libcapstone_ios.a"
         let lacieLibzt = "/Volumes/LaCie/tools/libzt/iphoneos/libzt.a"

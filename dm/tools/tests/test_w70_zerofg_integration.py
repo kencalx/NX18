@@ -458,6 +458,7 @@ class TestW70ZeroFGIntegration(unittest.TestCase):
         beam_msl = (BEAM_IOS_DIR / "BeamZeroFG.metal").read_text(encoding="utf-8")
         self.assertIn("SPDX-License-Identifier: Apache-2.0", beam_msl)
         self.assertIn('#include "../../../../dm/gfx/msl/zerofg.metal"', beam_msl)
+        self.assertIn('#include "zerofg_shared.h"', beam_msl)
         self.assertIn("kernel void zfg_yuv_to_rgb(", beam_msl)
 
         zfg_msl = (MSL_DIR / "zerofg.metal").read_text(encoding="utf-8")
@@ -529,6 +530,24 @@ class TestW70ZeroFGIntegration(unittest.TestCase):
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(r2_ios.returncode, 0, f"BeamZeroFG.metal (iphoneos) compile failed:\n{r2_ios.stderr}")
+
+            # 2b. Verify out-of-tree staged IOSWidgetBuild layout (zerofg_shared.h beside BeamZeroFG.metal)
+            staged_console = tmp / "IOSWidgetBuild" / "Sources" / "Console"
+            staged_console.mkdir(parents=True, exist_ok=True)
+            staged_metal = staged_console / "BeamZeroFG.metal"
+            staged_metal.write_bytes((BEAM_IOS_DIR / "BeamZeroFG.metal").read_bytes())
+            (staged_console / "zerofg_shared.h").write_bytes((MSL_DIR / "zerofg.metal").read_bytes())
+            staged_ios_air = tmp / "BeamZeroFG_staged_ios.air"
+            r2_staged = subprocess.run(
+                [
+                    "xcrun", "-sdk", "iphoneos", "metal",
+                    "-mios-version-min=27.2", "-std=metal4.1",
+                    "-Wall", "-Wextra", "-Werror", "-c",
+                    str(staged_metal), "-o", str(staged_ios_air),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r2_staged.returncode, 0, f"Staged BeamZeroFG.metal (iphoneos) compile failed:\n{r2_staged.stderr}")
 
             r3 = subprocess.run(
                 ["xcrun", "-sdk", "macosx", "metallib", str(beam_air), "-o", str(beam_lib)],
