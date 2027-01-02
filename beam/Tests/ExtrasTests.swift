@@ -78,6 +78,21 @@ import AppKit
     }
 }
 
+private extension NXPlayPicture {
+    static func image(_ kind: NXPlayPicture, titleID: String, cache: URL = cacheFolder, art: URL = Library.defaultFolder.appending(path: "Art")) -> NSImage? {
+        let fm = FileManager.default
+        let (src, kept) = files(kind, titleID: titleID, cache: cache, art: art)
+        if let img = NSImage(contentsOfFile: src.path) {
+            if !fm.fileExists(atPath: kept.path) {
+                try? fm.createDirectory(at: kept.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? fm.copyItem(at: src, to: kept)
+            }
+            return img
+        }
+        return NSImage(contentsOfFile: kept.path)
+    }
+}
+
 @Suite struct NXPlayPictureTests {
     @Test func keepsACopyForWhenTheCacheIsCleared() throws {
         let t = FileManager.default.temporaryDirectory.appending(path: "nxplay-picture-\(UUID().uuidString)")
@@ -156,5 +171,20 @@ import AppKit
         #expect(UserDefaults(suiteName: id)?.string(forKey: "launcher.artFocus") == "0.3,0.6,2", "the key the game's window reads")
         #expect(MacArtFocus.read(app: app) == ArtFocus(x: 0.3, y: 0.6, zoom: 2))
         MacArtFocus.forget(app: app); #expect(MacArtFocus.read(app: app) == nil, "a new key art built: the old framing gone")
+    }
+}
+
+@Suite struct IOReportPowerSamplerTests {
+    @Test func energyToWattsConvertsUnitsAndGuardsInvalidInputs() {
+        #expect(abs(IOReportPowerSampler.energyToWatts(rawValue: 2_000_000_000, unit: "nJ", dtSec: 2.0) - 1.0) < 1e-9)
+        #expect(abs(IOReportPowerSampler.energyToWatts(rawValue: 500_000, unit: "uJ", dtSec: 0.5) - 1.0) < 1e-9)
+        #expect(abs(IOReportPowerSampler.energyToWatts(rawValue: 1_500_000, unit: "\u{00B5}J", dtSec: 1.0) - 1.5) < 1e-9)
+        #expect(abs(IOReportPowerSampler.energyToWatts(rawValue: 2_500, unit: "mJ", dtSec: 0.5) - 5.0) < 1e-9)
+        #expect(abs(IOReportPowerSampler.energyToWatts(rawValue: 10, unit: "J", dtSec: 2.0) - 5.0) < 1e-9)
+        #expect(IOReportPowerSampler.energyToWatts(rawValue: 1000, unit: "kJ", dtSec: 1.0) == 0)
+        #expect(IOReportPowerSampler.energyToWatts(rawValue: 0, unit: "mJ", dtSec: 1.0) == 0)
+        #expect(IOReportPowerSampler.energyToWatts(rawValue: -100, unit: "mJ", dtSec: 1.0) == 0)
+        #expect(IOReportPowerSampler.energyToWatts(rawValue: 1000, unit: "mJ", dtSec: 0) == 0)
+        #expect(IOReportPowerSampler.energyToWatts(rawValue: 1000, unit: "mJ", dtSec: -1.0) == 0)
     }
 }

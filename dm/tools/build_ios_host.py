@@ -3,7 +3,7 @@
 
 Links dm/host (with DM_GAME_DYNAMIC runtime profile), dm/gfx (NVN on Metal 4),
 dm/ios/Sources (front_ios.m, DmGamepad.m, DmCapture.m, DmVitals.m, CloudSaves.m,
-SaveSync.m, and the isolated DmIOSHostUI Swift module), libvpx, and libzstd into
+SaveSync.m, and the isolated DmIOSHostUI Swift module), libvpx, libzstd, libdeflate, and rpmalloc into
 a single arm64-apple-ios static archive linked via `-force_load` into NX 18 Beam for iOS.
 """
 import argparse

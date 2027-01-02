@@ -14,13 +14,8 @@ enum ConsoleSettingsCategory: String, CaseIterable, Identifiable, Sendable {
     case storageAmiibo
     case statsDiagnostics
 
-    // Legacy compatibility aliases for existing callers / deep links.
+    // Legacy compatibility alias for existing callers / deep links.
     static let all: ConsoleSettingsCategory = .player
-    static let profileCloud: ConsoleSettingsCategory = .player
-    static let socialMultiplayer: ConsoleSettingsCategory = .multiplayerLAN
-    static let signingKeys: ConsoleSettingsCategory = .player
-    static let storageDevices: ConsoleSettingsCategory = .storageAmiibo
-    static let widgetsTV: ConsoleSettingsCategory = .player
 
     var id: String { rawValue }
 
@@ -210,7 +205,7 @@ struct ConsoleSettingsView: View {
                 }),
                 ("folder", "iCloud NX 18 Folder", "folder.badge.plus", { profileFlow.chooseFolder(pad: true) }),
                 ("p12", "Import .p12", "key.fill", { presentVaultPicker(for: .p12) }),
-                ("prodkeys", "Import prod.keys", "lock.doc.fill", { presentVaultPicker(for: .prodKeys) }),
+                ("prodkeys", "Import prod.keys", "lock.document.fill", { presentVaultPicker(for: .prodKeys) }),
                 ("widget", "Widget Direct Play: \(widgetDirectPlayDefault ? "On" : "Off")", "square.grid.2x2", { widgetDirectPlayDefault.toggle() }),
                 ("tv", "Auto-Docked TV: \(tvAutoDocked ? "On" : "Off")", "tv.fill", { tvAutoDocked.toggle() }),
             ]
@@ -227,7 +222,7 @@ struct ConsoleSettingsView: View {
                     let idx = all.firstIndex(of: cur) ?? 0
                     mpModeRaw = all[(idx + 1) % all.count].rawValue
                 }),
-                ("autosync", "Auto-Sync Saves: \(autoSyncSavesWithMac ? "On" : "Off")", "arrow.triangle.2.circlepath", { autoSyncSavesWithMac.toggle() }),
+                ("autosync", "Auto-Sync Saves: \(autoSyncSavesWithMac ? "On" : "Off")", "arrow.trianglehead.2.clockwise.rotate.90", { autoSyncSavesWithMac.toggle() }),
                 ("friends", "Friends Hub", "person.2.fill", { onOpenFriends?() }),
             ]
         case .storageAmiibo:
@@ -247,7 +242,7 @@ struct ConsoleSettingsView: View {
                 ("help", "Help & Manual", "questionmark.circle.fill", { showHelpSheet = true })
             ]
             if let firstGame = library.games.first(where: { $0.installKind == .cartridge }) {
-                list.append(("log", "Session Log", "doc.text.magnifyingglass", { showDiagnosticsForGame = firstGame }))
+                list.append(("log", "Session Log", "text.page.badge.magnifyingglass", { showDiagnosticsForGame = firstGame }))
             }
             return list
         }
@@ -422,8 +417,10 @@ struct ConsoleSettingsView: View {
                                     .foregroundStyle(active ? GateColor.ink : cat.accent)
                                 Text(cat.shortTitle)
                                     .nxFont(.caption, weight: active ? .bold : .semibold)
+                                    .lineLimit(1)
                                     .foregroundStyle(active ? GateColor.ink : GateColor.text)
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
                             .background(Capsule().fill(active ? GateColor.chosen : GateColor.slab))
@@ -517,6 +514,8 @@ struct ConsoleSettingsView: View {
                                     Button(action: item.run) {
                                         Label(item.label, systemImage: item.icon)
                                             .nxFont(.caption, weight: .semibold)
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
                                             .foregroundStyle(GateColor.text)
                                             .padding(.horizontal, 12)
                                             .padding(.vertical, 7)
@@ -665,6 +664,8 @@ struct ConsoleSettingsView: View {
                 } label: {
                     Label(discordImporting ? "Importing…" : "Import from Discord", systemImage: "bubble.left.and.bubble.right.fill")
                         .nxFont(.caption, weight: .bold)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .foregroundStyle(GateColor.text)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
@@ -679,6 +680,8 @@ struct ConsoleSettingsView: View {
                         profile.clearPicture()
                     }
                     .nxFont(.caption, weight: .semibold)
+                    .lineLimit(1)
+                    .fixedSize()
                 }
             }
 
@@ -690,18 +693,17 @@ struct ConsoleSettingsView: View {
 
             Divider().overlay(GateColor.hairline)
 
-            HStack {
+            VStack(alignment: .leading, spacing: 8) {
                 Text("Appearance")
                     .nxFont(.subheadline, weight: .medium)
                     .foregroundStyle(GateColor.text)
-                Spacer()
                 Picker("Appearance", selection: $appearance) {
                     ForEach(NX18Appearance.allCases, id: \.self) { opt in
-                        Text(opt.title).tag(opt)
+                        Text(Self.appearanceSegmentTitle(opt)).tag(opt)
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 230)
+                .frame(maxWidth: .infinity)
                 .onChange(of: appearance) { _, next in
                     NX18Appearance.current = next
                 }
@@ -713,19 +715,12 @@ struct ConsoleSettingsView: View {
                 .nxFont(.caption)
                 .foregroundStyle(GateColor.muted)
 
-            HStack(spacing: 8) {
-                switch profile.folderState {
-                case .chosen(let folderName):
-                    statusPill(label: "Connected: \(folderName)", ok: true)
-                    if profileFlow.cloudShared {
-                        statusPill(label: "Saves On", ok: true)
-                    }
-                case .stale:
-                    statusPill(label: "Reconnect Required (re-signed)", ok: false)
-                case .unreachable:
-                    statusPill(label: "Unreachable", ok: false)
-                case .none:
-                    statusPill(label: "Not Connected", ok: false)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    folderStatusPills
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    folderStatusPills
                 }
             }
 
@@ -765,6 +760,8 @@ struct ConsoleSettingsView: View {
                     }()
                     Label(buttonLabel, systemImage: "folder.badge.plus")
                         .nxFont(.caption, weight: .bold)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .foregroundStyle(GateColor.ink)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
@@ -780,6 +777,8 @@ struct ConsoleSettingsView: View {
                         profileFlow.capturesShared = dm_nx18_captures_shared()
                     }
                     .nxFont(.caption, weight: .semibold)
+                    .lineLimit(1)
+                    .fixedSize()
                 }
             }
 
@@ -788,15 +787,19 @@ struct ConsoleSettingsView: View {
                     presentProfileFilesPicker()
                 } label: {
                     if signingEnv.bundleIdentityStatus.isMismatch {
-                        Label("Import Profile Files…", systemImage: "doc.badge.arrow.up")
+                        Label("Import Profile Files…", systemImage: "document.badge.arrow.up")
                             .nxFont(.caption, weight: .bold)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .foregroundStyle(GateColor.ink)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
                             .background(Capsule().fill(GateColor.chosen))
                     } else {
-                        Label("Import Profile Files…", systemImage: "doc.badge.arrow.up")
+                        Label("Import Profile Files…", systemImage: "document.badge.arrow.up")
                             .nxFont(.caption, weight: .semibold)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .foregroundStyle(GateColor.text)
                             .padding(.horizontal, 13)
                             .padding(.vertical, 7)
@@ -872,18 +875,45 @@ struct ConsoleSettingsView: View {
         }
     }
 
+    private static func appearanceSegmentTitle(_ opt: NX18Appearance) -> String {
+        switch opt {
+        case .device: "System"
+        case .light: "Light"
+        case .dark: "Dark"
+        case .immersive: "Immersive"
+        }
+    }
+
+    @ViewBuilder
+    private var folderStatusPills: some View {
+        switch profile.folderState {
+        case .chosen(let folderName):
+            statusPill(label: "Connected: \(folderName)", ok: true)
+            if profileFlow.cloudShared {
+                statusPill(label: "Saves On", ok: true)
+            }
+        case .stale:
+            statusPill(label: "Reconnect Required (re-signed)", ok: false)
+        case .unreachable:
+            statusPill(label: "Unreachable", ok: false)
+        case .none:
+            statusPill(label: "Not Connected", ok: false)
+        }
+    }
+
     // MARK: - 1a. Player: Mii Studio & 3D Assets
 
     private var miiStudioSection: some View {
         settingsCard(title: "Mii Studio & 3D Assets", icon: "person.crop.rectangle.stack.fill", accent: ConsoleSettingsCategory.player.accent) {
             NX18MiiStudioDashboardCard(
+                showHeaderTitle: false,
                 macPaired: beamLink.isPaired,
                 onSyncMiisFromMac: { await beamLink.syncMiis() },
                 onPullMiiModelFromMac: { await beamLink.pullMiiModelFromMac() },
                 prodKeysProvider: {
                     guard let keysData = packaging.loadProdKeysData() else { return nil }
                     let tmp = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("nx18_mii_vault_keys.tmp")
+                        .appendingPathComponent("nx18_mii_vault_keys_\(UUID().uuidString).tmp")
                     do {
                         try keysData.write(to: tmp, options: [.atomic, .completeFileProtection])
                         return tmp
@@ -921,19 +951,46 @@ struct ConsoleSettingsView: View {
                         Spacer()
                     }
 
-                    HStack(spacing: 12) {
-                        if !info.teamID.isEmpty {
-                            Label("Team \(info.teamID)", systemImage: "person.badge.key.fill")
-                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(GateColor.line)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 12) {
+                            if !info.teamID.isEmpty {
+                                Label("Team \(info.teamID)", systemImage: "person.badge.key.fill")
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(GateColor.line)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                            Text("Expires \(info.formattedExpiry)")
+                                .nxFont(.caption2, weight: .medium)
+                                .foregroundStyle(info.isExpired ? IOSWidgetTheme.coral : GateColor.muted)
+                                .lineLimit(1)
+                                .fixedSize()
+                            Spacer(minLength: 6)
+                            Text(info.shortFingerprint)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(GateColor.muted)
+                                .lineLimit(1)
+                                .fixedSize()
                         }
-                        Text("Expires \(info.formattedExpiry)")
-                            .nxFont(.caption2, weight: .medium)
-                            .foregroundStyle(info.isExpired ? IOSWidgetTheme.coral : GateColor.muted)
-                        Spacer()
-                        Text(info.shortFingerprint)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(GateColor.muted)
+                        VStack(alignment: .leading, spacing: 4) {
+                            if !info.teamID.isEmpty {
+                                Label("Team \(info.teamID)", systemImage: "person.badge.key.fill")
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(GateColor.line)
+                                    .lineLimit(1)
+                            }
+                            HStack(spacing: 10) {
+                                Text("Expires \(info.formattedExpiry)")
+                                    .nxFont(.caption2, weight: .medium)
+                                    .foregroundStyle(info.isExpired ? IOSWidgetTheme.coral : GateColor.muted)
+                                    .lineLimit(1)
+                                Spacer(minLength: 6)
+                                Text(info.shortFingerprint)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(GateColor.muted)
+                                    .lineLimit(1)
+                            }
+                        }
                     }
 
                     if teamMatches && !info.isExpired {
@@ -963,6 +1020,8 @@ struct ConsoleSettingsView: View {
                                     systemImage: "square.and.arrow.up"
                                 )
                                 .nxFont(.caption, weight: .bold)
+                                .lineLimit(1)
+                                .fixedSize()
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 7)
@@ -1146,6 +1205,8 @@ struct ConsoleSettingsView: View {
             Spacer()
             Button(loaded ? "Replace" : "Import", action: action)
                 .nxFont(.caption, weight: .bold)
+                .lineLimit(1)
+                .fixedSize()
                 .padding(.horizontal, 11)
                 .padding(.vertical, 6)
                 .background(Capsule().fill(GateColor.well))
@@ -1163,6 +1224,8 @@ struct ConsoleSettingsView: View {
                 .font(.caption2)
             Text(label)
                 .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                .lineLimit(1)
+                .truncationMode(.middle)
         }
         .foregroundStyle(ok ? .green : GateColor.muted)
         .padding(.horizontal, 9)
@@ -1216,8 +1279,10 @@ struct ConsoleSettingsView: View {
                     library.syncWidgetSnapshot()
                     feedbackMessage = "Synced \(library.games.count) game(s) to Home Screen Widget."
                 } label: {
-                    Label("Sync Widget Now", systemImage: "arrow.triangle.2.circlepath")
+                    Label("Sync Widget Now", systemImage: "arrow.trianglehead.2.clockwise.rotate.90")
                         .nxFont(.caption, weight: .bold)
+                        .lineLimit(1)
+                        .fixedSize()
                         .foregroundStyle(GateColor.ink)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
@@ -1291,7 +1356,9 @@ struct ConsoleSettingsView: View {
                         }
                         Text(beamLink.isTestingConnection ? "Testing…" : "Test Connection")
                             .nxFont(.caption, weight: .bold)
+                            .lineLimit(1)
                     }
+                    .fixedSize()
                     .foregroundStyle(GateColor.ink)
                     .padding(.horizontal, 13)
                     .padding(.vertical, 8)
@@ -1309,10 +1376,14 @@ struct ConsoleSettingsView: View {
                         HStack(spacing: 6) {
                             Text(test.ok ? "Connection Healthy" : "Connection Failed")
                                 .nxFont(.caption, weight: .bold)
+                                .lineLimit(1)
+                                .fixedSize()
                                 .foregroundStyle(GateColor.text)
                             if let ms = test.latencyMs {
                                 Text("\(ms) ms")
                                     .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                    .lineLimit(1)
+                                    .fixedSize()
                                     .foregroundStyle(.green)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1.5)
@@ -1345,6 +1416,8 @@ struct ConsoleSettingsView: View {
                     Button(action: onOpenBeamLinkQR) {
                         Label(beamLink.isPaired ? "Re-Pair via QR" : "Pair with Mac (QR)", systemImage: "qrcode.viewfinder")
                             .nxFont(.caption, weight: .bold)
+                            .lineLimit(1)
+                            .fixedSize()
                             .foregroundStyle(GateColor.text)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
@@ -1361,6 +1434,8 @@ struct ConsoleSettingsView: View {
                         beamLink.unpair()
                     }
                     .nxFont(.caption, weight: .bold)
+                    .lineLimit(1)
+                    .fixedSize()
                 }
             }
         }
@@ -1582,10 +1657,12 @@ struct ConsoleSettingsView: View {
                 .nxFont(.caption2, weight: .semibold)
                 .foregroundStyle(GateColor.line)
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
             Text(detail)
                 .nxFont(.caption2)
                 .foregroundStyle(GateColor.muted)
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1637,33 +1714,13 @@ struct ConsoleSettingsView: View {
             diagRow("Dynamic Host Linked", value: beam_ios_has_real_host() != 0 ? "Yes" : "Preview (Weak Bridge)")
             diagRow("Cartridge Schema", value: "v\(NX18_CARTRIDGE_SCHEMA)")
 
-            HStack(spacing: 10) {
-                if let recent = library.games.first(where: { $0.installKind == .cartridge }) {
-                    Button {
-                        showDiagnosticsForGame = recent
-                    } label: {
-                        Label("Session Diagnostics & Logs…", systemImage: "doc.text.magnifyingglass")
-                            .nxFont(.caption, weight: .bold)
-                            .foregroundStyle(GateColor.text)
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 8)
-                            .background(Capsule().fill(GateColor.well))
-                            .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
-                    }
-                    .buttonStyle(NX18PressStyle())
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    diagnosticsActionButtons(fixedHorizontal: true)
                 }
-
-                Button {
-                    showHelpSheet = true
-                } label: {
-                    Label("NX 18 Help & Manual", systemImage: "questionmark.circle.fill")
-                        .nxFont(.caption, weight: .bold)
-                        .foregroundStyle(GateColor.ink)
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 8)
-                        .background(Capsule().fill(GateColor.chosen))
+                VStack(alignment: .leading, spacing: 8) {
+                    diagnosticsActionButtons(fixedHorizontal: false)
                 }
-                .buttonStyle(NX18PressStyle())
             }
             .padding(.top, 4)
 
@@ -1681,6 +1738,8 @@ struct ConsoleSettingsView: View {
                     systemImage: copiedDiscordReport ? "checkmark" : "text.bubble.fill"
                 )
                 .nxFont(.caption, weight: .bold)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
                 .foregroundStyle(.white)
                 .padding(.horizontal, 13)
                 .padding(.vertical, 8)
@@ -1688,6 +1747,42 @@ struct ConsoleSettingsView: View {
             }
             .buttonStyle(NX18PressStyle())
         }
+    }
+
+    @ViewBuilder
+    private func diagnosticsActionButtons(fixedHorizontal: Bool) -> some View {
+        if let recent = library.games.first(where: { $0.installKind == .cartridge }) {
+            Button {
+                showDiagnosticsForGame = recent
+            } label: {
+                Label("Session Diagnostics & Logs…", systemImage: "text.page.badge.magnifyingglass")
+                    .nxFont(.caption, weight: .bold)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .fixedSize(horizontal: fixedHorizontal, vertical: false)
+                    .foregroundStyle(GateColor.text)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+                    .background(Capsule().fill(GateColor.well))
+                    .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
+            }
+            .buttonStyle(NX18PressStyle())
+        }
+
+        Button {
+            showHelpSheet = true
+        } label: {
+            Label("NX 18 Help & Manual", systemImage: "questionmark.circle.fill")
+                .nxFont(.caption, weight: .bold)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .fixedSize(horizontal: fixedHorizontal, vertical: false)
+                .foregroundStyle(GateColor.ink)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 8)
+                .background(Capsule().fill(GateColor.chosen))
+        }
+        .buttonStyle(NX18PressStyle())
     }
 
     private func diagRow(_ k: String, value: String, accent: Color? = nil) -> some View {
@@ -1746,10 +1841,22 @@ struct ConsoleSettingsView: View {
         }
     }
 
+    private func cleanupStagedPickedURL(_ url: URL) {
+        let stagingRoot = NX18IOSDocumentPicker.fileStagingRootURL.standardizedFileURL.path + "/"
+        let std = url.standardizedFileURL
+        guard std.path.hasPrefix(stagingRoot) else { return }
+        let parent = std.deletingLastPathComponent()
+        if parent.standardizedFileURL.path.hasPrefix(stagingRoot) {
+            try? FileManager.default.removeItem(at: parent)
+        } else {
+            try? FileManager.default.removeItem(at: std)
+        }
+    }
+
     private func handleProfileFilesImport(_ urls: [URL]) {
         defer {
             for url in urls {
-                try? FileManager.default.removeItem(at: url)
+                cleanupStagedPickedURL(url)
             }
         }
         var imported: [String] = []
@@ -1799,6 +1906,7 @@ struct ConsoleSettingsView: View {
 
     private func handleVaultImport(_ result: Result<[URL], Error>) {
         guard case .success(let urls) = result, let url = urls.first, let target = importTarget else { return }
+        defer { cleanupStagedPickedURL(url) }
         do {
             switch target {
             case .p12:

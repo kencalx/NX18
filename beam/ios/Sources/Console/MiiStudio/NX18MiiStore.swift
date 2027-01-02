@@ -446,6 +446,8 @@ public final class NX18MiiStore {
             return parsed
         }.value
 
+        ensureLoadedIfPurged()
+
         let remoteHadLeakedFixtures: Bool = if sanitizesLeakedTestFixtures, let remoteLedger {
             remoteLedger.entries.contains { rec in
                 guard let raw = Data(base64Encoded: rec.charInfoBase64) else { return true }
@@ -463,9 +465,7 @@ public final class NX18MiiStore {
         let merged = self.ledger
         let charDBData = (try? Data(contentsOf: charInfoDBURL)) ?? buildCharInfoDBData()
 
-        await Task.detached(priority: .utility) {
-            Self.writeLedgerAndCharInfoDBToICloud(folder: folder, ledger: merged, charDBData: charDBData)
-        }.value
+        await NX18MiiLedgerICloudPusher.shared.writeNow(folder: folder, ledger: merged, charDBData: charDBData)
 
         await syncCustomAssets(folder: folder)
 
@@ -481,8 +481,13 @@ public final class NX18MiiStore {
             let coord = NSFileCoordinator()
             // Asynchronous MiiModel sync (never blocks UI or launch)
             let remoteModelDir = folder.appendingPathComponent("SystemData/0100000000000802", isDirectory: true)
+            var remoteModelValid = false
+            var checkErr: NSError?
+            coord.coordinate(readingItemAt: remoteModelDir, options: [], error: &checkErr) { dir in
+                remoteModelValid = Self.validateMiiModelDirectory(dir)
+            }
             if hasLocalModel {
-                if !Self.validateMiiModelDirectory(remoteModelDir) {
+                if !remoteModelValid {
                     var wErr: NSError?
                     coord.coordinate(writingItemAt: remoteModelDir, options: .forMerging, error: &wErr) { dst in
                         try? fm.createDirectory(at: dst, withIntermediateDirectories: true)
@@ -496,7 +501,7 @@ public final class NX18MiiStore {
                         }
                     }
                 }
-            } else if Self.validateMiiModelDirectory(remoteModelDir) {
+            } else if remoteModelValid {
                 let parentDir = localModel.deletingLastPathComponent()
                 try? fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
                 let stage = parentDir.appendingPathComponent(".nx18-miimodel-stage-\(UUID().uuidString)", isDirectory: true)
@@ -567,7 +572,7 @@ public final class NX18MiiStore {
         return out
     }
 
-    private nonisolated static func writeLedgerAndCharInfoDBToICloud(
+    fileprivate nonisolated static func writeLedgerAndCharInfoDBToICloud(
         folder: URL,
         ledger: NX18MiiDatabaseLedger,
         charDBData: Data
@@ -590,7 +595,7 @@ public final class NX18MiiStore {
         let merged = self.ledger
         let charDBData = (try? Data(contentsOf: charInfoDBURL)) ?? buildCharInfoDBData()
         Task.detached(priority: .utility) {
-            Self.writeLedgerAndCharInfoDBToICloud(folder: folder, ledger: merged, charDBData: charDBData)
+            await NX18MiiLedgerICloudPusher.shared.enqueue(folder: folder, ledger: merged, charDBData: charDBData)
         }
     }
 
@@ -671,6 +676,23 @@ public final class NX18MiiStore {
         return out
     }
 
+    private nonisolated static func atomicSwapModelDirectory(from stage: URL, to targetModelRoot: URL) throws {
+        guard validateMiiModelDirectory(stage) else {
+            throw NX18MiiError.invalidMiiModelDirectory("Staged MiiModel files failed validation.")
+        }
+        let fm = FileManager.default
+        let parentDir = targetModelRoot.deletingLastPathComponent()
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        if fm.fileExists(atPath: targetModelRoot.path) {
+            if (try? fm.replaceItemAt(targetModelRoot, withItemAt: stage, backupItemName: nil, options: .usingNewMetadataOnly)) == nil {
+                try fm.removeItem(at: targetModelRoot)
+                try fm.moveItem(at: stage, to: targetModelRoot)
+            }
+        } else {
+            try fm.moveItem(at: stage, to: targetModelRoot)
+        }
+    }
+
     public func installMiiModelArchiveData(_ archiveData: Data) throws {
         guard archiveData.count >= 12,
               String(data: archiveData.prefix(4), encoding: .ascii) == "NXMM" else {
@@ -683,7 +705,9 @@ public final class NX18MiiStore {
         }
 
         let fm = FileManager.default
-        let stage = fm.temporaryDirectory.appendingPathComponent("nx18-nxmm-\(UUID().uuidString)", isDirectory: true)
+        let parentDir = modelRoot.deletingLastPathComponent()
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        let stage = parentDir.appendingPathComponent(".nx18-nxmm-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: stage, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: stage) }
 
@@ -708,12 +732,7 @@ public final class NX18MiiStore {
         guard Self.validateMiiModelDirectory(stage) else {
             throw NX18MiiError.invalidMiiModelDirectory("Archive failed MiiModel header validation.")
         }
-        try fm.createDirectory(at: modelRoot, withIntermediateDirectories: true)
-        for name in NX18MiiPaths.allModelFiles {
-            let dst = modelRoot.appendingPathComponent(name)
-            try? fm.removeItem(at: dst)
-            try fm.copyItem(at: stage.appendingPathComponent(name), to: dst)
-        }
+        try Self.atomicSwapModelDirectory(from: stage, to: modelRoot)
         NX18MiiModel3D.invalidateCachedDefaultModel()
         NX18MiiPortraitCache.invalidateAll()
         refreshMiiModelStatus()
@@ -735,17 +754,23 @@ public final class NX18MiiStore {
             defer { if keysAccessed { prodKeysURL?.stopAccessingSecurityScopedResource() } }
 
             let fm = FileManager.default
+            let parentDir = targetModelRoot.deletingLastPathComponent()
+            try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            let stage = parentDir.appendingPathComponent(".nx18-miimodel-import-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: stage, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: stage) }
+
             // Fast path: plain extracted 6-.dat directory (zero keys or Rust CLI needed)
             var isDir: ObjCBool = false
             if fm.fileExists(atPath: sourceURL.path, isDirectory: &isDir), isDir.boolValue {
                 for cand in [sourceURL, sourceURL.appendingPathComponent("romfs", isDirectory: true), sourceURL.appendingPathComponent("RomFS", isDirectory: true)] {
                     if Self.validateMiiModelDirectory(cand) {
-                        try fm.createDirectory(at: targetModelRoot, withIntermediateDirectories: true)
                         for name in NX18MiiPaths.allModelFiles {
-                            let dst = targetModelRoot.appendingPathComponent(name)
+                            let dst = stage.appendingPathComponent(name)
                             try? fm.removeItem(at: dst)
                             try fm.copyItem(at: cand.appendingPathComponent(name), to: dst)
                         }
+                        try Self.atomicSwapModelDirectory(from: stage, to: targetModelRoot)
                         return
                     }
                 }
@@ -754,7 +779,7 @@ public final class NX18MiiStore {
             #if os(iOS)
             var errBuf = [CChar](repeating: 0, count: 512)
             let rc: Int32 = sourceURL.path.withCString { srcPtr in
-                targetModelRoot.path.withCString { outPtr in
+                stage.path.withCString { outPtr in
                     if let kp = prodKeysURL?.path {
                         return kp.withCString { keyPtr in
                             nx18_extract_mii_model(srcPtr, keyPtr, outPtr, &errBuf, errBuf.count)
@@ -776,7 +801,7 @@ public final class NX18MiiStore {
             }
             let proc = Process()
             proc.executableURL = fastBin
-            var args = ["extract-mii-model", "--source", sourceURL.path, "--out-dir", targetModelRoot.path]
+            var args = ["extract-mii-model", "--source", sourceURL.path, "--out-dir", stage.path]
             if let kp = prodKeysURL?.path, fm.fileExists(atPath: kp) {
                 args.append(contentsOf: ["--keys", kp])
             }
@@ -793,9 +818,10 @@ public final class NX18MiiStore {
             }
             #endif
 
-            guard Self.validateMiiModelDirectory(targetModelRoot) else {
+            guard Self.validateMiiModelDirectory(stage) else {
                 throw NX18MiiError.invalidMiiModelDirectory("Extracted files failed validation.")
             }
+            try Self.atomicSwapModelDirectory(from: stage, to: targetModelRoot)
         }.value
 
         NX18MiiModel3D.invalidateCachedDefaultModel()
@@ -824,4 +850,52 @@ public final class NX18MiiStore {
         return nil
     }
     #endif
+}
+
+private actor NX18MiiLedgerICloudPusher {
+    static let shared = NX18MiiLedgerICloudPusher()
+
+    private struct PendingJob {
+        let folder: URL
+        let ledger: NX18MiiDatabaseLedger
+        let charDBData: Data
+    }
+
+    private var pending: [String: PendingJob] = [:]
+    private var isDraining = false
+
+    func enqueue(folder: URL, ledger: NX18MiiDatabaseLedger, charDBData: Data) {
+        let key = folder.standardizedFileURL.path
+        pending[key] = PendingJob(folder: folder, ledger: ledger, charDBData: charDBData)
+        guard !isDraining else { return }
+        isDraining = true
+        Task.detached(priority: .utility) {
+            await self.drain()
+        }
+    }
+
+    func writeNow(folder: URL, ledger: NX18MiiDatabaseLedger, charDBData: Data) {
+        let key = folder.standardizedFileURL.path
+        pending.removeValue(forKey: key)
+        NX18MiiStore.writeLedgerAndCharInfoDBToICloud(folder: folder, ledger: ledger, charDBData: charDBData)
+    }
+
+    private func nextJob() -> PendingJob? {
+        guard let (key, job) = pending.first else {
+            isDraining = false
+            return nil
+        }
+        pending.removeValue(forKey: key)
+        return job
+    }
+
+    private func drain() async {
+        while let job = nextJob() {
+            NX18MiiStore.writeLedgerAndCharInfoDBToICloud(
+                folder: job.folder,
+                ledger: job.ledger,
+                charDBData: job.charDBData
+            )
+        }
+    }
 }

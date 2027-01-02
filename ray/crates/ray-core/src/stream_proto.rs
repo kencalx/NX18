@@ -452,6 +452,7 @@ impl StreamAead {
     }
 }
 
+#[cfg(test)]
 pub fn pack_packet(
     key: &[u8; 32],
     dir_salt: u32,
@@ -470,6 +471,7 @@ pub fn pack_packet(
     Some(out)
 }
 
+#[cfg(test)]
 pub fn unpack_packet(
     key: &[u8; 32],
     dir_salt: u32,
@@ -533,7 +535,7 @@ pub fn decode_video_frag(buf: &[u8], hdr_flags: u16) -> Option<VideoFrag> {
     let frag_count = u16::from_le_bytes(buf[6..8].try_into().ok()?);
     let pts_us = u32::from_le_bytes(buf[8..12].try_into().ok()?);
     let data_len = u16::from_le_bytes(buf[12..14].try_into().ok()?) as usize;
-    if 14 + data_len != buf.len() {
+    if frag_count == 0 || frag_idx >= frag_count || 14 + data_len != buf.len() {
         return None;
     }
     Some(VideoFrag {
@@ -555,7 +557,7 @@ pub fn decode_video_fec(buf: &[u8]) -> Option<VideoFec> {
     let group_count = u16::from_le_bytes(buf[6..8].try_into().ok()?);
     let len_xor = u16::from_le_bytes(buf[8..10].try_into().ok()?);
     let parity_len = u16::from_le_bytes(buf[10..12].try_into().ok()?) as usize;
-    if 12 + parity_len != buf.len() {
+    if group_count < 2 || 12 + parity_len != buf.len() {
         return None;
     }
     Some(VideoFec {
@@ -599,6 +601,7 @@ pub fn decode_video_fec_rs(buf: &[u8]) -> Option<VideoFecRs> {
     })
 }
 
+#[cfg(test)]
 pub fn encode_video_fec_rs(f: &VideoFecRs) -> Option<Vec<u8>> {
     if (f.group_count as usize) < 2
         || (f.group_count as usize) > RS_MAX_DATA
@@ -857,6 +860,7 @@ impl FrameAssembler {
     }
 
     pub fn mark_need_keyframe(&mut self) {
+        self.pending.clear();
         self.awaiting_keyframe = true;
     }
 
@@ -947,7 +951,7 @@ impl FrameAssembler {
     }
 
     pub fn push_fec(&mut self, fec: VideoFec) -> (Vec<AssembledFrame>, bool) {
-        if fec.group_count == 0 {
+        if fec.group_count < 2 {
             return (Vec::new(), false);
         }
         let Some(pf) = self.pending.get_mut(&fec.frame_id) else {
@@ -1378,6 +1382,7 @@ fn gf256_invert_matrix(mat: &mut [u8], n: usize) -> bool {
 }
 
 /// Encodes `parity_count` systematic Cauchy GF(256) parity shards matching `dm_stream_proto.h`.
+#[cfg(test)]
 pub fn fec_rs_encode(frags: &[&[u8]], parity_count: usize) -> Option<(Vec<Vec<u8>>, u16)> {
     if frags.len() < 2 || frags.len() > RS_MAX_DATA || parity_count < 1 || parity_count > RS_MAX_PARITY {
         return None;
@@ -1482,6 +1487,7 @@ fn build_payload(pf: &PendingFrame) -> Vec<u8> {
 }
 
 /// Encodes a single-packet XOR parity block (used in tests and verification).
+#[cfg(test)]
 pub fn fec_xor_encode(frags: &[&[u8]]) -> (Vec<u8>, u16) {
     let mut max_len = 0usize;
     let mut len_xor = 0u16;
@@ -1751,5 +1757,72 @@ mod roi_fec_tests {
                 "unexpected flag bits set for {ce}/{rx}"
             );
         }
+    }
+
+    #[test]
+    fn decode_validation_and_mark_need_keyframe_clears_pending() {
+        // decode_video_frag rejects frag_count == 0 and frag_idx >= frag_count
+        let build_frag = |frag_idx: u16, frag_count: u16| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&1u32.to_le_bytes()); // frame_id
+            b.extend_from_slice(&frag_idx.to_le_bytes());
+            b.extend_from_slice(&frag_count.to_le_bytes());
+            b.extend_from_slice(&1000u32.to_le_bytes()); // pts_us
+            b.extend_from_slice(&2u16.to_le_bytes()); // data_len
+            b.extend_from_slice(&[0xAA, 0xBB]);
+            b
+        };
+        assert!(decode_video_frag(&build_frag(0, 0), FLAG_KEYFRAME).is_none());
+        assert!(decode_video_frag(&build_frag(2, 2), FLAG_KEYFRAME).is_none());
+        assert!(decode_video_frag(&build_frag(3, 2), FLAG_KEYFRAME).is_none());
+        assert!(decode_video_frag(&build_frag(1, 2), FLAG_KEYFRAME).is_some());
+
+        // decode_video_fec rejects group_count < 2
+        let build_fec = |group_count: u16| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&1u32.to_le_bytes()); // frame_id
+            b.extend_from_slice(&0u16.to_le_bytes()); // group_start
+            b.extend_from_slice(&group_count.to_le_bytes());
+            b.extend_from_slice(&2u16.to_le_bytes()); // len_xor
+            b.extend_from_slice(&2u16.to_le_bytes()); // parity_len
+            b.extend_from_slice(&[0x11, 0x22]);
+            b
+        };
+        assert!(decode_video_fec(&build_fec(0)).is_none());
+        assert!(decode_video_fec(&build_fec(1)).is_none());
+        assert!(decode_video_fec(&build_fec(2)).is_some());
+
+        // push_fec rejects group_count < 2
+        let mut asm = FrameAssembler::new();
+        let (r0, _) = asm.push_frag(VideoFrag {
+            frame_id: 1,
+            frag_idx: 0,
+            frag_count: 2,
+            pts_us: 100,
+            is_keyframe: true,
+            data: vec![1, 2, 3, 4],
+        });
+        assert!(r0.is_empty());
+        let (rf, _) = asm.push_fec(VideoFec {
+            frame_id: 1,
+            group_start: 0,
+            group_count: 1,
+            len_xor: 4,
+            parity: vec![1, 2, 3, 4],
+        });
+        assert!(rf.is_empty());
+
+        // mark_need_keyframe clears pending partial frames so stale frag 0 cannot combine after reconnect
+        asm.mark_need_keyframe();
+        assert!(asm.is_awaiting_keyframe());
+        let (r1, _) = asm.push_frag(VideoFrag {
+            frame_id: 1,
+            frag_idx: 1,
+            frag_count: 2,
+            pts_us: 100,
+            is_keyframe: true,
+            data: vec![5, 6, 7, 8],
+        });
+        assert!(r1.is_empty(), "stale partial frame must be cleared by mark_need_keyframe");
     }
 }

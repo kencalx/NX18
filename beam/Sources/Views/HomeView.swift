@@ -461,7 +461,7 @@ struct HomeView: View {
         if !g.isVirtualCart && g.canConvertToVirtualCart && vcJob?.isActive != true {
             s.append(.badge("Convert to .NX to play", "opticaldiscdrive", false, .convertToNX))
         } else if g.isVirtualCart && library.macApp(g.id) == nil && vcJob?.isActive != true {
-            s.append(.badge("Load on This Mac", "macbook.and.arrow.down", false, .loadOnMac))
+            s.append(.badge("Load on This Mac", "laptopcomputer.and.arrow.down", false, .loadOnMac))
         }
         if let e = library.expiryBadge(g.id, now: clock) {
             s.append(.badge(e.text, e.expired ? "exclamationmark.circle.fill" : "clock", e.expired, .renewAll))

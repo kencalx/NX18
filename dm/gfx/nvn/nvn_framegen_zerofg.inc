@@ -31,6 +31,7 @@ static id<MTLComputePipelineState> g_zfg_ps_down, g_zfg_ps_down_b, g_zfg_ps_cam;
 static id<MTLComputePipelineState> g_zfg_ps_patch[2], g_zfg_ps_dense[2], g_zfg_ps_fine[2];
 static id<MTLComputePipelineState> g_zfg_ps_cut, g_zfg_ps_fill, g_zfg_ps_vote, g_zfg_ps_ends;
 static id<MTLComputePipelineState> g_zfg_ps_final, g_zfg_ps_final_all3, g_zfg_ps_clist, g_zfg_ps_clean;
+static id<MTLComputePipelineState> g_zfg_ps_clist_wide, g_zfg_ps_clean_wide;
 static id<MTL4ArgumentTable> g_zfg_at;
 static id<MTLSamplerState> g_zfg_samp;
 
@@ -39,7 +40,7 @@ static MTLPixelFormat g_zfg_src_pf;
 static uint32_t g_zfg_alloc_pics;
 static zfg_level_t g_zfg_levels[ZFG_MAX_LEVELS];
 
-static id<MTLBuffer> g_zfg_flow_buf, g_zfg_patch_buf, g_zfg_clean_buf, g_zfg_rule_buf, g_zfg_dummy_buf;
+static id<MTLBuffer> g_zfg_flow_buf, g_zfg_patch_buf, g_zfg_clean_buf, g_zfg_cut_stat, g_zfg_rule_buf, g_zfg_dummy_buf;
 static id<MTLBuffer> g_zfg_push[FG_OUT_RING];
 static id<MTLTexture> g_zfg_pyr_a[ZFG_MAX_LEVELS], g_zfg_pyr_b[ZFG_MAX_LEVELS];
 static id<MTLTexture> g_zfg_flow_img[2], g_zfg_fill_img[2], g_zfg_middle_img[3];
@@ -124,6 +125,8 @@ static int fg_zfg_init(void) {
     g_zfg_ps_final_all3= fg_zfg_make_pso(comp, lib, @"zfg_final_all_r",  1, 3, 1, fin_opts, t_all3, 3, &e);
     g_zfg_ps_clist     = fg_zfg_make_pso(comp, lib, @"zfg_clist_r",      0, 0, 1, 0,        NULL, 0, &e);
     g_zfg_ps_clean     = fg_zfg_make_pso(comp, lib, @"zfg_clean_r",      0, 0, 1, 1,        NULL, 0, &e);
+    g_zfg_ps_clist_wide= fg_zfg_make_pso(comp, lib, @"zfg_clist_r",      0, 0, 1, 4,        NULL, 0, &e);
+    g_zfg_ps_clean_wide= fg_zfg_make_pso(comp, lib, @"zfg_clean_r",      0, 0, 1, 1 | 4,    NULL, 0, &e);
 
     MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
     ad.maxBufferBindCount = 5;
@@ -147,20 +150,44 @@ static int fg_zfg_init(void) {
         !g_zfg_ps_fine[0] || !g_zfg_ps_fine[1] || !g_zfg_ps_cut || !g_zfg_ps_fill ||
         !g_zfg_ps_vote || !g_zfg_ps_ends || !g_zfg_ps_final || !g_zfg_ps_final_all3 ||
         !g_zfg_ps_clist || !g_zfg_ps_clean || !g_zfg_at || !g_zfg_samp) {
-        g_zfg_init_state = 2;
-        MLOG("[RED] frame generation (ZeroFG): pipeline init failed: %s", e ? e.localizedDescription.UTF8String : "missing PSO");
-        return 0;
+        goto fail;
+    }
+    if (g_zfg_ps_clean.maxTotalThreadsPerThreadgroup < 256 ||
+        g_zfg_ps_fine[0].threadExecutionWidth != 32 || g_zfg_ps_fine[1].threadExecutionWidth != 32) {
+        goto fail;
+    }
+    {
+        id<MTLComputePipelineState> req64[] = {
+            g_zfg_ps_down, g_zfg_ps_down_b, g_zfg_ps_cam,
+            g_zfg_ps_patch[0], g_zfg_ps_patch[1], g_zfg_ps_dense[0], g_zfg_ps_dense[1],
+            g_zfg_ps_fine[0], g_zfg_ps_fine[1], g_zfg_ps_cut, g_zfg_ps_fill,
+            g_zfg_ps_vote, g_zfg_ps_ends, g_zfg_ps_final, g_zfg_ps_final_all3,
+            g_zfg_ps_clist
+        };
+        for (size_t i = 0; i < sizeof(req64) / sizeof(req64[0]); i++) {
+            if (req64[i].maxTotalThreadsPerThreadgroup < 64) goto fail;
+        }
+    }
+    if (!g_zfg_ps_clist_wide || !g_zfg_ps_clean_wide ||
+        g_zfg_ps_clist_wide.maxTotalThreadsPerThreadgroup < 64 ||
+        g_zfg_ps_clean_wide.maxTotalThreadsPerThreadgroup < 256) {
+        g_zfg_ps_clist_wide = nil;
+        g_zfg_ps_clean_wide = nil;
     }
     g_zfg_init_state = 1;
     MLOG("frame generation (ZeroFG 1.4): Metal 4.1 Apple-32 SIMD pipelines initialized (x2 + x4 Multi C.O.M.B.O.)");
     return 1;
+fail:
+    g_zfg_init_state = 2;
+    MLOG("[RED] frame generation (ZeroFG): pipeline init failed: %s", e ? e.localizedDescription.UTF8String : "PSO missing or threadgroup/SIMD constraints violated");
+    return 0;
 }
 
 static void fg_zfg_release_working(int64_t *bytes_out) {
     int64_t b = 0;
-    id<MTLBuffer> bufs[5] = {g_zfg_flow_buf, g_zfg_patch_buf, g_zfg_clean_buf, g_zfg_rule_buf, g_zfg_dummy_buf};
-    for (int i = 0; i < 5; i++) if (bufs[i]) { b += (int64_t)bufs[i].allocatedSize; res_remove(bufs[i]); }
-    g_zfg_flow_buf = g_zfg_patch_buf = g_zfg_clean_buf = g_zfg_rule_buf = g_zfg_dummy_buf = nil;
+    id<MTLBuffer> bufs[6] = {g_zfg_flow_buf, g_zfg_patch_buf, g_zfg_clean_buf, g_zfg_cut_stat, g_zfg_rule_buf, g_zfg_dummy_buf};
+    for (int i = 0; i < 6; i++) if (bufs[i]) { b += (int64_t)bufs[i].allocatedSize; res_remove(bufs[i]); }
+    g_zfg_flow_buf = g_zfg_patch_buf = g_zfg_clean_buf = g_zfg_cut_stat = g_zfg_rule_buf = g_zfg_dummy_buf = nil;
     for (int i = 0; i < FG_OUT_RING; i++) {
         if (g_zfg_push[i]) { b += (int64_t)g_zfg_push[i].allocatedSize; res_remove(g_zfg_push[i]); g_zfg_push[i] = nil; }
     }
@@ -196,15 +223,17 @@ static int fg_zfg_link_held(void) {
 
 static int fg_zfg_ensure_res(NSUInteger w, NSUInteger h, MTLPixelFormat src_pf, uint32_t pictures, int ai) {
     if (w < 64 || h < 64 || pictures < 1 || pictures > 3) return 0;
+    if ((w > 4080 || h > 4080) && (!g_zfg_ps_clist_wide || !g_zfg_ps_clean_wide)) return 0;
     MTLPixelFormat lin_pf = pf_srgb_linear(src_pf);
     int out_is_srgb = lin_pf != MTLPixelFormatInvalid;
     MTLPixelFormat rw_pf = out_is_srgb ? lin_pf : src_pf;
     int is_hdr = (present_src_hdr_kind(src_pf) > 0) || (src_pf == MTLPixelFormatRGBA16Float);
     MTLPixelFormat mid_pf = is_hdr ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGB10A2Unorm;
 
-    if (g_zfg_W != (uint32_t)w || g_zfg_H != (uint32_t)h || g_zfg_src_pf != src_pf || g_zfg_alloc_pics < pictures) {
+    int shrink_pics = (g_zfg_alloc_pics > pictures && !fg_gen_in_flight(0));
+    if (g_zfg_W != (uint32_t)w || g_zfg_H != (uint32_t)h || g_zfg_src_pf != src_pf || g_zfg_alloc_pics < pictures || shrink_pics) {
         // Wait for any in-flight early/pres CB before reallocating working resources on resize/mode switch
-        (void)fg_gen_in_flight(100000000ull);
+        if (fg_gen_in_flight(100000000ull)) return 0;
         fg_zfg_release_working(NULL);
         g_zfg_W = (uint32_t)w;
         g_zfg_H = (uint32_t)h;
@@ -246,15 +275,18 @@ static int fg_zfg_ensure_res(NSUInteger w, NSUInteger h, MTLPixelFormat src_pf, 
         g_zfg_flow_buf = [g_dev newBufferWithLength:(NSUInteger)(g_zfg_flow_vectors + F.w * F.h) * 8ul options:MTLResourceStorageModePrivate];
         g_zfg_patch_buf = [g_dev newBufferWithLength:(NSUInteger)g_zfg_max_patches * 32ul options:MTLResourceStorageModePrivate];
         g_zfg_clean_buf = [g_dev newBufferWithLength:(NSUInteger)zfg_picture_bytes(g_zfg_W, g_zfg_H) * 3ul options:MTLResourceStorageModeShared];
+        g_zfg_cut_stat = [g_dev newBufferWithLength:(NSUInteger)FG_OUT_RING * 16ul options:MTLResourceStorageModeShared];
         g_zfg_rule_buf = [g_dev newBufferWithLength:(NSUInteger)F.w * F.h * 4ul options:MTLResourceStorageModePrivate];
         g_zfg_dummy_buf = [g_dev newBufferWithLength:256 options:MTLResourceStorageModePrivate];
-        if (!g_zfg_flow_buf || !g_zfg_patch_buf || !g_zfg_clean_buf || !g_zfg_rule_buf || !g_zfg_dummy_buf) {
+        if (!g_zfg_flow_buf || !g_zfg_patch_buf || !g_zfg_clean_buf || !g_zfg_cut_stat || !g_zfg_rule_buf || !g_zfg_dummy_buf) {
             fg_zfg_release_working(NULL);
             return 0;
         }
+        memset(g_zfg_cut_stat.contents, 0, (size_t)FG_OUT_RING * 16u);
         g_zfg_flow_buf.label = @"zfg flow"; res_add(g_zfg_flow_buf);
         g_zfg_patch_buf.label = @"zfg patch"; res_add(g_zfg_patch_buf);
         g_zfg_clean_buf.label = @"zfg clean"; res_add(g_zfg_clean_buf);
+        g_zfg_cut_stat.label = @"zfg cut stat"; res_add(g_zfg_cut_stat);
         g_zfg_rule_buf.label = @"zfg rules"; res_add(g_zfg_rule_buf);
         g_zfg_dummy_buf.label = @"zfg dummy"; res_add(g_zfg_dummy_buf);
 
@@ -307,6 +339,11 @@ static int fg_zfg_ensure_res(NSUInteger w, NSUInteger h, MTLPixelFormat src_pf, 
 
 static inline uint64_t fg_zfg_push_write(int ai, uint32_t *off, const zfg_push_t *p) {
     uint32_t cur = *off;
+    if (cur + 64u > ZFG_PUSH_CAP) {
+        static int once;
+        if (!once++) MLOG("[RED] frame generation (ZeroFG): push buffer overflow (%u > %u)", cur + 64u, (unsigned)ZFG_PUSH_CAP);
+        return g_zfg_push[ai].gpuAddress;
+    }
     memcpy((uint8_t *)g_zfg_push[ai].contents + cur, p, sizeof(*p));
     *off = cur + 64u;
     return g_zfg_push[ai].gpuAddress + cur;
@@ -579,8 +616,9 @@ static void fg_zfg_encode_m4(id<MTL4ComputeCommandEncoder> ce, MTLResourceID rea
 
     // Stage 8: Clean S.C.O.U.T. 2.0 Tile List + Indirect Disocclusion Cleanup
     {
+        int use_wide = (g_zfg_W > 4080u || g_zfg_H > 4080u);
         zfg_push_t tiles = {{(int32_t)g_zfg_W, (int32_t)g_zfg_H, (int32_t)(pic_bytes / 4u), 0}, {0,0,0,0}, {0,0,0,0}, {0.30f, 0, 0, 0}};
-        [ce setComputePipelineState:g_zfg_ps_clist];
+        [ce setComputePipelineState:(use_wide ? g_zfg_ps_clist_wide : g_zfg_ps_clist)];
         [at setAddress:fg_zfg_push_write(ai, &poff, &tiles) atIndex:0];
         [at setAddress:clean_gpu atIndex:1];
         [ce dispatchThreadgroups:MTLSizeMake(zfg_groups_u(zfg_groups_u(g_zfg_W, 16u), 8u), zfg_groups_u(zfg_groups_u(g_zfg_H, 16u), 8u), pictures)
@@ -590,7 +628,7 @@ static void fg_zfg_encode_m4(id<MTL4ComputeCommandEncoder> ce, MTLResourceID rea
         zfg_push_t clean = {{(int32_t)g_zfg_W, (int32_t)g_zfg_H, 1, 0},
                             {(int32_t)(1u << g_zfg_finest), 500, (int32_t)F.w, (int32_t)F.h},
                             {zfg_hud_blend_word(g_zfg_W, g_zfg_H), 0, 0, 0}, {0.30f, 0.70f, 0, 0}};
-        [ce setComputePipelineState:g_zfg_ps_clean];
+        [ce setComputePipelineState:(use_wide ? g_zfg_ps_clean_wide : g_zfg_ps_clean)];
         for (uint32_t k = 0; k < pictures; k++) {
             float ph = (pictures == 1u) ? 0.5f : (float)(k + 1u) / (float)(pictures + 1u);
             clean.b[1] = (int32_t)lroundf(1000.0f * ph);
@@ -653,6 +691,7 @@ static void fg_present_zfg_cached_slot(int slot, id<MTLTexture> win_src, int par
     int kind = (partial || scale_in)
         ? fg_present_direct_crop_m4_ex(pres_cb, win_src, out_tex, dr.texture, r, g_fg_uv[ai], &ah_gain)
         : present_encode_m4_ex(pres_cb, out_tex, dr.texture, fg_pres_crop, g_fg_uv[ai], &g_fx_present, &g_aa_present, &ah_gain, &ah_seq, nil, nil, NULL);
+    int fg_pfx_ran = t_postfx_ran_last;
     g_present_reuse_gain = 0;
     [pres_cb endCommandBuffer];
     if (!kind || gpu_gone()) {
@@ -678,7 +717,12 @@ static void fg_present_zfg_cached_slot(int slot, id<MTLTexture> win_src, int par
         pthread_mutex_unlock(&g_pq_mu);
         fb_out();
     }];
-    pthread_mutex_lock(&g_pq_mu); g_pq_inflight++; pthread_mutex_unlock(&g_pq_mu);
+    pthread_mutex_lock(&g_pq_mu);
+    g_pq_inflight++;
+    if (kind & PRESENT_AA) { g_fg_aa_ai = ai; g_fg_aa_seq = seq; }
+    if ((kind & ~PRESENT_AA) == PRESENT_METALFX) { g_fg_fx_ai = ai; g_fg_fx_seq = seq; }
+    if (fg_pfx_ran) { g_fg_pfx_ai = ai; g_fg_pfx_seq = seq; }
+    pthread_mutex_unlock(&g_pq_mu);
     if (gpu_gone()) {
         if (ah_seq) autohdr_neural_note_done(ah_seq);
         gpu_gone_skip();
@@ -748,7 +792,7 @@ static int fg_present_gen_zfg_(const pq_item *it, uint64_t ticket, id<CAMetalDra
         NSUInteger k[9] = {src_t->pf, fg_w, fg_h, 0, 0, fg_w, fg_h, (NSUInteger)pictures, 99};
         in.key_changed = g_fg_last_key[0] && memcmp(k, g_fg_last_key, sizeof k) != 0;
         memcpy(g_fg_last_key, k, sizeof k);
-        in.ready = fg_zfg_init();
+        in.ready = fg_zfg_init() && !((fg_w > 4080 || fg_h > 4080) && (!g_zfg_ps_clist_wide || !g_zfg_ps_clean_wide));
         in.failed = (g_zfg_init_state == 2);
     }
 
@@ -768,6 +812,8 @@ static int fg_present_gen_zfg_(const pq_item *it, uint64_t ticket, id<CAMetalDra
             if (!g_fg_alloc[ai]) {
                 g_fg_alloc[ai] = [g_dev newCommandAllocator];
                 g_fg_cb[ai] = [g_dev newCommandBuffer];
+            }
+            if (!g_fg_uv[ai]) {
                 g_fg_uv[ai] = [g_dev newBufferWithLength:sizeof(float) * PRESENT_UV_FLOATS options:MTLResourceStorageModeShared];
                 if (g_fg_uv[ai]) res_add(g_fg_uv[ai]);
             }
@@ -804,7 +850,7 @@ static int fg_present_gen_zfg_(const pq_item *it, uint64_t ticket, id<CAMetalDra
                             g_fg_ds_ca0.loadAction = MTLLoadActionDontCare;
                             g_fg_ds_ca0.storeAction = MTLStoreActionStore;
                         }
-                        if (!g_fg_in || g_fg_in_tag.w != fg_w || g_fg_in_tag.h != fg_h || g_fg_in_tag.pf != src_pf) {
+                        if (!g_fg_in || g_fg_in_tag.w != fg_w || g_fg_in_tag.h != fg_h || g_fg_in_tag.pf != src_pf || !(g_fg_in_tag.usage & MTLTextureUsageRenderTarget)) {
                             if (g_fg_in) defer_obj_release(g_fg_in);
                             MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src_pf width:fg_w height:fg_h mipmapped:NO];
                             d.storageMode = MTLStorageModePrivate;
@@ -812,7 +858,11 @@ static int fg_present_gen_zfg_(const pq_item *it, uint64_t ticket, id<CAMetalDra
                             g_fg_in = [g_dev newTextureWithDescriptor:d];
                             if (g_fg_in) { g_fg_in.label = @"zfg ds in"; res_add(g_fg_in); res_commit(); g_fg_in_tag = (fg_owned_tag_t){.w=(uint32_t)fg_w,.h=(uint32_t)fg_h,.pf=src_pf,.raw_pf=src_pf,.usage=g_fg_in.usage,.rid=g_fg_in.gpuResourceID}; }
                         }
-                        if (g_fg_in) {
+                        if (!g_fg_in) {
+                            [ecb endCommandBuffer];
+                            return 0;
+                        }
+                        {
                             g_fg_ds_ca0.texture = g_fg_in;
                             id<MTL4RenderCommandEncoder> dre = [ecb renderCommandEncoderWithDescriptor:g_fg_ds_rp];
                             g_fg_ds_ca0.texture = nil;
@@ -888,6 +938,8 @@ static int fg_present_gen_zfg_(const pq_item *it, uint64_t ticket, id<CAMetalDra
     uint64_t fg_tseq0 = t_res_add_seq;
     if (!g_fg_alloc[ai]) {
         g_fg_alloc[ai] = [g_dev newCommandAllocator]; g_fg_cb[ai] = [g_dev newCommandBuffer];
+    }
+    if (!g_fg_uv[ai]) {
         g_fg_uv[ai] = [g_dev newBufferWithLength:sizeof(float) * PRESENT_UV_FLOATS options:MTLResourceStorageModeShared];
         if (g_fg_uv[ai]) res_add(g_fg_uv[ai]);
     }
@@ -904,7 +956,8 @@ static int fg_present_gen_zfg_(const pq_item *it, uint64_t ticket, id<CAMetalDra
     MTLPixelFormat lin_pf = pf_srgb_linear(src_pf);
     int out_is_srgb = lin_pf != MTLPixelFormatInvalid;
     int partial = r[0] || r[1] || r[2] != src_w || r[3] != src_h;
-    int need_fg_in = partial || scale_in;
+    int srgb_copy_in = out_is_srgb && !(src.usage & MTLTextureUsagePixelFormatView);
+    int need_fg_in = partial || scale_in || srgb_copy_in;
     id<MTLRenderPipelineState> ds_pso = scale_in ? fg_ds_pso_for(src_pf) : nil;
     if (need_fg_in) {
         MTLTextureUsage in_use = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView | (scale_in ? MTLTextureUsageRenderTarget : 0);
@@ -945,12 +998,11 @@ static int fg_present_gen_zfg_(const pq_item *it, uint64_t ticket, id<CAMetalDra
     id<MTLTexture> col_lin_hold = nil;
     MTLResourceID realB_rid = col.gpuResourceID;
     if (out_is_srgb) {
-        if (col.usage & MTLTextureUsagePixelFormatView) {
-            realB_rid = fg_tvp_cached_view(ai, col, lin_pf);
-            if (!realB_rid._impl) {
-                col_lin_hold = [col newTextureViewWithPixelFormat:lin_pf];
-                if (col_lin_hold) { res_add(col_lin_hold); res_commit(); realB_rid = col_lin_hold.gpuResourceID; }
-            }
+        realB_rid = fg_tvp_cached_view(ai, col, lin_pf);
+        if (!realB_rid._impl) {
+            col_lin_hold = [col newTextureViewWithPixelFormat:lin_pf];
+            if (col_lin_hold) { res_add(col_lin_hold); res_commit(); realB_rid = col_lin_hold.gpuResourceID; }
+            else { realB_rid = present_raw_src(col).gpuResourceID; }
         }
     }
     MTLResourceID realA_rid = g_zfg_prev_col_lin.gpuResourceID;
@@ -993,16 +1045,17 @@ static int fg_present_gen_zfg_(const pq_item *it, uint64_t ticket, id<CAMetalDra
 
     id<MTL4ComputeCommandEncoder> ce = [early_cb computeCommandEncoder];
     [ce barrierAfterQueueStages:MTLStageAll beforeStages:(MTLStageBlit | MTLStageDispatch) visibilityOptions:resource_vis()];
-    if (partial && !scale_in) {
+    if ((partial || srgb_copy_in) && !scale_in) {
         [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(r[0], r[1], 0)
                  sourceSize:MTLSizeMake(r[2], r[3], 1)
                   toTexture:col destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
         [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
     }
     fg_zfg_encode_m4(ce, realA_rid, realB_rid, pictures, consecutive, ai);
-    // Copy current col -> g_zfg_prev_col for the next pair
+    // Copy current col -> g_zfg_prev_col for the next pair, and c_cut (offset 56) -> per-slot g_zfg_cut_stat
     [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
     [ce copyFromTexture:col toTexture:g_zfg_prev_col];
+    [ce copyFromBuffer:g_zfg_clean_buf sourceOffset:56 toBuffer:g_zfg_cut_stat destinationOffset:(NSUInteger)ai * 16ul size:4];
     [ce barrierAfterStages:(MTLStageBlit | MTLStageDispatch) beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
     [ce endEncoding];
     [early_cb endCommandBuffer];
@@ -1012,17 +1065,17 @@ static int fg_present_gen_zfg_(const pq_item *it, uint64_t ticket, id<CAMetalDra
     id<MTLTexture> keep_o0 = g_zfg_out[0], keep_o1 = pictures > 1 ? g_zfg_out[1] : nil, keep_o2 = pictures > 2 ? g_zfg_out[2] : nil;
     id<MTLTexture> keep_m0 = g_zfg_middle_img[0], keep_m1 = pictures > 1 ? g_zfg_middle_img[1] : nil, keep_m2 = pictures > 2 ? g_zfg_middle_img[2] : nil;
     id<MTLTexture> keep_f0 = g_zfg_flow_img[0], keep_f1 = g_zfg_flow_img[1], keep_fl0 = g_zfg_fill_img[0], keep_fl1 = g_zfg_fill_img[1];
-    id<MTLBuffer> keep_fb = g_zfg_flow_buf, keep_pb = g_zfg_patch_buf, keep_cb = g_zfg_clean_buf, keep_rb = g_zfg_rule_buf, keep_db = g_zfg_dummy_buf, keep_push = g_zfg_push[ai];
+    id<MTLBuffer> keep_fb = g_zfg_flow_buf, keep_pb = g_zfg_patch_buf, keep_cb = g_zfg_clean_buf, keep_cut = g_zfg_cut_stat, keep_rb = g_zfg_rule_buf, keep_db = g_zfg_dummy_buf, keep_push = g_zfg_push[ai];
     id<MTLBuffer> keep_duv = scale_in ? g_fg_ds_uv[ai] : nil;
     [early_op addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
         fb_in("zerofg early");
         (void)keep_src; (void)keep_col; (void)keep_prev; (void)keep_prev_lin;
         (void)keep_o0; (void)keep_o1; (void)keep_o2; (void)keep_m0; (void)keep_m1; (void)keep_m2;
         (void)keep_f0; (void)keep_f1; (void)keep_fl0; (void)keep_fl1;
-        (void)keep_fb; (void)keep_pb; (void)keep_rb; (void)keep_db; (void)keep_push; (void)keep_duv;
-        if (keep_col_lin) res_remove(keep_col_lin);
-        if (keep_cb) {
-            int32_t c_cut = ((const int32_t *)keep_cb.contents)[14];
+        (void)keep_fb; (void)keep_pb; (void)keep_cb; (void)keep_rb; (void)keep_db; (void)keep_push; (void)keep_duv;
+        if (keep_col_lin) { res_remove(keep_col_lin); res_commit_async(nil); }
+        if (keep_cut) {
+            int32_t c_cut = *(const int32_t *)((const uint8_t *)keep_cut.contents + (size_t)ai * 16u);
             if (c_cut != 0) atomic_fetch_add_explicit(&g_fg_me_cuts, 1, memory_order_relaxed);
         }
         gpu_busy_note(f.GPUStartTime, f.GPUEndTime);

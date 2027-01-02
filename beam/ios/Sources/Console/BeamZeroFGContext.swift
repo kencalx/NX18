@@ -1,5 +1,6 @@
-// ZeroFG 1.4 (ReallyZero, Apache-2.0) Metal 4.1 color-only x2 and x4 Multi C.O.M.B.O. frame generation
-// for NX 18 Beam iOS/iPadOS streaming. Works on both SDR (NV12 -> RGB10A2Unorm) and HDR10 (P010 -> RGBA16Float).
+// ZeroFG 1.4 (ReallyZero, Apache-2.0) color-only x2 and x4 Multi C.O.M.B.O. frame generation
+// for NX 18 Beam iOS/iPadOS streaming. Uses Metal 4.1 MSL compute shaders via portable Metal 3
+// MTLCommandBuffer/MTLComputeCommandEncoder APIs. Works on both SDR (NV12 -> RGB10A2Unorm) and HDR10 (P010 -> RGBA16Float).
 import CoreVideo
 import Foundation
 import Metal
@@ -31,7 +32,7 @@ final class BeamZeroFGContext {
         var matrixMode: Int32
         var fullRange: Int32
         var isHDR: Int32
-        var pad: Int32 = 0
+        var isP010: Int32
     }
 
     private struct Level {
@@ -109,6 +110,7 @@ final class BeamZeroFGContext {
 
     init?(device: MTLDevice, library: MTLLibrary? = nil) {
         self.device = device
+        guard device.readWriteTextureSupport == .tier2 else { return nil }
         guard let lib = library ?? device.makeDefaultLibrary() else { return nil }
 
         let sd = MTLSamplerDescriptor()
@@ -176,6 +178,15 @@ final class BeamZeroFGContext {
             return nil
         }
 
+        guard fine0.threadExecutionWidth == 32,
+              fine1.threadExecutionWidth == 32,
+              clean.maxTotalThreadsPerThreadgroup >= 256,
+              [down, downB, cam, patch0, patch1, dense0, dense1, fine0, fine1, cut, fill, vote, ends, final, finalAll3, clist, yuv].allSatisfy({
+                  $0.maxTotalThreadsPerThreadgroup >= 64
+              }) else {
+            return nil
+        }
+
         self.psDown = down
         self.psDownB = downB
         self.psCam = cam
@@ -205,6 +216,30 @@ final class BeamZeroFGContext {
         pyrValid = false
         realValid = false
         rulesDirty = true
+    }
+
+    func releaseResources() {
+        width = 0
+        height = 0
+        allocHDR = false
+        allocPics = 0
+        levels.removeAll()
+        finest = 1
+        flowVectors = 0
+        maxPatches = 1
+        flowBuf = nil
+        patchBuf = nil
+        cleanBuf = nil
+        ruleBuf = nil
+        dummyBuf = nil
+        pyrA.removeAll()
+        pyrB.removeAll()
+        flowImg.removeAll()
+        fillImg.removeAll()
+        middleImg.removeAll()
+        outImg.removeAll()
+        realTex.removeAll()
+        resetTemporal()
     }
 
     private static func groups(_ n: Int, _ g: Int) -> Int {
@@ -283,7 +318,7 @@ final class BeamZeroFGContext {
 
         guard let fBuf = device.makeBuffer(length: (Int(flowOff) + F.w * F.h) * 8, options: .storageModePrivate),
               let pBuf = device.makeBuffer(length: maxP * 32, options: .storageModePrivate),
-              let cBuf = device.makeBuffer(length: picBytes * 3, options: .storageModeShared),
+              let cBuf = device.makeBuffer(length: picBytes * 3, options: .storageModePrivate),
               let rBuf = device.makeBuffer(length: F.w * F.h * 4, options: .storageModePrivate),
               let dBuf = device.makeBuffer(length: 256, options: .storageModePrivate) else {
             return false
@@ -348,22 +383,23 @@ final class BeamZeroFGContext {
         return true
     }
 
-    private func convertYUV(
-        ce: MTLComputeCommandEncoder,
-        cache: CVMetalTextureCache,
-        pb: CVPixelBuffer,
-        dstRGB: MTLTexture,
-        isHDR10: Bool,
-        matrixMode: Int32,
-        fullRange: Int32,
-        retained: inout [CVMetalTexture]
-    ) -> Bool {
+    private struct PreparedYUV {
+        let yCV: CVMetalTexture
+        let uvCV: CVMetalTexture
+        let yTex: MTLTexture
+        let uvTex: MTLTexture
+        let width: Int
+        let height: Int
+        let isP010: Bool
+    }
+
+    private func prepareYUV(cache: CVMetalTextureCache, pb: CVPixelBuffer) -> PreparedYUV? {
         let fmt = CVPixelBufferGetPixelFormatType(pb)
         let isNV12 = fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
                      fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         let isP010 = fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
                      fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-        guard isNV12 || isP010 else { return false }
+        guard isNV12 || isP010 else { return nil }
 
         let vw = CVPixelBufferGetWidth(pb)
         let vh = CVPixelBufferGetHeight(pb)
@@ -380,27 +416,35 @@ final class BeamZeroFGContext {
               let yCV, let uvCV,
               let yTex = CVMetalTextureGetTexture(yCV),
               let uvTex = CVMetalTextureGetTexture(uvCV) else {
-            return false
+            return nil
         }
-        retained.append(yCV)
-        retained.append(uvCV)
+        return PreparedYUV(yCV: yCV, uvCV: uvCV, yTex: yTex, uvTex: uvTex, width: vw, height: vh, isP010: isP010)
+    }
 
+    private func encodeYUVToRGB(
+        ce: MTLComputeCommandEncoder,
+        src: PreparedYUV,
+        dstRGB: MTLTexture,
+        isHDR10: Bool,
+        matrixMode: Int32,
+        fullRange: Int32
+    ) {
         var params = BeamZfgYuvParams(
-            size: SIMD2<UInt32>(UInt32(vw), UInt32(vh)),
+            size: SIMD2<UInt32>(UInt32(src.width), UInt32(src.height)),
             matrixMode: matrixMode,
             fullRange: fullRange,
-            isHDR: isHDR10 ? 1 : 0
+            isHDR: isHDR10 ? 1 : 0,
+            isP010: src.isP010 ? 1 : 0
         )
         ce.setComputePipelineState(psYuvToRgb)
-        ce.setTexture(yTex, index: 0)
-        ce.setTexture(uvTex, index: 1)
+        ce.setTexture(src.yTex, index: 0)
+        ce.setTexture(src.uvTex, index: 1)
         ce.setTexture(dstRGB, index: 2)
         ce.setBytes(&params, length: MemoryLayout<BeamZfgYuvParams>.stride, index: 0)
         ce.dispatchThreadgroups(
-            MTLSize(width: Self.groups(vw, 8), height: Self.groups(vh, 8), depth: 1),
+            MTLSize(width: Self.groups(src.width, 8), height: Self.groups(src.height, 8), depth: 1),
             threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1)
         )
-        return true
     }
 
     func encodePair(
@@ -423,6 +467,15 @@ final class BeamZeroFGContext {
         }
 
         let reuseReal = consecutive && realValid
+        let prevPrepared: PreparedYUV?
+        if !reuseReal {
+            guard let p = prepareYUV(cache: cache, pb: prevPB) else { return nil }
+            prevPrepared = p
+        } else {
+            prevPrepared = nil
+        }
+        guard let currPrepared = prepareYUV(cache: cache, pb: currPB) else { return nil }
+
         let realA: MTLTexture
         let realB: MTLTexture
         let nextSlot: Int
@@ -440,41 +493,50 @@ final class BeamZeroFGContext {
         guard let cBuf = cleanBuf, let rBuf = ruleBuf else { return nil }
         let picBytes = Self.pictureBytes(w, h)
         let clrBytes = Self.hdrBytes + Self.tileFlagBytes(w, h)
-        if let blit = commandBuffer.makeBlitCommandEncoder() {
-            for k in 0..<pictures {
-                blit.fill(buffer: cBuf, range: (k * picBytes)..<(k * picBytes + clrBytes), value: 0)
-            }
-            if rulesDirty {
-                blit.fill(buffer: rBuf, range: 0..<rBuf.length, value: 0)
-                rulesDirty = false
-            }
-            blit.endEncoding()
-        } else {
-            return nil
+        let clearedRules = rulesDirty
+        guard let blit = commandBuffer.makeBlitCommandEncoder() else { return nil }
+        for k in 0..<pictures {
+            blit.fill(buffer: cBuf, range: (k * picBytes)..<(k * picBytes + clrBytes), value: 0)
         }
+        if clearedRules {
+            blit.fill(buffer: rBuf, range: 0..<rBuf.length, value: 0)
+        }
+        blit.endEncoding()
 
-        var retainedCV: [CVMetalTexture] = []
         guard let ce = commandBuffer.makeComputeCommandEncoder() else { return nil }
-        if !reuseReal {
-            guard convertYUV(
-                ce: ce, cache: cache, pb: prevPB, dstRGB: realA,
-                isHDR10: isHDR10, matrixMode: matrixMode, fullRange: fullRange, retained: &retainedCV
-            ) else {
-                ce.endEncoding()
-                return nil
-            }
+        var retainedCV: [CVMetalTexture] = []
+        if let prevPrepared {
+            encodeYUVToRGB(
+                ce: ce, src: prevPrepared, dstRGB: realA,
+                isHDR10: isHDR10, matrixMode: matrixMode, fullRange: fullRange
+            )
+            retainedCV.append(prevPrepared.yCV)
+            retainedCV.append(prevPrepared.uvCV)
         }
-        guard convertYUV(
-            ce: ce, cache: cache, pb: currPB, dstRGB: realB,
-            isHDR10: isHDR10, matrixMode: matrixMode, fullRange: fullRange, retained: &retainedCV
+        encodeYUVToRGB(
+            ce: ce, src: currPrepared, dstRGB: realB,
+            isHDR10: isHDR10, matrixMode: matrixMode, fullRange: fullRange
+        )
+        retainedCV.append(currPrepared.yCV)
+        retainedCV.append(currPrepared.uvCV)
+
+        guard let nextState = encodeStages(
+            ce: ce, realA: realA, realB: realB, pictures: pictures, consecutive: consecutive
         ) else {
             ce.endEncoding()
             return nil
         }
-
-        encodeStages(ce: ce, realA: realA, realB: realB, pictures: pictures, consecutive: consecutive)
         ce.endEncoding()
 
+        // Mutate temporal and dirty flags only after all blit + compute encoding succeeded.
+        if clearedRules {
+            rulesDirty = false
+        }
+        pyramidA = nextState.pyramidA
+        hudPair = nextState.hudPair
+        haveLast = true
+        repairedLast = true
+        pyrValid = true
         currRealSlot = nextSlot
         realValid = true
         return EncodedPair(
@@ -484,8 +546,8 @@ final class BeamZeroFGContext {
         )
     }
 
-    /// Direct RGB-texture entrypoint (used by unit tests and RGB frame sources).
-    func encodePairTextures(
+    /// Internal test-harness RGB-texture entrypoint (used by `dm/tools/tests/test_w70_zerofg_integration.py`).
+    internal func encodePairTextures(
         commandBuffer: MTLCommandBuffer,
         realA: MTLTexture,
         realB: MTLTexture,
@@ -503,20 +565,39 @@ final class BeamZeroFGContext {
 
         let picBytes = Self.pictureBytes(w, h)
         let clrBytes = Self.hdrBytes + Self.tileFlagBytes(w, h)
+        let clearedRules = rulesDirty
         guard let blit = commandBuffer.makeBlitCommandEncoder() else { return nil }
         for k in 0..<pictures {
             blit.fill(buffer: cBuf, range: (k * picBytes)..<(k * picBytes + clrBytes), value: 0)
         }
-        if rulesDirty {
+        if clearedRules {
             blit.fill(buffer: rBuf, range: 0..<rBuf.length, value: 0)
-            rulesDirty = false
         }
         blit.endEncoding()
 
         guard let ce = commandBuffer.makeComputeCommandEncoder() else { return nil }
-        encodeStages(ce: ce, realA: realA, realB: realB, pictures: pictures, consecutive: consecutive)
+        guard let nextState = encodeStages(
+            ce: ce, realA: realA, realB: realB, pictures: pictures, consecutive: consecutive
+        ) else {
+            ce.endEncoding()
+            return nil
+        }
         ce.endEncoding()
+
+        if clearedRules {
+            rulesDirty = false
+        }
+        pyramidA = nextState.pyramidA
+        hudPair = nextState.hudPair
+        haveLast = true
+        repairedLast = true
+        pyrValid = true
         return Array(outImg.prefix(pictures))
+    }
+
+    private struct EncodedStageState {
+        let pyramidA: Int
+        let hudPair: UInt32
     }
 
     private func encodeStages(
@@ -525,24 +606,20 @@ final class BeamZeroFGContext {
         realB: MTLTexture,
         pictures: Int,
         consecutive: Bool
-    ) {
+    ) -> EncodedStageState? {
         guard let fBuf = flowBuf,
               let pBuf = patchBuf,
               let cBuf = cleanBuf,
               let rBuf = ruleBuf,
               let dBuf = dummyBuf else {
-            return
+            return nil
         }
 
         let reuse = consecutive && pyrValid
-        if reuse {
-            pyramidA = 1 - pyramidA
-        } else {
-            pyramidA = 0
-        }
-        let bankA = pyramidA
-        let bankB = 1 - pyramidA
-        repairedLast = repairedLast && haveLast
+        let nextPyramidA = reuse ? (1 - pyramidA) : 0
+        let bankA = nextPyramidA
+        let bankB = 1 - nextPyramidA
+        let useRepairedLast = repairedLast && haveLast
 
         func bankTex(_ bank: Int, _ level: Int) -> MTLTexture {
             bank == 0 ? pyrA[level] : pyrB[level]
@@ -650,7 +727,7 @@ final class BeamZeroFGContext {
             var fine = ZfgPush(
                 a: SIMD4<Int32>(Int32(halfL.w), Int32(halfL.h), 0, 0),
                 b: SIMD4<Int32>(Int32(F.nx), Int32(F.ny), Int32(Self.groups(F.w, 4)), Int32(Self.groups(F.h, 4))),
-                c: SIMD4<Int32>(0, 0, repairedLast ? 1 : 0, 0)
+                c: SIMD4<Int32>(0, 0, useRepairedLast ? 1 : 0, 0)
             )
             let waves = Self.groups(F.w, 16) * Self.groups(F.h, 8)
             ce.setBytes(&fine, length: pushLen, index: 0)
@@ -697,7 +774,7 @@ final class BeamZeroFGContext {
 
             var rep = ZfgPush(
                 a: SIMD4<Int32>(Int32(F.w), Int32(F.h), Int32(1 << finest), 0),
-                c: SIMD4<Int32>(Int32(pyramidA), 0, repairedLast ? 1 : 0, hudWord)
+                c: SIMD4<Int32>(Int32(nextPyramidA), 0, useRepairedLast ? 1 : 0, hudWord)
             )
             ce.setComputePipelineState(psFill)
             ce.setBytes(&rep, length: pushLen, index: 0)
@@ -731,7 +808,7 @@ final class BeamZeroFGContext {
 
             var rep = ZfgPush(
                 a: SIMD4<Int32>(Int32(F.w), Int32(F.h), Int32(1 << finest), 0),
-                c: SIMD4<Int32>(Int32(pyramidA), 0, repairedLast ? 1 : 0, hudWord)
+                c: SIMD4<Int32>(Int32(nextPyramidA), 0, useRepairedLast ? 1 : 0, hudWord)
             )
             ce.setComputePipelineState(psVote)
             ce.setBytes(&rep, length: pushLen, index: 0)
@@ -766,7 +843,7 @@ final class BeamZeroFGContext {
         }
 
         // Stage 7: Final Synthesis (x2 single or x4 Multi C.O.M.B.O.)
-        hudPair &+= 1
+        let nextHudPair = hudPair &+ 1
         do {
             var fin = ZfgPush(
                 a: SIMD4<Int32>(
@@ -777,9 +854,9 @@ final class BeamZeroFGContext {
                 ),
                 b: SIMD4<Int32>(Int32(F.w), Int32(F.h), Int32(flowVectors), F.flow1),
                 c: SIMD4<Int32>(
-                    Int32(pyramidA) | (1 << 1),
+                    Int32(nextPyramidA) | (1 << 1),
                     20,
-                    Int32(bitPattern: (hudPair << 1) | 1),
+                    Int32(bitPattern: (nextHudPair << 1) | 1),
                     hudWord
                 ),
                 p: SIMD4<Float>(0.0, 35.0, 1.5 * Float(width) / 640.0, 1.0)
@@ -867,8 +944,6 @@ final class BeamZeroFGContext {
             }
         }
 
-        haveLast = true
-        repairedLast = true
-        pyrValid = true
+        return EncodedStageState(pyramidA: nextPyramidA, hudPair: nextHudPair)
     }
 }

@@ -184,6 +184,7 @@ struct ConsoleAlbumView: View {
                     systemImage: "line.3.horizontal.decrease.circle"
                 )
                 .font(IOSWidgetFont.font(12, weight: .semibold))
+                .lineLimit(1)
                 .foregroundStyle(IOSWidgetTheme.cyan)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
@@ -400,29 +401,37 @@ private struct AlbumCaptureDetailSheet: View {
 
                 if item.isVideo {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Trim Clip (\(String(format: "%.1fs", trimStart)) – \(String(format: "%.1fs", trimEnd)))")
-                            .font(IOSWidgetFont.font(13, weight: .bold))
-                        HStack {
-                            Text("Start").font(.caption)
-                            Slider(value: $trimStart, in: 0...max(0.5, trimEnd - 0.5))
-                        }
-                        HStack {
-                            Text("End").font(.caption)
-                            Slider(value: $trimEnd, in: min(durationSeconds, trimStart + 0.5)...max(durationSeconds, 1.0))
-                        }
-                        Button {
-                            Task { await exportTrimmedClip() }
-                        } label: {
-                            Label(isExporting ? "Trimming..." : "Export Trimmed MP4", systemImage: "scissors")
-                                .font(IOSWidgetFont.font(13.5, weight: .bold))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(IOSWidgetTheme.cyan)
-                        .disabled(isExporting)
+                        if durationSeconds > 1.0 {
+                            let startUpper = max(0.01, min(durationSeconds - 0.5, trimEnd - 0.5))
+                            let endLower = min(durationSeconds - 0.01, max(0.5, trimStart + 0.5))
+                            Text("Trim Clip (\(String(format: "%.1fs", trimStart)) – \(String(format: "%.1fs", trimEnd)))")
+                                .font(IOSWidgetFont.font(13, weight: .bold))
+                            HStack {
+                                Text("Start").font(.caption)
+                                Slider(value: $trimStart, in: 0...startUpper)
+                            }
+                            HStack {
+                                Text("End").font(.caption)
+                                Slider(value: $trimEnd, in: endLower...durationSeconds)
+                            }
+                            Button {
+                                Task { await exportTrimmedClip() }
+                            } label: {
+                                Label(isExporting ? "Trimming..." : "Export Trimmed MP4", systemImage: "scissors")
+                                    .font(IOSWidgetFont.font(13.5, weight: .bold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(IOSWidgetTheme.cyan)
+                            .disabled(isExporting)
 
-                        if let trimStatus {
-                            Text(trimStatus).font(.caption).foregroundStyle(.secondary)
+                            if let trimStatus {
+                                Text(trimStatus).font(.caption).foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Text("Clip is too short to trim (must be longer than 1.0s).")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
 
                         HStack(spacing: 10) {
@@ -488,6 +497,10 @@ private struct AlbumCaptureDetailSheet: View {
             .onDisappear {
                 player?.pause()
                 player = nil
+                if let tok = padToken {
+                    BeamConsoleGamepad.shared.popHandler(tok)
+                    padToken = nil
+                }
             }
             .task {
                 padToken = BeamConsoleGamepad.shared.pushHandler { action in
@@ -499,24 +512,20 @@ private struct AlbumCaptureDetailSheet: View {
                     case .confirm, .actionX:
                         showShare = true
                     case .actionY:
-                        if item.isVideo { Task { await exportTrimmedClip() } }
+                        if item.isVideo, durationSeconds > 1.0, !isExporting {
+                            Task { await exportTrimmedClip() }
+                        }
                     default:
                         break
                     }
                 }
                 if item.isVideo {
                     let asset = AVURLAsset(url: item.url)
-                    if let cm = try? await asset.load(.duration) {
-                        let secs = max(cm.seconds, 1.0)
-                        durationSeconds = secs
-                        trimEnd = secs
+                    if let cm = try? await asset.load(.duration), cm.seconds.isFinite, cm.seconds > 0 {
+                        durationSeconds = cm.seconds
+                        trimStart = 0.0
+                        trimEnd = cm.seconds
                     }
-                }
-            }
-            .onDisappear {
-                if let tok = padToken {
-                    BeamConsoleGamepad.shared.popHandler(tok)
-                    padToken = nil
                 }
             }
             .sheet(isPresented: $showShare) {
@@ -546,6 +555,7 @@ private struct AlbumCaptureDetailSheet: View {
     }
 
     private func exportTrimmedClip() async {
+        guard !isExporting, durationSeconds > 1.0 else { return }
         isExporting = true
         trimStatus = "Exporting trimmed clip..."
         defer { isExporting = false }

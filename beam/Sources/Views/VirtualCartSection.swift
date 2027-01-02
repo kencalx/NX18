@@ -508,7 +508,7 @@ private struct VirtualCartInspectorCard: View {
                         .frame(width: 230)
                         .disabled(isBusy)
 
-                        Button(hasMacApp ? "Reload on Mac" : "Load on This Mac", systemImage: "macbook.and.arrow.down") {
+                        Button(hasMacApp ? "Reload on Mac" : "Load on This Mac", systemImage: "laptopcomputer.and.arrow.down") {
                             manager.loadCartOnMac(
                                 gameID: game.id,
                                 library: library,

@@ -1,5 +1,5 @@
 // The game page's Album (Album.swift, AlbumGallery.swift): the game's screenshots and recordings as a console's Album shows them, in days, newest first, then the
-// player's own documents (My files). A capture opens in the Album's viewer (left and right, Share, Show in Finder, Trim, Move to Trash); a document in Quick Look.
+// player's own documents (My files). A capture opens in the Album's viewer (left and right, Share, Show in Finder, Trim, Delete); a document in Quick Look.
 // The folders are read when the page opens and when Beam comes back to the front: nothing watches them in between
 import QuickLook
 import QuickLookThumbnailing
@@ -15,6 +15,8 @@ struct AlbumSection: View {
     @State private var adding = false
     @State private var sending = false
     @State private var leftInNX18 = 0   // with the switch off: files in the NX 18 folder's Documents for this game that Beam did not put there (they stay, MyFilesPlace.swift)
+    @State private var docToDelete: AlbumItem?
+    @State private var docDeleteError: String?
 
     var body: some View {
         if let g = library.games.first(where: { $0.id == gameID }), let tid = g.identity?.titleId {
@@ -53,7 +55,7 @@ struct AlbumSection: View {
                             }
                         }
                         ForEach(installs) { r in
-                            Button("Send My Files to \(r.deviceName)", systemImage: "iphone.and.arrow.forward") { Task { sending = true; await library.sendMyFiles(g, to: r); sending = false } }.disabled(sending)
+                            Button("Send My Files to \(r.deviceName)", systemImage: "iphone.and.arrow.forward.inward") { Task { sending = true; await library.sendMyFiles(g, to: r); sending = false } }.disabled(sending)
                                 .help(inNX18 ? "Not needed when the game on \(r.deviceName) has the same NX 18 folder connected: it shows these already. This copies them into the game itself." : "Copies these into the game on \(r.deviceName), which shows them while you play.")
                         }
                     }
@@ -85,12 +87,7 @@ struct AlbumSection: View {
                     Self.installHeroVideo(from: item.url, titleID: tid, gameID: gameID, library: library, browser: b)
                 }
                 b.onSendToFriend = { item, friend in
-                    let kindLabel = item.kind == .recording ? "clip" : "screenshot"
-                    let notice = "Shared a \(gameTitle) \(kindLabel): \(item.url.lastPathComponent)"
-                    Task {
-                        await SocialManager.shared.sendMediaLinkOrClipNotice(to: friend.friendCode, text: notice)
-                        b.message = "Sent notice to \(friend.displayName)"
-                    }
+                    b.sendToFriend(item, gameName: gameTitle, friend: friend)
                 }
                 browser = b
                 await library.settleMyFiles(titleIDs: [tid])   // an NX 18 folder connected since the switch, or files still in iCloud then: brought where the switch says
@@ -101,6 +98,48 @@ struct AlbumSection: View {
             .onChange(of: library.myFilesSettled) { Task { await reload(library.myFilesFolder(g)) } }   // the switch moved them (Settings): read where they are now
             .onChange(of: mine) { Task { await reload(mine) } }
             .onChange(of: g.manualFile) { Task { await reload(mine) } }   // a manual added or removed: its copy leaves or joins the list
+            .confirmationDialog(
+                "Delete “\(docToDelete?.url.lastPathComponent ?? "this file")”?",
+                isPresented: Binding(get: { docToDelete != nil }, set: { if !$0 { docToDelete = nil } }),
+                presenting: docToDelete
+            ) { item in
+                Button("Delete", role: .destructive) {
+                    let url = item.url
+                    let libFolder = library.folder
+                    let into = library.myFilesNX18
+                    let titleID = tid.uppercased()
+                    let fileName = url.lastPathComponent
+                    docToDelete = nil
+                    Task {
+                        do {
+                            try await Task.detached(priority: .userInitiated) {
+                                try Album.deleteItem(at: url)
+                                if let into {
+                                    let k = MyFilesPlace.folderKey(into)
+                                    MyFilesPlace.changeLedger(library: libFolder, nx18: into) { l in
+                                        if let kept = l[k]?[titleID]?.filter({ $0 != fileName }) {
+                                            l[k]?[titleID] = kept
+                                        }
+                                    }
+                                }
+                            }.value
+                            docs.removeAll { $0.id == item.id }
+                        } catch {
+                            docDeleteError = error.localizedDescription
+                        }
+                    }
+                }
+            } message: { item in
+                Text(item.place == .nx18 ? "It will be deleted from your NX 18 folder across your devices. This cannot be undone." : "This file will be deleted. This cannot be undone.")
+            }
+            .alert(
+                "Could not delete file",
+                isPresented: Binding(get: { docDeleteError != nil }, set: { if !$0 { docDeleteError = nil } })
+            ) {
+                Button("OK", role: .cancel) { docDeleteError = nil }
+            } message: {
+                Text(docDeleteError ?? "")
+            }
         }
     }
 
@@ -182,14 +221,13 @@ struct AlbumSection: View {
         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
         ShareLink(item: item.url).disabled(item.downloading)
         Divider()
-        Button("Move to Trash", role: .destructive) {   // the Finder's own Move to Trash: put back from the Trash
-            try? FileManager.default.trashItem(at: item.url, resultingItemURL: nil)
-            docs.removeAll { $0.id == item.id }
+        Button("Delete…", role: .destructive) {
+            docToDelete = item
         }
     }
 }
 
-/// The viewer in a sheet on the game page, with the keys: left and right move, Return or Space plays or pauses, Escape goes back, Delete asks to move it to the Trash
+/// The viewer in a sheet on the game page, with the keys: left and right move, Return or Space plays or pauses, Escape goes back, Delete asks to delete it
 struct AlbumViewerSheet: View {
     let browser: AlbumBrowser
     @FocusState private var keys: Bool
@@ -219,7 +257,7 @@ private struct DocumentTile: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(0.06))
                 if let thumb { Image(nsImage: thumb).resizable().scaledToFill() }
-                else { Image(systemName: item.downloading ? "icloud.and.arrow.down" : "doc").font(.title).foregroundStyle(.secondary) }
+                else { Image(systemName: item.downloading ? "icloud.and.arrow.down" : "document").font(.title).foregroundStyle(.secondary) }
             }
             .frame(height: 96).frame(maxWidth: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))

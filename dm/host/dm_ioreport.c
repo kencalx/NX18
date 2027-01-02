@@ -28,10 +28,10 @@ typedef CFStringRef (*ior_str_fn)(CFDictionaryRef);
 typedef int64_t (*ior_simple_fn)(CFDictionaryRef, int);
 
 typedef void *(*hid_create_fn)(CFAllocatorRef);
-typedef int   (*hid_set_match_fn)(void *, CFDictionaryRef);
+typedef void  (*hid_set_match_fn)(void *, CFDictionaryRef);
 typedef CFArrayRef (*hid_copy_svcs_fn)(void *);
 typedef CFTypeRef (*hid_svc_prop_fn)(void *, CFStringRef);
-typedef void *(*hid_svc_event_fn)(void *, int64_t, int32_t, int64_t);
+typedef void *(*hid_svc_event_fn)(void *, int64_t, void *, int64_t);
 typedef double (*hid_ev_float_fn)(void *, int32_t);
 
 enum { DM_IOR_MAX_TEMP_SVCS = 32 };
@@ -139,23 +139,21 @@ static void ior_init_die_temps_locked(void) {
     int page = 0xFF00, usage = 5;
     CFNumberRef n_page = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &page);
     CFNumberRef n_usage = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &usage);
-    if (n_page && n_usage) {
-        const void *keys[2] = { CFSTR("PrimaryUsagePage"), CFSTR("PrimaryUsage") };
-        const void *vals[2] = { n_page, n_usage };
-        CFDictionaryRef match = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 2,
-                                                   &kCFTypeDictionaryKeyCallBacks,
-                                                   &kCFTypeDictionaryValueCallBacks);
-        if (match) {
-            f_match(client, match);
-            CFRelease(match);
-        }
-    } else {
+    if (!n_page || !n_usage) {
         if (n_page) CFRelease(n_page);
         if (n_usage) CFRelease(n_usage);
         goto fail;
     }
+    const void *keys[2] = { CFSTR("PrimaryUsagePage"), CFSTR("PrimaryUsage") };
+    const void *vals[2] = { n_page, n_usage };
+    CFDictionaryRef match = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 2,
+                                               &kCFTypeDictionaryKeyCallBacks,
+                                               &kCFTypeDictionaryValueCallBacks);
     CFRelease(n_page);
     CFRelease(n_usage);
+    if (!match) goto fail;
+    f_match(client, match);
+    CFRelease(match);
 
     CFArrayRef svcs = f_svcs(client);
     if (!svcs) goto fail;
@@ -204,7 +202,7 @@ static void ior_read_die_temps_locked(float *out_mean, float *out_max) {
     double sum = 0.0, hi = 0.0;
     int cnt = 0;
     for (int i = 0; i < g_ior.temp_svc_count; i++) {
-        void *ev = g_ior.hid_svc_event(g_ior.temp_svcs[i], 15 /* kIOHIDEventTypeTemperature */, 0, 0);
+        void *ev = g_ior.hid_svc_event(g_ior.temp_svcs[i], 15 /* kIOHIDEventTypeTemperature */, NULL, 0);
         if (!ev) continue;
         double t = g_ior.hid_ev_float(ev, 15 << 16);
         CFRelease((CFTypeRef)ev);

@@ -1293,12 +1293,6 @@ final class InMemoryBeamLinkTokenStore: BeamLinkTokenStore, @unchecked Sendable 
         tokenStore.save(pairedDevices)
     }
 
-    func revokeAllDevices() {
-        pairedDevices.removeAll()
-        authSnapshot.update(from: pairedDevices)
-        tokenStore.save(pairedDevices)
-    }
-
     // MARK: - Connection Handling (POSIX BSD Sockets)
 
     private nonisolated func drainAcceptQueue(listenFD: Int32) {

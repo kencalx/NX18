@@ -68,6 +68,7 @@ struct StorageView: View {
     @State private var confirmCleanAll = false
     @State private var lastCleanedBanner: String?
     @State private var trashing: StorageRow?
+    @State private var deleteError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -100,8 +101,8 @@ struct StorageView: View {
                         if let b = r.buildFolder, r.build != nil {
                             Button("Show", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([b]) }.labelStyle(.iconOnly)
                                 .help("Show the build folder in Finder").accessibilityLabel("Show \(r.title)'s build folder in Finder")
-                            Button("Move to Trash", systemImage: "trash") { trashing = r }.labelStyle(.iconOnly)
-                                .help("Move the build folder to the Trash").accessibilityLabel("Move \(r.title)'s build folder to the Trash")
+                            Button("Delete Build Folder", systemImage: "trash") { trashing = r }.labelStyle(.iconOnly)
+                                .help("Remove the build folder").accessibilityLabel("Delete \(r.title)'s build folder")
                                 .disabled((library.jobs[r.id]?.isActive ?? false) || (VirtualCartManager.shared.jobs[r.id]?.isActive ?? false) || library.playing == r.id)
                         }
                     }
@@ -143,13 +144,27 @@ struct StorageView: View {
         } message: {
             Text("Removes heavy staging and shader build folders for games that are not currently building or playing. Your games, .nx Virtual Carts, apps, art, save snapshots, and saves stay untouched.")
         }
-        .confirmationDialog("Move \(trashing?.title ?? "this game")'s build folder to the Trash?", isPresented: Binding(get: { trashing != nil }, set: { if !$0 { trashing = nil } })) {
-            Button("Move to Trash", role: .destructive) {
-                if let b = trashing?.buildFolder { NSWorkspace.shared.recycle([b]) { _, _ in Task { await load() } } }
+        .confirmationDialog("Delete \(trashing?.title ?? "this game")'s build folder?", isPresented: Binding(get: { trashing != nil }, set: { if !$0 { trashing = nil } })) {
+            Button("Delete Build Folder", role: .destructive) {
+                if let b = trashing?.buildFolder {
+                    Task {
+                        do {
+                            try await Task.detached(priority: .userInitiated) { try Album.deleteItem(at: b) }.value
+                        } catch {
+                            deleteError = error.localizedDescription
+                        }
+                        await load()
+                    }
+                }
                 trashing = nil
             }
         } message: {
             Text("The game's own files and its app stay. Its next build starts over and takes longer.")
+        }
+        .alert("Could not delete build folder", isPresented: Binding(get: { deleteError != nil }, set: { if !$0 { deleteError = nil } })) {
+            Button("OK", role: .cancel) { deleteError = nil }
+        } message: {
+            Text(deleteError ?? "")
         }
     }
 

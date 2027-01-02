@@ -32,13 +32,7 @@ import SwiftUI
             AlbumSection.installHeroVideo(from: item.url, titleID: tid, gameID: g.id, library: lib, browser: b)
         }
         b.onSendToFriend = { [weak self] item, friend in
-            let gameName = self?.title(of: item) ?? "game"
-            let kindLabel = item.kind == .recording ? "clip" : "screenshot"
-            let notice = "Shared a \(gameName) \(kindLabel): \(item.url.lastPathComponent)"
-            Task {
-                await SocialManager.shared.sendMediaLinkOrClipNotice(to: friend.friendCode, text: notice)
-                b.message = "Sent notice to \(friend.displayName)"
-            }
+            b.sendToFriend(item, gameName: self?.title(of: item) ?? "game", friend: friend)
         }
         browser = b
         Task { await b.reload() }
@@ -214,7 +208,7 @@ struct HomeAlbumView: View {
         if viewer, let b = state.browser {
             switch b.mode {
             case .trim: h = [BeamHint(.leftRight, "Move"), BeamHint(.upDown, "Start or end"), BeamHint(.pad(.a), "Save Trimmed Copy"), BeamHint(.pad(.b), "Cancel")]
-            case .confirmDelete: h = [BeamHint(.pad(.a), "Move to Trash"), BeamHint(.pad(.b), "Cancel")]
+            case .confirmDelete: h = [BeamHint(.pad(.a), "Delete"), BeamHint(.pad(.b), "Cancel")]
             case .actions: h = [BeamHint(.leftRight, "Choose"), BeamHint(.pad(.a), "OK"), BeamHint(.pad(.b), "Back")]
             default:
                 if b.items.count > 1 { h.append(BeamHint(.leftRight, "Previous or next")) }

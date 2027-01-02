@@ -282,7 +282,7 @@ public enum NX18MiiBackdropPreset: String, CaseIterable, Identifiable, Sendable 
 
     public var symbol: String {
         switch self {
-        case .transparent: "rectangle.checkered"
+        case .transparent: "rectangle.pattern.checkered"
         case .favoriteGradient: "paintpalette"
         case .switchDarkSlate: "moon.fill"
         case .cleanLight: "sun.max"
@@ -380,6 +380,7 @@ public enum NX18MiiRigBuilder {
         let skinMat = makeLambertMaterial(rgb: skin)
 
         let torsoMat = SCNMaterial()
+        torsoMat.name = "mii_shirt_torso_mat"
         if let composedShirt = composeShirtCGImage(baseRGB: shirtRGB, customTexture: shirtImg, mode: loadout.shirtTextureMode) {
             torsoMat.diffuse.contents = composedShirt
             torsoMat.diffuse.wrapS = .repeat
@@ -391,6 +392,7 @@ public enum NX18MiiRigBuilder {
         torsoMat.isDoubleSided = true
 
         let sleeveMat = SCNMaterial()
+        sleeveMat.name = "mii_shirt_sleeve_mat"
         if loadout.shirtTextureMode == .fullWrap, let shirtImg {
             sleeveMat.diffuse.contents = shirtImg
             sleeveMat.diffuse.wrapS = .repeat
@@ -401,6 +403,7 @@ public enum NX18MiiRigBuilder {
         sleeveMat.lightingModel = .lambert
 
         let bottomsMat = SCNMaterial()
+        bottomsMat.name = "mii_bottoms_mat"
         if let bottomsImg {
             bottomsMat.diffuse.contents = bottomsImg
             bottomsMat.diffuse.wrapS = .repeat
@@ -415,6 +418,7 @@ public enum NX18MiiRigBuilder {
             Int(max(0, min(255, bottomsRGB.g * 255.0 * 0.78))),
             Int(max(0, min(255, bottomsRGB.b * 255.0 * 0.78)))
         ))
+        shoeMat.name = "mii_shoe_mat"
 
         let j = pose.joints
 
@@ -758,6 +762,62 @@ public enum NX18MiiRigBuilder {
         return SCNGeometry(sources: [posSrc, normSrc, uvSrc], elements: [elem])
     }
 
+    /// Mutates live outfit material diffuse colors in place on `rigRoot` during interactive color drags
+    /// without rebuilding the scene or reloading attached 3D props from disk.
+    @MainActor
+    public static func updateLiveOutfitColors(
+        in rigRoot: SCNNode,
+        mii: NX18MiiCharInfo,
+        loadout: NX18MiiCustomLoadout,
+        assetStore: NX18MiiCustomAssetStore = .shared
+    ) {
+        let fav = NX18MiiPalette.favorite(mii.favoriteColor)
+        let shirtRGB = NX18MiiCustomLoadout.parseHexColor(loadout.customShirtHex) ?? fav
+        let bottomsRGB = NX18MiiCustomLoadout.parseHexColor(loadout.customBottomsHex)
+            ?? NX18MiiRGB(0x42, 0x45, 0x4A)
+        let shoeRGB = NX18MiiRGB(
+            Int(max(0, min(255, bottomsRGB.r * 255.0 * 0.78))),
+            Int(max(0, min(255, bottomsRGB.g * 255.0 * 0.78))),
+            Int(max(0, min(255, bottomsRGB.b * 255.0 * 0.78)))
+        )
+
+        let shirtImg: CGImage? = loadout.shirtTextureFilename.flatMap {
+            assetStore.loadCGImage(filename: $0, for: mii.createIDHex)
+        }
+        let composedShirt: CGImage? = (shirtImg != nil)
+            ? composeShirtCGImage(baseRGB: shirtRGB, customTexture: shirtImg, mode: loadout.shirtTextureMode)
+            : nil
+
+        SCNTransaction.begin()
+        SCNTransaction.animationDuration = 0
+        rigRoot.enumerateHierarchy { node, _ in
+            guard let materials = node.geometry?.materials else { return }
+            for mat in materials {
+                switch mat.name {
+                case "mii_shirt_torso_mat":
+                    if let composedShirt {
+                        mat.diffuse.contents = composedShirt
+                    } else {
+                        mat.diffuse.contents = shirtRGB.platformColor
+                    }
+                case "mii_shirt_sleeve_mat":
+                    if !(loadout.shirtTextureMode == .fullWrap && shirtImg != nil) {
+                        mat.diffuse.contents = shirtRGB.platformColor
+                    }
+                case "mii_bottoms_mat":
+                    if loadout.bottomsTextureFilename == nil {
+                        mat.diffuse.contents = bottomsRGB.platformColor
+                    }
+                case "mii_shoe_mat":
+                    mat.diffuse.contents = shoeRGB.platformColor
+                default:
+                    break
+                }
+            }
+        }
+        SCNTransaction.commit()
+    }
+
     // MARK: - Custom Shirt Texture Compositor (Chest Logo vs Full Wrap)
 
     public static func composeShirtCGImage(
@@ -905,7 +965,7 @@ public enum NX18MiiRigBuilder {
             ctx.setFillColor(hair.cgColor)
             ctx.fill(crownRect)
         }
-        // Front face patch centered at u = 0.25..0.75 (SCNSphere front +Z is u = 0.25 in SceneKit default orientation)
+        // Front face patch centered at x = 256 (u = 0.50, covering u ≈ 0.27..0.73 on the SCNSphere equirectangular map)
         ctx.draw(face2D, in: CGRect(x: 140, y: 18, width: 232, height: 220))
         return ctx.makeImage()
     }

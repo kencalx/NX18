@@ -1590,12 +1590,17 @@ kernel void present_up_fsr1_easu(texture2d<float, access::read> src [[texture(0)
     float2 fp = floor(pp);
     pp -= fp;
     int2 base = int2(fp);
+    auto rd4 = [&](int dx, int dy) -> float4 {
+        return src.read(uint2(clamp(base + int2(dx, dy), cmin, cmax)));
+    };
     auto rd = [&](int dx, int dy) -> float3 {
-        return src.read(uint2(clamp(base + int2(dx, dy), cmin, cmax))).rgb;
+        return rd4(dx, dy).rgb;
     };
     float3 b = rd(0, -1), c = rd(1, -1);
-    float3 e = rd(-1, 0), f = rd(0, 0), g = rd(1, 0), h = rd(2, 0);
-    float3 i = rd(-1, 1), j = rd(0, 1), k = rd(1, 1), l = rd(2, 1);
+    float4 f4 = rd4(0, 0), g4 = rd4(1, 0);
+    float3 e = rd(-1, 0), f = f4.rgb, g = g4.rgb, h = rd(2, 0);
+    float4 j4 = rd4(0, 1), k4 = rd4(1, 1);
+    float3 i = rd(-1, 1), j = j4.rgb, k = k4.rgb, l = rd(2, 1);
     float3 n = rd(0, 2),  o = rd(1, 2);
     auto lum = [](float3 v) -> float { return v.b * 0.5f + (v.r * 0.5f + v.g); };
     float bL = lum(b), cL = lum(c), eL = lum(e), fL = lum(f), gL = lum(g), hL = lum(h);
@@ -1634,7 +1639,8 @@ kernel void present_up_fsr1_easu(texture2d<float, access::read> src [[texture(0)
     p_easu_tap(aC, aW, float2( 1.0f,  2.0f) - pp, dir, len2, lob, clp, o);
     p_easu_tap(aC, aW, float2( 0.0f,  2.0f) - pp, dir, len2, lob, clp, n);
     float3 pix = clamp(aC / max(aW, 1.0e-5f), min4, max4);
-    dst.write(float4(saturate(pix), 1.0f), gid);
+    float out_a = mix(mix(f4.a, g4.a, pp.x), mix(j4.a, k4.a, pp.x), pp.y);
+    dst.write(float4(saturate(pix), saturate(out_a)), gid);
 }
 
 kernel void present_up_fsr1_rcas(texture2d<float, access::read> src [[texture(0)]],

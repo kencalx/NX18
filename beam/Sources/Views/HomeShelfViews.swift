@@ -247,7 +247,7 @@ struct HomeHero: View {
                             if !playable {
                                 if game.isVirtualCart, let onLoadOnMac {
                                     Button(action: onLoadOnMac) {
-                                        Label("Load on Mac", systemImage: "macbook.and.arrow.down")
+                                        Label("Load on Mac", systemImage: "laptopcomputer.and.arrow.down")
                                             .nxFont(.callout, weight: .bold)
                                             .foregroundStyle(.white)
                                             .lineLimit(1)

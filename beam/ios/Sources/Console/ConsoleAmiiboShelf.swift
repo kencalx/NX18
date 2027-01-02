@@ -232,49 +232,12 @@ struct ConsoleAmiiboShelfSection: View {
                     .foregroundStyle(GateColor.muted)
             }
 
-            HStack(spacing: 8) {
-                Button {
-                    NX18IOSDocumentPicker.presentFiles(allowsMultipleSelection: true, asCopy: true) { urls in
-                        var added = 0
-                        for u in urls {
-                            let scoped = u.startAccessingSecurityScopedResource()
-                            defer { if scoped { u.stopAccessingSecurityScopedResource() } }
-                            if let data = try? Data(contentsOf: u) {
-                                do {
-                                    _ = try ConsoleAmiiboShelfStore.saveDump(data, suggestedName: u.deletingPathExtension().lastPathComponent)
-                                    added += 1
-                                } catch {
-                                    statusNote = error.localizedDescription
-                                }
-                            }
-                        }
-                        if added > 0 { statusNote = "Imported \(added) amiibo file\(added == 1 ? "" : "s")." }
-                        reload()
-                    }
-                } label: {
-                    Label("Import .bin", systemImage: "square.and.arrow.down")
-                        .nxFont(.caption, weight: .bold)
-                        .foregroundStyle(GateColor.text)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(Capsule().fill(GateColor.well))
-                        .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    amiiboActionButtons(fixedHorizontal: true)
                 }
-                .buttonStyle(.plain)
-
-                if scanner.isSupported {
-                    Button {
-                        scanner.scan { _ in reload() }
-                    } label: {
-                        Label("Scan Physical Amiibo", systemImage: "sensor.tag.radiowaves.forward")
-                            .nxFont(.caption, weight: .bold)
-                            .foregroundStyle(GateColor.ink)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(Capsule().fill(GateColor.chosen))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(scanner.isScanning)
+                VStack(alignment: .leading, spacing: 8) {
+                    amiiboActionButtons(fixedHorizontal: false)
                 }
             }
 
@@ -322,6 +285,72 @@ struct ConsoleAmiiboShelfSection: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .nx18Surface(RoundedRectangle(cornerRadius: 20, style: .continuous), fill: GateColor.slab, hairline: GateColor.hairline, tint: nil, art: true)
         .onAppear { reload() }
+    }
+
+    @ViewBuilder
+    private func amiiboActionButtons(fixedHorizontal: Bool) -> some View {
+        Button {
+            NX18IOSDocumentPicker.presentFiles(allowsMultipleSelection: true, asCopy: true) { urls in
+                defer {
+                    let stagingRoot = NX18IOSDocumentPicker.fileStagingRootURL.standardizedFileURL.path + "/"
+                    for u in urls {
+                        let std = u.standardizedFileURL
+                        guard std.path.hasPrefix(stagingRoot) else { continue }
+                        let parent = std.deletingLastPathComponent()
+                        if parent.standardizedFileURL.path.hasPrefix(stagingRoot) {
+                            try? FileManager.default.removeItem(at: parent)
+                        } else {
+                            try? FileManager.default.removeItem(at: std)
+                        }
+                    }
+                }
+                var added = 0
+                for u in urls {
+                    let scoped = u.startAccessingSecurityScopedResource()
+                    defer { if scoped { u.stopAccessingSecurityScopedResource() } }
+                    if let data = try? Data(contentsOf: u) {
+                        do {
+                            _ = try ConsoleAmiiboShelfStore.saveDump(data, suggestedName: u.deletingPathExtension().lastPathComponent)
+                            added += 1
+                        } catch {
+                            statusNote = error.localizedDescription
+                        }
+                    }
+                }
+                if added > 0 { statusNote = "Imported \(added) amiibo file\(added == 1 ? "" : "s")." }
+                reload()
+            }
+        } label: {
+            Label("Import .bin", systemImage: "square.and.arrow.down")
+                .nxFont(.caption, weight: .bold)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .fixedSize(horizontal: fixedHorizontal, vertical: false)
+                .foregroundStyle(GateColor.text)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Capsule().fill(GateColor.well))
+                .overlay(Capsule().strokeBorder(GateColor.hairline, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+
+        if scanner.isSupported {
+            Button {
+                scanner.scan { _ in reload() }
+            } label: {
+                Label("Scan Physical Amiibo", systemImage: "sensor.tag.radiowaves.forward")
+                    .nxFont(.caption, weight: .bold)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .fixedSize(horizontal: fixedHorizontal, vertical: false)
+                    .foregroundStyle(GateColor.ink)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(GateColor.chosen))
+            }
+            .buttonStyle(.plain)
+            .disabled(scanner.isScanning)
+        }
     }
 
     private func reload() {

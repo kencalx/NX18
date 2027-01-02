@@ -49,17 +49,12 @@ object RayBridge {
         extraNotes: String,
         logTail: String
     ): String
-    external fun pollVideoFrame(): ByteArray?
     external fun waitVideoFrameInto(directBuf: java.nio.ByteBuffer, timeoutMs: Int): Int
-    external fun getVideoQueueDepth(): Int
     external fun wakeVideoWaiters()
     external fun noteFrameDecoded(decodeUs: Long)
     external fun requestStreamIdr()
     external fun pollAudioPacket(): ByteArray?
-    external fun isNativeAAudioActive(): Boolean
     external fun setNativeAudioActive(active: Boolean): Boolean
-    @Deprecated("Use requestStreamIdr()", ReplaceWith("requestStreamIdr()"))
-    external fun requestIdr()
     external fun pollHapticsJson(): String?
     external fun sendInputState(
         buttons: Long,

@@ -10,6 +10,7 @@ struct BeamStreamView: View {
     let onClose: () -> Void
     var onExitToOverview: (() -> Void)? = nil
 
+    @Environment(\.scenePhase) private var scenePhase
     @State private var client = BeamStreamClient()
     @State private var duoHinge = DuoHingeObserver()
     @AppStorage("NX18DuoCompanionEnabled") private var duoCompanionEnabled: Bool = true
@@ -37,12 +38,16 @@ struct BeamStreamView: View {
                             metalLayer: client.metalLayer,
                             targetFPS: client.displayTargetFPS,
                             oversampleEnabled: client.wantsOversample,
+                            isPaused: client.isRenderPaused,
                             videoWidth: client.videoWidth,
                             videoHeight: client.videoHeight,
                             onTouches: { client.updateTouches($0) },
                             onTapHUD: { toggleHUD(fromController: false) },
                             onPresentTick: { targetTS, isProMotion120Hz in
                                 client.presentTick(targetTimestamp: targetTS, isProMotion120Hz: isProMotion120Hz)
+                            },
+                            onDisplayCapabilitiesChanged: { isProMotion120Hz in
+                                client.updatePresentingScreen(isProMotion120Hz: isProMotion120Hz)
                             }
                         )
                         .frame(width: geo.size.width, height: upperH)
@@ -65,12 +70,16 @@ struct BeamStreamView: View {
                     metalLayer: client.metalLayer,
                     targetFPS: client.displayTargetFPS,
                     oversampleEnabled: client.wantsOversample,
+                    isPaused: client.isRenderPaused,
                     videoWidth: client.videoWidth,
                     videoHeight: client.videoHeight,
                     onTouches: { client.updateTouches($0) },
                     onTapHUD: { toggleHUD(fromController: false) },
                     onPresentTick: { targetTS, isProMotion120Hz in
                         client.presentTick(targetTimestamp: targetTS, isProMotion120Hz: isProMotion120Hz)
+                    },
+                    onDisplayCapabilitiesChanged: { isProMotion120Hz in
+                        client.updatePresentingScreen(isProMotion120Hz: isProMotion120Hz)
                     }
                 )
                 .ignoresSafeArea()
@@ -198,6 +207,16 @@ struct BeamStreamView: View {
         .background(DuoHingeSensorOverlay(observer: duoHinge))
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
+        .onChange(of: scenePhase) { _, newPhase in
+            switch newPhase {
+            case .active:
+                client.handleAppDidBecomeActive()
+            case .inactive, .background:
+                client.handleAppWillResignActive()
+            @unknown default:
+                break
+            }
+        }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             BeamConsoleGamepad.shared.pauseForStream()
@@ -1282,11 +1301,13 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
     let metalLayer: CAMetalLayer
     let targetFPS: Int
     let oversampleEnabled: Bool
+    let isPaused: Bool
     let videoWidth: Int
     let videoHeight: Int
     let onTouches: ([BeamStreamTouchPoint]) -> Void
     let onTapHUD: () -> Void
     let onPresentTick: (CFTimeInterval, Bool) -> Void
+    let onDisplayCapabilitiesChanged: (Bool) -> Void
 
     func makeUIView(context: Context) -> VideoSurfaceView {
         let v = VideoSurfaceView(metalLayer: metalLayer, targetFPS: targetFPS, oversampleEnabled: oversampleEnabled)
@@ -1295,6 +1316,8 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
         v.onTouches = onTouches
         v.onTapHUD = onTapHUD
         v.onPresentTick = onPresentTick
+        v.onDisplayCapabilitiesChanged = onDisplayCapabilitiesChanged
+        v.setPaused(isPaused)
         return v
     }
 
@@ -1304,6 +1327,8 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
         uiView.onTouches = onTouches
         uiView.onTapHUD = onTapHUD
         uiView.onPresentTick = onPresentTick
+        uiView.onDisplayCapabilitiesChanged = onDisplayCapabilitiesChanged
+        uiView.setPaused(isPaused)
         uiView.updateCadence(targetFPS: targetFPS, oversampleEnabled: oversampleEnabled)
         uiView.syncLayerGeometry()
     }
@@ -1313,6 +1338,10 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
         private var proMotionLink: CADisplayLink?
         private var lastTargetFPS: Int
         private var lastOversampleEnabled: Bool
+        private var lastIsProMotion120Hz: Bool? = nil
+        private var isPausedExternally: Bool = false
+        private var isAppBackgrounded: Bool = false
+        private var lifecycleObservers: [NSObjectProtocol] = []
         private var lastSyncedBounds: CGRect = .zero
         private var lastSyncedScale: CGFloat = 0
         private var lastTopTapNs: UInt64 = 0
@@ -1325,6 +1354,7 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
         var onTouches: (([BeamStreamTouchPoint]) -> Void)?
         var onTapHUD: (() -> Void)?
         var onPresentTick: ((CFTimeInterval, Bool) -> Void)?
+        var onDisplayCapabilitiesChanged: ((Bool) -> Void)?
 
         init(metalLayer: CAMetalLayer, targetFPS: Int, oversampleEnabled: Bool) {
             self.videoLayer = metalLayer
@@ -1342,6 +1372,56 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
             (window?.windowScene?.screen.maximumFramesPerSecond ?? 60) >= 120
         }
 
+        private func updateDisplayLinkPausedState() {
+            proMotionLink?.isPaused = isPausedExternally || isAppBackgrounded
+        }
+
+        func setPaused(_ paused: Bool) {
+            guard paused != isPausedExternally else { return }
+            isPausedExternally = paused
+            updateDisplayLinkPausedState()
+        }
+
+        private func refreshDisplayCapabilities() {
+            let is120 = isProMotion120HzDisplay
+            if lastIsProMotion120Hz != is120 {
+                lastIsProMotion120Hz = is120
+                applyPreferredFrameRateRange()
+                onDisplayCapabilitiesChanged?(is120)
+            }
+        }
+
+        private func installLifecycleObservers() {
+            guard lifecycleObservers.isEmpty else { return }
+            let nc = NotificationCenter.default
+            let resign = nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.isAppBackgrounded = true
+                    self?.updateDisplayLinkPausedState()
+                }
+            }
+            let bg = nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.isAppBackgrounded = true
+                    self?.updateDisplayLinkPausedState()
+                }
+            }
+            let active = nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.isAppBackgrounded = false
+                    self?.updateDisplayLinkPausedState()
+                }
+            }
+            lifecycleObservers = [resign, bg, active]
+        }
+
+        private func removeLifecycleObservers() {
+            for tok in lifecycleObservers {
+                NotificationCenter.default.removeObserver(tok)
+            }
+            lifecycleObservers.removeAll()
+        }
+
         private func applyPreferredFrameRateRange() {
             guard let link = proMotionLink else { return }
             let hz = Float(lastTargetFPS)
@@ -1355,8 +1435,10 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
         override func willMove(toWindow newWindow: UIWindow?) {
             super.willMove(toWindow: newWindow)
             if newWindow == nil {
+                removeLifecycleObservers()
                 proMotionLink?.invalidate()
                 proMotionLink = nil
+                lastIsProMotion120Hz = nil
                 fingerSlots.removeAll()
                 activeTouches.removeAll()
                 suppressedTouches.removeAll()
@@ -1366,13 +1448,20 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
         override func didMoveToWindow() {
             super.didMoveToWindow()
             syncLayerGeometry()
-            if window != nil, proMotionLink == nil {
-                let link = CADisplayLink(target: self, selector: #selector(keepProMotionCadence(_:)))
-                proMotionLink = link
-                applyPreferredFrameRateRange()
-                link.add(to: .main, forMode: .common)
-            } else {
-                applyPreferredFrameRateRange()
+            if window != nil {
+                isAppBackgrounded = (UIApplication.shared.applicationState != .active)
+                installLifecycleObservers()
+                if proMotionLink == nil {
+                    let link = CADisplayLink(target: self, selector: #selector(keepProMotionCadence(_:)))
+                    proMotionLink = link
+                    applyPreferredFrameRateRange()
+                    updateDisplayLinkPausedState()
+                    link.add(to: .main, forMode: .common)
+                } else {
+                    applyPreferredFrameRateRange()
+                    updateDisplayLinkPausedState()
+                }
+                refreshDisplayCapabilities()
             }
         }
 
@@ -1385,6 +1474,8 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
         }
 
         @objc private func keepProMotionCadence(_ link: CADisplayLink) {
+            refreshDisplayCapabilities()
+            guard !isPausedExternally && !isAppBackgrounded else { return }
             onPresentTick?(link.targetTimestamp, isProMotion120HzDisplay)
         }
 
@@ -1406,7 +1497,10 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
             videoLayer.frame = bounds
             if scale > 0 {
                 videoLayer.contentsScale = scale
-                videoLayer.drawableSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+                videoLayer.drawableSize = CGSize(
+                    width: (bounds.width * scale).rounded(),
+                    height: (bounds.height * scale).rounded()
+                )
             }
             CATransaction.commit()
             if bounds.width > 0 && bounds.height > 0 && scale > 0 {

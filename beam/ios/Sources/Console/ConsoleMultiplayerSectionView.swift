@@ -153,12 +153,23 @@ struct ConsoleMultiplayerSectionView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Local & ZeroTier Multiplayer", systemImage: "antenna.radiowaves.left.and.right")
-                    .nxFont(.subheadline, weight: .bold)
-                    .foregroundStyle(GateColor.text)
-                Spacer()
-                ConsoleNetworkStatusBadge(summary: monitor.summary, isReady: monitor.isReady)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Label("Local & ZeroTier Multiplayer", systemImage: "antenna.radiowaves.left.and.right")
+                        .nxFont(.subheadline, weight: .bold)
+                        .foregroundStyle(GateColor.text)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 6)
+                    ConsoleNetworkStatusBadge(summary: monitor.summary, isReady: monitor.isReady)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Local & ZeroTier Multiplayer", systemImage: "antenna.radiowaves.left.and.right")
+                        .nxFont(.subheadline, weight: .bold)
+                        .foregroundStyle(GateColor.text)
+                        .lineLimit(1)
+                    ConsoleNetworkStatusBadge(summary: monitor.summary, isReady: monitor.isReady)
+                }
             }
 
             HStack(spacing: 8) {
@@ -169,8 +180,11 @@ struct ConsoleMultiplayerSectionView: View {
                     } label: {
                         Text(mode.title)
                             .nxFont(.caption, weight: .bold)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
                             .foregroundStyle(active ? GateColor.ink : GateColor.text)
                             .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 8)
                             .background(
                                 Capsule()
@@ -296,20 +310,46 @@ struct ConsoleMultiplayerRadarSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Label("Nearby Rooms & Players", systemImage: "dot.radiowaves.left.and.right")
-                    .nxFont(.caption, weight: .bold)
-                    .foregroundStyle(GateColor.text)
-                if radar.isScanning {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(GateColor.line)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    Label("Nearby Rooms & Players", systemImage: "dot.radiowaves.left.and.right")
+                        .nxFont(.caption, weight: .bold)
+                        .foregroundStyle(GateColor.text)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    if radar.isScanning {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(GateColor.line)
+                    }
+                    Spacer(minLength: 6)
+                    ConsoleMultiplayerScanQRPill()
+                    Text(radar.peers.isEmpty ? "Listening" : "\(radar.peers.count) found")
+                        .nxFont(.caption2, weight: .semibold)
+                        .foregroundStyle(GateColor.muted)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
-                Spacer()
-                ConsoleMultiplayerScanQRPill()
-                Text(radar.peers.isEmpty ? "Listening" : "\(radar.peers.count) found")
-                    .nxFont(.caption2, weight: .semibold)
-                    .foregroundStyle(GateColor.muted)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Label("Nearby Rooms & Players", systemImage: "dot.radiowaves.left.and.right")
+                            .nxFont(.caption, weight: .bold)
+                            .foregroundStyle(GateColor.text)
+                            .lineLimit(1)
+                        if radar.isScanning {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(GateColor.line)
+                        }
+                        Spacer(minLength: 6)
+                        Text(radar.peers.isEmpty ? "Listening" : "\(radar.peers.count) found")
+                            .nxFont(.caption2, weight: .semibold)
+                            .foregroundStyle(GateColor.muted)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    ConsoleMultiplayerScanQRPill()
+                }
             }
 
             if let err = radar.lastError {
@@ -430,52 +470,73 @@ private struct ConsoleZeroTierPanel: View {
                     .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
             }
 
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Device Node ID (authorize once at my.zerotier.com)")
-                        .nxFont(.caption2, weight: .semibold)
-                        .foregroundStyle(GateColor.muted)
-                    if let nodeID {
-                        Text(nodeID)
-                            .font(.system(size: 15, weight: .bold, design: .monospaced))
-                            .foregroundStyle(GateColor.line)
-                    } else if !hasCompiledZeroTier {
-                        Text("ZeroTier static engine not linked in this build")
-                            .nxFont(.caption)
-                            .foregroundStyle(.orange)
-                    } else {
-                        Text(isGeneratingNodeID ? "Generating Ed25519 identity…" : "Not generated yet")
-                            .nxFont(.caption)
-                            .foregroundStyle(GateColor.muted)
-                    }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    nodeIDInfo
+                    Spacer(minLength: 8)
+                    nodeIDActionButton
                 }
-                Spacer()
-                if nodeID != nil {
-                    Button(action: onCopy) {
-                        Label(copiedNodeID ? "Copied" : "Copy", systemImage: copiedNodeID ? "checkmark" : "doc.on.doc")
-                            .nxFont(.caption, weight: .bold)
-                            .foregroundStyle(GateColor.ink)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(Capsule().fill(GateColor.chosen))
-                    }
-                    .buttonStyle(.plain)
-                } else if hasCompiledZeroTier {
-                    Button(action: onGenerate) {
-                        Label("Generate Node ID", systemImage: "key.radiowaves.forward.fill")
-                            .nxFont(.caption, weight: .bold)
-                            .foregroundStyle(GateColor.ink)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(Capsule().fill(GateColor.chosen))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isGeneratingNodeID)
+                VStack(alignment: .leading, spacing: 8) {
+                    nodeIDInfo
+                    nodeIDActionButton
                 }
             }
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(GateColor.well.opacity(0.55)))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(GateColor.hairline, lineWidth: 1))
+    }
+
+    private var nodeIDInfo: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("Device Node ID (authorize once at my.zerotier.com)")
+                .nxFont(.caption2, weight: .semibold)
+                .foregroundStyle(GateColor.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            if let nodeID {
+                Text(nodeID)
+                    .font(.system(size: 15, weight: .bold, design: .monospaced))
+                    .foregroundStyle(GateColor.line)
+                    .lineLimit(1)
+            } else if !hasCompiledZeroTier {
+                Text("ZeroTier static engine not linked in this build")
+                    .nxFont(.caption)
+                    .foregroundStyle(.orange)
+            } else {
+                Text(isGeneratingNodeID ? "Generating Ed25519 identity…" : "Not generated yet")
+                    .nxFont(.caption)
+                    .foregroundStyle(GateColor.muted)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var nodeIDActionButton: some View {
+        if nodeID != nil {
+            Button(action: onCopy) {
+                Label(copiedNodeID ? "Copied" : "Copy", systemImage: copiedNodeID ? "checkmark" : "document.on.document")
+                    .nxFont(.caption, weight: .bold)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .foregroundStyle(GateColor.ink)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(GateColor.chosen))
+            }
+            .buttonStyle(.plain)
+        } else if hasCompiledZeroTier {
+            Button(action: onGenerate) {
+                Label("Generate Node ID", systemImage: "key.radiowaves.forward.fill")
+                    .nxFont(.caption, weight: .bold)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .foregroundStyle(GateColor.ink)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(GateColor.chosen))
+            }
+            .buttonStyle(.plain)
+            .disabled(isGeneratingNodeID)
+        }
     }
 }

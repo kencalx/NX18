@@ -248,7 +248,7 @@ class LauncherSettingsTests(unittest.TestCase):
             with self.subTest(gid=gid, platform=platform):
                 s = build(gid, 'nvn', platform)['DM_FRAMEGEN']
                 self.assertEqual((s['kind'], s['default'], s['on'], s['off'], s['section'], s['label']), ('toggle', '0', '1', '0', 'Game', 'Frame generation'))
-                self.assertEqual(s['note'], 'Doubles the frame rate with MetalFX and sets the matching frame rate automatically.')
+                self.assertEqual(s['note'], 'Generates intermediate frames with MetalFX or ZeroFG and sets the matching frame rate automatically.')
                 self.assertEqual(s['caution'], untested, 'no profile has framegen_tested yet')
                 self.assertNotIn('preset', s, 'no preset moves it: a personal row')
                 self.assertNotIn('level', s, 'under Customize, not a quick tile')

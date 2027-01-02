@@ -408,10 +408,6 @@ final class SocialManager {
         p2p.setVoicePort(port)
     }
 
-    func p2pEndpoint(for friendCode: String) -> NWEndpoint? {
-        p2p.endpoint(for: friendCode)
-    }
-
     func deriveVoiceKey(for friend: FriendRecord) -> SymmetricKey? {
         guard let aKey = keyBundle.agreementPrivateKey,
               let peerEK = Data(base64Encoded: friend.agreementPublicKeyBase64),

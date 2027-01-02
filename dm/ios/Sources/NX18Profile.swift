@@ -235,13 +235,10 @@ final class NX18Profile: ObservableObject {
         let pulled = OSAllocatedUnfairLock(initialState: false)   // written by the read, which may finish after a timeout: a lock, not a captured var (Swift 6)
         DispatchQueue.global(qos: .userInitiated).async {
             let c = NX18ProfileSync.pull(local: local, folder: folder); pulled.withLock { $0 = c }
-            let isLocalRoot = local.standardizedFileURL == NX18Profile.localRoot().standardizedFileURL
-            if isLocalRoot {
-                NX18ControlsSync.pull(local: NX18Controls.localRoot(), folder: folder)
-                NX18MiiEnv.pullFromFolder(folder)
-            }   // the controls for all my games (remap-design §5): the same look, the Gate takes them (LauncherModel.takeControlsDefault)
+            NX18ControlsSync.pull(local: NX18Controls.localRoot(), folder: folder)
+            NX18MiiEnv.pullFromFolder(folder)   // the controls for all my games (remap-design §5): the same look, the Gate takes them (LauncherModel.takeControlsDefault)
             #if os(iOS)
-            if isLocalRoot, let tid = NX18TouchLayout.titleID { NX18TouchLayoutSync.pull(local: NX18TouchLayout.localRoot(), folder: folder, titleID: tid) }   // this game's touch layout (TouchLayout.swift): the touch controls read it when the game view is made
+            if let tid = NX18TouchLayout.titleID { NX18TouchLayoutSync.pull(local: NX18TouchLayout.localRoot(), folder: folder, titleID: tid) }   // this game's touch layout (TouchLayout.swift): the touch controls read it when the game view is made
             #endif
             if once { NX18Profile.pullInFlight.withLock { $0 = false } }
             done.signal()
@@ -258,15 +255,16 @@ final class NX18Profile: ObservableObject {
 
     // The name and picture the games see (gate-ui §20.5 "To the games"), beside dm_cloud_saves_env. An env.txt or launch value wins; with the switch off neither is set
     nonisolated static func applyEnv(root: URL = localRoot(), defaults: UserDefaults = .standard) {
-        if root == localRoot() { _ = bundledSeed }   // a start that skips the Gate off the main thread: the seed before the name is read
+        let isLocalRoot = root.standardizedFileURL == localRoot().standardizedFileURL
+        if isLocalRoot { _ = bundledSeed }   // a start that skips the Gate off the main thread: the seed before the name is read
         let fromFile = Set((getenv("DM_ENV_FILE_KEYS").map { String(cString: $0) } ?? "").split(separator: " ").map(String.init))   // getenv: main.m sets it after ProcessInfo's snapshot
         let on = defaults.object(forKey: switchKey) as? Bool ?? true
         let raw = (try? String(contentsOf: root.appendingPathComponent("name.txt"), encoding: .utf8))?.split(separator: "\n").first.map(String.init) ?? ""
         let nick = NX18ProfileName.clean(raw).flatMap { $0.isEmpty || $0 == "Player" ? nil : $0 }
         let pic = root.appendingPathComponent("picture.jpg").path
-        if root == localRoot() { _ = NX18MiiEnv.bundledSeed }
-        let miiDB = root == localRoot() ? NX18MiiEnv.localCharInfoDBPath() : nil
-        let miiModel = root == localRoot() ? NX18MiiEnv.localModelDirPath() : nil
+        if isLocalRoot { _ = NX18MiiEnv.bundledSeed }
+        let miiDB = isLocalRoot ? NX18MiiEnv.localCharInfoDBPath() : nil
+        let miiModel = isLocalRoot ? NX18MiiEnv.localModelDirPath() : nil
         _ownEnv.withLock { own in
             for (k, v) in [("DM_NICK", nick), ("DM_PROFILE_IMAGE", FileManager.default.fileExists(atPath: pic) ? pic : nil), ("DM_MII_DB", miiDB), ("DM_MII_MODEL_DIR", miiModel)] {
                 if fromFile.contains(k) || (getenv(k) != nil && !own.contains(k)) { continue }   // an env.txt or launch value wins

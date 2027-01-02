@@ -60,14 +60,15 @@ public enum NX18MiiZlib {
         let cmf = b[0], flg = b[1]
         guard (cmf & 0x0F) == 8, ((Int(cmf) * 256 + Int(flg)) % 31) == 0 else { return nil }
         let headerLen = (flg & 0x20) != 0 ? 6 : 2
-        guard headerLen + 4 <= b.count else { return nil }
+        guard headerLen + 4 < b.count else { return nil }
         let deflateSlice = Array(b[headerLen..<(b.count - 4)])
         var dst = [UInt8](repeating: 0, count: expectedSize)
-        let decodedCount = deflateSlice.withUnsafeBufferPointer { srcPtr in
+        let decodedCount: Int = deflateSlice.withUnsafeBufferPointer { srcPtr in
             dst.withUnsafeMutableBufferPointer { dstPtr in
-                compression_decode_buffer(
-                    dstPtr.baseAddress!, expectedSize,
-                    srcPtr.baseAddress!, deflateSlice.count,
+                guard let srcBase = srcPtr.baseAddress, let dstBase = dstPtr.baseAddress else { return 0 }
+                return compression_decode_buffer(
+                    dstBase, expectedSize,
+                    srcBase, deflateSlice.count,
                     nil,
                     COMPRESSION_ZLIB
                 )
@@ -1234,22 +1235,16 @@ public final class NX18MiiModel3D: @unchecked Sendable {
     }
 
     @MainActor
-    public func buildScene(for rawMii: NX18MiiCharInfo) -> SCNScene? {
-        let mii = rawMii.sanitized()
-        let scene = SCNScene()
-
+    private func buildSubjectRoot(for mii: NX18MiiCharInfo) -> SCNNode? {
+        guard let headMount = buildHeadNode(for: mii) else { return nil }
         let fav = NX18MiiPalette.favorite(mii.favoriteColor)
         let skin = NX18MiiPalette.skin(mii.facelineColor)
 
-        scene.background.contents = NX18MiiRGB.platformColor(
-            r: min(1.0, fav.r * 0.24 + 0.11),
-            g: min(1.0, fav.g * 0.24 + 0.12),
-            b: min(1.0, fav.b * 0.24 + 0.16)
-        )
+        let subjectRoot = SCNNode()
+        subjectRoot.name = "mii_subject_root"
 
-        guard let headMount = buildHeadNode(for: mii) else { return nil }
         headMount.position = SCNVector3(Float(0), Float(0.18), Float(0))
-        scene.rootNode.addChildNode(headMount)
+        subjectRoot.addChildNode(headMount)
 
         let skinSolidMat = SCNMaterial()
         skinSolidMat.diffuse.contents = skin.platformColor
@@ -1261,7 +1256,7 @@ public final class NX18MiiModel3D: @unchecked Sendable {
         neck.materials = [skinSolidMat]
         let neckNode = SCNNode(geometry: neck)
         neckNode.position = SCNVector3(Float(0), Float(-0.72), Float(-0.02))
-        scene.rootNode.addChildNode(neckNode)
+        subjectRoot.addChildNode(neckNode)
 
         let torso = SCNCapsule(capRadius: 0.62, height: 1.55)
         let torsoMat = SCNMaterial()
@@ -1270,7 +1265,25 @@ public final class NX18MiiModel3D: @unchecked Sendable {
         torso.materials = [torsoMat]
         let torsoNode = SCNNode(geometry: torso)
         torsoNode.position = SCNVector3(Float(0), Float(-1.52), Float(-0.04))
-        scene.rootNode.addChildNode(torsoNode)
+        subjectRoot.addChildNode(torsoNode)
+
+        return subjectRoot
+    }
+
+    @MainActor
+    public func buildScene(for rawMii: NX18MiiCharInfo) -> SCNScene? {
+        let mii = rawMii.sanitized()
+        let scene = SCNScene()
+
+        let fav = NX18MiiPalette.favorite(mii.favoriteColor)
+        scene.background.contents = NX18MiiRGB.platformColor(
+            r: min(1.0, fav.r * 0.24 + 0.11),
+            g: min(1.0, fav.g * 0.24 + 0.12),
+            b: min(1.0, fav.b * 0.24 + 0.16)
+        )
+
+        guard let subjectRoot = buildSubjectRoot(for: mii) else { return nil }
+        scene.rootNode.addChildNode(subjectRoot)
 
         // Camera + soft studio Mii lighting (avoid harsh specular glare)
         let camNode = SCNNode()
@@ -1302,12 +1315,37 @@ public final class NX18MiiModel3D: @unchecked Sendable {
         return scene
     }
 
+    /// Updates an existing `SCNScene` in place by replacing only the subject rig nodes,
+    /// preserving the active camera orbit across interactive slider edits.
+    @MainActor
+    @discardableResult
+    public func updateScene(_ scene: SCNScene, for rawMii: NX18MiiCharInfo) -> Bool {
+        let mii = rawMii.sanitized()
+        guard let subjectRoot = buildSubjectRoot(for: mii) else { return false }
+        let fav = NX18MiiPalette.favorite(mii.favoriteColor)
+        SCNTransaction.begin()
+        SCNTransaction.animationDuration = 0
+        scene.background.contents = NX18MiiRGB.platformColor(
+            r: min(1.0, fav.r * 0.24 + 0.11),
+            g: min(1.0, fav.g * 0.24 + 0.12),
+            b: min(1.0, fav.b * 0.24 + 0.16)
+        )
+        scene.rootNode.childNode(withName: "mii_subject_root", recursively: false)?.removeFromParentNode()
+        scene.rootNode.addChildNode(subjectRoot)
+        SCNTransaction.commit()
+        return true
+    }
+
+    @MainActor
+    private static let sharedSnapshotRenderer = SCNRenderer(device: nil, options: nil)
+
     @MainActor
     public func snapshotCGImage(for mii: NX18MiiCharInfo, size: Int = 256) -> CGImage? {
         guard let scene = buildScene(for: mii) else { return nil }
-        let renderer = SCNRenderer(device: nil, options: nil)
+        let renderer = Self.sharedSnapshotRenderer
         renderer.scene = scene
         let img = renderer.snapshot(atTime: 0, with: CGSize(width: size, height: size), antialiasingMode: .multisampling4X)
+        renderer.scene = nil
         #if os(macOS)
         var rect = CGRect(x: 0, y: 0, width: size, height: size)
         return img.cgImage(forProposedRect: &rect, context: nil, hints: nil)
@@ -1339,6 +1377,27 @@ public enum NX18MiiAvatarExporter {
 
     @MainActor
     @discardableResult
+    public static func applyJPEGToProfile(
+        _ jpeg: Data,
+        nickname: String? = nil
+    ) -> Bool {
+        #if os(macOS)
+        let ok = ProfileModel.shared.setPicture(jpeg: jpeg)
+        if let nickname, let cleaned = NX18ProfileName.clean(nickname), !cleaned.isEmpty {
+            _ = ProfileModel.shared.setName(cleaned)
+        }
+        return ok
+        #else
+        NX18Profile.shared.setPicture(jpeg: jpeg)
+        if let nickname, let cleaned = NX18ProfileName.clean(nickname), !cleaned.isEmpty {
+            _ = NX18Profile.shared.setName(cleaned)
+        }
+        return true
+        #endif
+    }
+
+    @MainActor
+    @discardableResult
     public static func applyToProfile(
         _ mii: NX18MiiCharInfo,
         updateNickname: Bool = false,
@@ -1348,19 +1407,7 @@ public enum NX18MiiAvatarExporter {
         guard let jpeg = renderAvatarJPEG(for: mii, prefer3D: prefer3D, model3D: model3D) else {
             return false
         }
-        #if os(macOS)
-        let ok = ProfileModel.shared.setPicture(jpeg: jpeg)
-        if updateNickname, let cleaned = NX18ProfileName.clean(mii.nickname), !cleaned.isEmpty {
-            _ = ProfileModel.shared.setName(cleaned)
-        }
-        return ok
-        #else
-        NX18Profile.shared.setPicture(jpeg: jpeg)
-        if updateNickname, let cleaned = NX18ProfileName.clean(mii.nickname), !cleaned.isEmpty {
-            _ = NX18Profile.shared.setName(cleaned)
-        }
-        return true
-        #endif
+        return applyJPEGToProfile(jpeg, nickname: updateNickname ? mii.nickname : nil)
     }
 }
 
@@ -1497,6 +1544,9 @@ public struct NX18MiiPortraitView: View {
             let targetPx = pixelSize
             let activeModel = effectiveModel
             if use3D, let activeModel {
+                if let existing = cachedScene, activeModel.updateScene(existing, for: targetMii) {
+                    return
+                }
                 cachedScene = activeModel.buildScene(for: targetMii)
                 if cachedScene != nil { return }
             } else {

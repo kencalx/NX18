@@ -600,12 +600,6 @@ enum DeviceCtl {
     static func uninstall(_ bundleID: String, on device: String) async throws { _ = try await json(["device", "uninstall", "app", "--device", device, bundleID]) }
     static func launch(_ bundleID: String, on device: String) async throws { _ = try await json(["device", "process", "launch", "--device", device, "--terminate-existing", bundleID]) }
 
-    /// The app's save folder (Documents/save) copied off the device into `folder` (a development-signed app's data container only)
-    static func copySave(of bundleID: String, on device: String, to folder: URL) async throws {
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        _ = try await json(["device", "copy", "from", "--device", device, "--domain-type", "appDataContainer", "--domain-identifier", bundleID,
-                            "--source", "Documents/save", "--destination", folder.path])
-    }
     private final class CopyProgressState: @unchecked Sendable {
         let lock = NSLock()
         var maxReportedFraction: Double = 0

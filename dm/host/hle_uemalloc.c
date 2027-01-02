@@ -415,7 +415,6 @@ static void zone_ready(void) {
         static pthread_once_t rp_once = PTHREAD_ONCE_INIT;
         pthread_once(&rp_once, rp_global_init);
         g_rp_on = atomic_load_explicit(&g_rp_inited, memory_order_acquire);
-        if (g_rp_on) rp_thread_ensure();
     } else {
         g_rp_on = 0;
     }

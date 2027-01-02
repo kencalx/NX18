@@ -199,7 +199,7 @@ def run_one(a, gid, build, var, route, out, lock):
                 except subprocess.TimeoutExpired: p.kill(); p.wait()
         if lock: lock.unlink(missing_ok=True)
     budget = 1000.0 / (a.fps or 60)
-    s = summary(*frames(out / 'frames.tsv', route['from'], route['from'] + route['secs']), route['secs'], budget) if (out / 'frames.tsv').is_file() else {'frames': 0}
+    s: dict[str, float | int | None] = summary(*frames(out / 'frames.tsv', route['from'], route['from'] + route['secs']), route['secs'], budget) if (out / 'frames.tsv').is_file() else {'frames': 0}
     pkg_w, soc_temp_c = power_stats(out / 'power.tsv', route['from'], route['from'] + route['secs'])
     if pkg_w is not None: s['pkg_w'] = pkg_w
     if soc_temp_c is not None: s['soc_temp_c'] = soc_temp_c

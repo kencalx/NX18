@@ -648,6 +648,9 @@ static int ndve_artcnn_submit(id<MTLTexture> rgba, id<MTLTexture> dst) {
             atomic_store_explicit(&g_nd.ane_busy[slot], 0, memory_order_release);
         }];
     }
+    if (done >= 0 && !g_nd.ane_frames++) {
+        MLOG("NDVE ArtCNN: first movie frame enhanced by dedicated Apple Neural Engine ArtCNN-R8F64 (0%% GPU CNN compute)");
+    }
     return 1;
 }
 // 1-pass Qualcomm SGSR v1 movie spatial scale (DM_NDVE_ENGINE=sgsr)

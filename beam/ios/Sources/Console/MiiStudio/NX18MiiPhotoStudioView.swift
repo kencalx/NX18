@@ -340,12 +340,14 @@ public struct NX18MiiPhotoStudioSheet: View {
     // MARK: - Header
 
     private var headerBar: some View {
+        #if os(macOS)
         HStack(spacing: 10) {
             Image(systemName: "camera.viewfinder")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(NX18Palette.cyan)
             Text("3D Mii Viewer & Photo Studio")
                 .font(.title3.weight(.bold))
+                .lineLimit(1)
 
             if store.miis.count > 1 {
                 Menu {
@@ -363,6 +365,7 @@ public struct NX18MiiPhotoStudioSheet: View {
                 } label: {
                     Label(activeMii.nickname, systemImage: "person.crop.circle")
                         .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -370,6 +373,7 @@ public struct NX18MiiPhotoStudioSheet: View {
                 Text("— \(activeMii.nickname)")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
 
             Spacer()
@@ -379,6 +383,7 @@ public struct NX18MiiPhotoStudioSheet: View {
                 cameraResetToken += 1
             } label: {
                 Label("Reset Angle", systemImage: "arrow.counterclockwise")
+                    .lineLimit(1)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -388,6 +393,62 @@ public struct NX18MiiPhotoStudioSheet: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+        #else
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "camera.viewfinder")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(NX18Palette.cyan)
+                Text("3D Mii Studio")
+                    .font(.headline.weight(.bold))
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Button("Done") { dismiss() }
+                    .font(.subheadline.weight(.semibold))
+            }
+            HStack(spacing: 8) {
+                if store.miis.count > 1 {
+                    Menu {
+                        ForEach(store.miis) { mii in
+                            Button {
+                                activeMii = mii
+                            } label: {
+                                if mii.createIDHex == activeMii.createIDHex {
+                                    Label(mii.nickname, systemImage: "checkmark")
+                                } else {
+                                    Text(mii.nickname)
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(activeMii.nickname, systemImage: "person.crop.circle")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                } else {
+                    Text(activeMii.nickname)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Button {
+                    viewportController.resetCamera()
+                    cameraResetToken += 1
+                } label: {
+                    Label("Reset Angle", systemImage: "arrow.counterclockwise")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        #endif
     }
 
     // MARK: - Main Content (Split on macOS, Stacked on iOS)
@@ -821,7 +882,7 @@ public struct NX18MiiPhotoStudioSheet: View {
                             set: { newVal in
                                 var copy = prop
                                 copy.scale = Float(newVal)
-                                updateProp(copy, socket: socket)
+                                updatePropScaleInteractively(copy, socket: socket)
                             }
                         ),
                         in: 0.25...2.5,
@@ -870,6 +931,7 @@ public struct NX18MiiPhotoStudioSheet: View {
     // MARK: - Export Footer Bar
 
     private var exportFooterBar: some View {
+        #if os(macOS)
         HStack(spacing: 10) {
             Picker("Format", selection: $exportFormat) {
                 ForEach(NX18MiiExportFormat.allCases) { f in
@@ -917,6 +979,71 @@ public struct NX18MiiPhotoStudioSheet: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+        #else
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                Picker("Format", selection: $exportFormat) {
+                    ForEach(NX18MiiExportFormat.allCases) { f in
+                        Text(f.rawValue).tag(f)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 112)
+                .disabled(backdrop == .transparent)
+
+                Spacer(minLength: 0)
+
+                Picker("Size", selection: $exportResolution) {
+                    ForEach(NX18MiiExportResolution.allCases) { r in
+                        Text(r.title).tag(r)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 196)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    applyCurrentViewAsAvatar()
+                } label: {
+                    Label("Avatar", systemImage: "person.crop.circle.badge.checkmark")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isExporting)
+
+                Button {
+                    copyCurrentRenderToClipboard()
+                } label: {
+                    Label("Copy", systemImage: "document.on.document")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isExporting)
+
+                Button {
+                    exportCurrentRender()
+                } label: {
+                    Label(isExporting ? "Rendering…" : "Export…", systemImage: "square.and.arrow.up")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(NX18Palette.cyan)
+                .controlSize(.small)
+                .disabled(isExporting)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        #endif
     }
 
     // MARK: - Helpers & Actions
@@ -1035,8 +1162,25 @@ public struct NX18MiiPhotoStudioSheet: View {
         #endif
     }
 
+    #if os(iOS)
+    private func cleanupStagedPickedURL(_ url: URL) {
+        let stagingRoot = NX18IOSDocumentPicker.fileStagingRootURL.standardizedFileURL.path + "/"
+        let std = url.standardizedFileURL
+        guard std.path.hasPrefix(stagingRoot) else { return }
+        let parent = std.deletingLastPathComponent()
+        if parent.standardizedFileURL.path.hasPrefix(stagingRoot) {
+            try? FileManager.default.removeItem(at: parent)
+        } else {
+            try? FileManager.default.removeItem(at: std)
+        }
+    }
+    #endif
+
     private func handleTextureImport(_ result: Result<[URL], Error>, slot: NX18MiiTextureSlot) {
         guard case .success(let urls) = result, let url = urls.first else { return }
+        #if os(iOS)
+        defer { cleanupStagedPickedURL(url) }
+        #endif
         flushPendingColorPersist()
         do {
             loadout = try NX18MiiCustomAssetStore.shared.importTexture(from: url, slot: slot, for: activeMii.createIDHex)
@@ -1093,6 +1237,9 @@ public struct NX18MiiPhotoStudioSheet: View {
 
     private func handlePropImport(_ result: Result<[URL], Error>, socket: NX18MiiPropSocket) {
         guard case .success(let urls) = result, let url = urls.first else { return }
+        #if os(iOS)
+        defer { cleanupStagedPickedURL(url) }
+        #endif
         flushPendingColorPersist()
         do {
             loadout = try NX18MiiCustomAssetStore.shared.importProp(from: url, socket: socket, for: activeMii.createIDHex)
@@ -1102,6 +1249,17 @@ public struct NX18MiiPhotoStudioSheet: View {
         } catch {
             statusIsError = true
             statusMessage = error.localizedDescription
+        }
+    }
+
+    private func updatePropScaleInteractively(_ attachment: NX18MiiPropAttachment, socket: NX18MiiPropSocket) {
+        loadout.props[socket] = attachment
+        if let rigRoot = sceneResult?.rigRoot,
+           NX18MiiCustomAssetStore.updateLivePropScale(in: rigRoot, socket: socket, scale: Double(attachment.scale)) {
+            scheduleDebouncedLoadoutPersist()
+        } else {
+            rebuildStudioScene(resetCamera: false)
+            scheduleDebouncedLoadoutPersist()
         }
     }
 
@@ -1164,9 +1322,15 @@ public struct NX18MiiPhotoStudioSheet: View {
         isExporting = true
         let activeFormat: NX18MiiExportFormat = (backdrop == .transparent) ? .png : exportFormat
         let targetResolution = exportResolution
-        let safeName = activeMii.nickname
+        var safeName = activeMii.nickname
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
+        while safeName.hasPrefix(".") {
+            safeName.removeFirst()
+        }
+        safeName = safeName.trimmingCharacters(in: .whitespacesAndNewlines)
         let baseName = safeName.isEmpty ? "Mii" : safeName
         let filename = "\(baseName)_\(pose.rawValue).\(activeFormat.fileExtension)"
 
@@ -1246,8 +1410,9 @@ public struct NX18MiiPhotoStudioSheet: View {
             #if os(macOS)
             let pb = NSPasteboard.general
             pb.clearContents()
-            pb.setData(pngData, forType: .png)
-            pb.writeObjects([NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))])
+            let item = NSPasteboardItem()
+            item.setData(pngData, forType: .png)
+            pb.writeObjects([item])
             #else
             UIPasteboard.general.setData(pngData, forPasteboardType: UTType.png.identifier)
             #endif
@@ -1278,12 +1443,7 @@ public struct NX18MiiPhotoStudioSheet: View {
                 statusMessage = "Could not encode 256×256 profile JPEG."
                 return
             }
-            #if os(macOS)
-            let ok = ProfileModel.shared.setPicture(jpeg: jpeg)
-            #else
-            NX18Profile.shared.setPicture(jpeg: jpeg)
-            let ok = true
-            #endif
+            let ok = NX18MiiAvatarExporter.applyJPEGToProfile(jpeg)
             statusIsError = !ok
             statusMessage = ok ? "Applied posed \(nickname) as your NX 18 Profile avatar." : "Failed to update profile avatar."
         }
@@ -1302,7 +1462,16 @@ public struct NX18MiiPhotoStudioSheet: View {
                 let hex = NX18MiiCustomLoadout.formatHexColor(rgb)
                 guard loadout[keyPath: keyPath] != hex else { return }
                 loadout[keyPath: keyPath] = hex
-                rebuildStudioScene(resetCamera: false)
+                if let rigRoot = sceneResult?.rigRoot {
+                    NX18MiiRigBuilder.updateLiveOutfitColors(
+                        in: rigRoot,
+                        mii: activeMii,
+                        loadout: loadout,
+                        assetStore: .shared
+                    )
+                } else {
+                    rebuildStudioScene(resetCamera: false)
+                }
                 scheduleDebouncedLoadoutPersist()
             }
         )

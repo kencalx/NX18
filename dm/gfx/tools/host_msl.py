@@ -49,7 +49,8 @@ with tempfile.TemporaryDirectory() as td:
         if r.returncode: sys.exit(f'host_msl.py: {src} does not compile ({" ".join(cmd)})')
         lib = open(ml, 'rb').read()
         if not lib: sys.exit(f'host_msl.py: {src} gave an empty library ({" ".join(cmd)})')
-        out.append(f'static const char k_host_msl_src_{name}[] =\n{c_str(text)};')
+        if name in {'geo_pack'}:
+            out.append(f'static const char k_host_msl_src_{name}[] =\n{c_str(text)};')
         out.append(f'static const unsigned char k_host_msl_lib_{name}[] = {{' + ','.join(str(b) for b in lib) + '};')
         ents.append(f'    {{"{name}", k_host_msl_lib_{name}, {len(lib)}}},')
 out.append('static const struct { const char *name; const unsigned char *lib; unsigned long lib_len; } k_host_msl[] = {\n' + '\n'.join(ents) + '\n};\n')

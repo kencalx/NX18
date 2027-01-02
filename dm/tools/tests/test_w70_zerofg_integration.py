@@ -109,17 +109,20 @@ private func makeNV12Buffer(width: Int, height: Int, ballX: Float, ballY: Float,
 }
 
 @MainActor
-private func makeP010Buffer(width: Int, height: Int, luma10: UInt16) -> CVPixelBuffer {
+private func makeP010Buffer(width: Int, height: Int, luma10: UInt16, videoRange: Bool = false) -> CVPixelBuffer {
     var pb: CVPixelBuffer?
     let attrs: [CFString: Any] = [
         kCVPixelBufferMetalCompatibilityKey: true,
         kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
     ]
+    let pixFmt = videoRange
+        ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        : kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
     let st = CVPixelBufferCreate(
         kCFAllocatorDefault,
         width,
         height,
-        kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+        pixFmt,
         attrs as CFDictionary,
         &pb
     )
@@ -282,6 +285,50 @@ private func runSuite() {
         }
         print("OK beam_zfg_p010_hdr10 rgb=(\(c.x), \(c.y), \(c.z))")
 
+        // 3b. Video-range P010 (kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, fullRange: 0)
+        // Verify exact 10-bit neutral gray (Y=502, Cb=Cr=512 -> 0.5) and peak white (Y=940, Cb=Cr=512 -> 1.0)
+        zfg.resetTemporal()
+        let pbGrayA = makeP010Buffer(width: W, height: H, luma10: 502, videoRange: true)
+        let pbGrayB = makeP010Buffer(width: W, height: H, luma10: 502, videoRange: true)
+        let cbGray = queue.makeCommandBuffer()!
+        guard let resGray = zfg.encodePair(
+            commandBuffer: cbGray, cache: cache, prevPB: pbGrayA, currPB: pbGrayB,
+            pictures: 1, consecutive: false, isHDR10: true, matrixMode: 2, fullRange: 0
+        ) else { fatalError("P010 video-range gray encodePair failed") }
+        cbGray.commit()
+        cbGray.waitUntilCompleted()
+        if let err = cbGray.error { fatalError("P010 video-range gray GPU error: \(err)") }
+        let grayReal = readbackRGBA16FCenter(device: dev, queue: queue, tex: resGray.realCurr)
+        let grayOut = readbackRGBA16FCenter(device: dev, queue: queue, tex: resGray.outs[0])
+        for (label, v) in [("realCurr", grayReal), ("out0", grayOut)] {
+            if abs(v.x - 0.5) > 0.002 || abs(v.y - 0.5) > 0.002 || abs(v.z - 0.5) > 0.002 ||
+               abs(v.x - v.y) > 0.001 || abs(v.y - v.z) > 0.001 {
+                fatalError("P010 video-range neutral gray mismatch (\(label)): got \(v), expected (0.5, 0.5, 0.5)")
+            }
+        }
+        print("OK beam_zfg_p010_video_range_gray rgb=(\(grayReal.x), \(grayReal.y), \(grayReal.z))")
+
+        zfg.resetTemporal()
+        let pbWhiteA = makeP010Buffer(width: W, height: H, luma10: 940, videoRange: true)
+        let pbWhiteB = makeP010Buffer(width: W, height: H, luma10: 940, videoRange: true)
+        let cbWhite = queue.makeCommandBuffer()!
+        guard let resWhite = zfg.encodePair(
+            commandBuffer: cbWhite, cache: cache, prevPB: pbWhiteA, currPB: pbWhiteB,
+            pictures: 1, consecutive: false, isHDR10: true, matrixMode: 2, fullRange: 0
+        ) else { fatalError("P010 video-range white encodePair failed") }
+        cbWhite.commit()
+        cbWhite.waitUntilCompleted()
+        if let err = cbWhite.error { fatalError("P010 video-range white GPU error: \(err)") }
+        let whiteReal = readbackRGBA16FCenter(device: dev, queue: queue, tex: resWhite.realCurr)
+        let whiteOut = readbackRGBA16FCenter(device: dev, queue: queue, tex: resWhite.outs[0])
+        for (label, v) in [("realCurr", whiteReal), ("out0", whiteOut)] {
+            if abs(v.x - 1.0) > 0.002 || abs(v.y - 1.0) > 0.002 || abs(v.z - 1.0) > 0.002 ||
+               abs(v.x - v.y) > 0.001 || abs(v.y - v.z) > 0.001 {
+                fatalError("P010 video-range peak white mismatch (\(label)): got \(v), expected (1.0, 1.0, 1.0)")
+            }
+        }
+        print("OK beam_zfg_p010_video_range_white rgb=(\(whiteReal.x), \(whiteReal.y), \(whiteReal.z))")
+
         // Verify EDR values > 1.0 survive RGBA16Float synthesis unclamped
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: W, height: H, mipmapped: false)
         td.storageMode = .shared
@@ -410,8 +457,11 @@ class TestW70ZeroFGIntegration(unittest.TestCase):
     def test_beam_ios_zerofg_wiring_and_w69_preservation(self) -> None:
         beam_msl = (BEAM_IOS_DIR / "BeamZeroFG.metal").read_text(encoding="utf-8")
         self.assertIn("SPDX-License-Identifier: Apache-2.0", beam_msl)
+        self.assertIn('#include "../../../../dm/gfx/msl/zerofg.metal"', beam_msl)
         self.assertIn("kernel void zfg_yuv_to_rgb(", beam_msl)
-        self.assertIn("kernel void zfg_final_all_r(", beam_msl)
+
+        zfg_msl = (MSL_DIR / "zerofg.metal").read_text(encoding="utf-8")
+        self.assertIn("kernel void zfg_final_all_r(", zfg_msl)
 
         ctx_swift = (BEAM_IOS_DIR / "BeamZeroFGContext.swift").read_text(encoding="utf-8")
         self.assertIn("final class BeamZeroFGContext", ctx_swift)
@@ -419,7 +469,11 @@ class TestW70ZeroFGIntegration(unittest.TestCase):
         self.assertIn(".rgba16Float : .rgb10a2Unorm", ctx_swift)
 
         client_swift = (BEAM_IOS_DIR / "BeamStreamClient.swift").read_text(encoding="utf-8")
-        self.assertIn('case 0: return "ZeroFG"', client_swift)
+        self.assertIn("case 0:", client_swift)
+        self.assertIn('return "ZeroFG"', client_swift)
+        self.assertIn('"ZeroFG 2x"', client_swift)
+        self.assertIn('"ZeroFG 4x"', client_swift)
+        self.assertIn('"ZeroFG (Warm)"', client_swift)
         self.assertIn("var displayTargetFPS: Int", client_swift)
         self.assertIn("consumeNextRealFramePaced", client_swift)
         self.assertIn("renderZeroFGPair(", client_swift)
@@ -452,7 +506,7 @@ class TestW70ZeroFGIntegration(unittest.TestCase):
             )
             self.assertEqual(r1.returncode, 0, f"zerofg.metal compile failed:\n{r1.stderr}")
 
-            # 2. Compile beam/ios/Sources/Console/BeamZeroFG.metal -> BeamZeroFG.metallib
+            # 2. Compile beam/ios/Sources/Console/BeamZeroFG.metal -> BeamZeroFG.metallib (macosx + iphoneos)
             r2 = subprocess.run(
                 [
                     "xcrun", "-sdk", "macosx", "metal",
@@ -462,7 +516,19 @@ class TestW70ZeroFGIntegration(unittest.TestCase):
                 ],
                 capture_output=True, text=True, check=False,
             )
-            self.assertEqual(r2.returncode, 0, f"BeamZeroFG.metal compile failed:\n{r2.stderr}")
+            self.assertEqual(r2.returncode, 0, f"BeamZeroFG.metal (macosx) compile failed:\n{r2.stderr}")
+
+            beam_ios_air = tmp / "BeamZeroFG_ios.air"
+            r2_ios = subprocess.run(
+                [
+                    "xcrun", "-sdk", "iphoneos", "metal",
+                    "-mios-version-min=27.2", "-std=metal4.1",
+                    "-Wall", "-Wextra", "-Werror", "-c",
+                    str(BEAM_IOS_DIR / "BeamZeroFG.metal"), "-o", str(beam_ios_air),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r2_ios.returncode, 0, f"BeamZeroFG.metal (iphoneos) compile failed:\n{r2_ios.stderr}")
 
             r3 = subprocess.run(
                 ["xcrun", "-sdk", "macosx", "metallib", str(beam_air), "-o", str(beam_lib)],

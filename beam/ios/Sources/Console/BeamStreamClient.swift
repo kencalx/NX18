@@ -58,7 +58,18 @@ final class BeamStreamClient {
     var streamFXMode: Int = 0   // 0=ZeroFG (default), 1=SGSR v1, 2=Catmull-Rom 5-tap, 3=VT Low-Lat (<=720p SDR), 4=Standard Bilinear
     var streamFXLabel: String {
         switch streamFXMode {
-        case 0: return "ZeroFG"
+        case 0:
+            if thermalThrottledZeroFG || !zeroFGThermalAllowed {
+                return "ZeroFG (Warm)"
+            }
+            if zeroFGContext == nil || !hasZeroFGContext {
+                return "ZeroFG"
+            }
+            let is120 = presentingScreenIs120Hz ?? (screenMaxHz >= 120)
+            let mult = zeroFGMultiplier(isProMotion120Hz: is120)
+            if mult == 4 { return "ZeroFG 4x" }
+            if mult == 2 { return "ZeroFG 2x" }
+            return "ZeroFG"
         case 1: return "SGSR"
         case 2: return "Crisp"
         case 3: return "VT-LL"
@@ -67,6 +78,9 @@ final class BeamStreamClient {
     }
     var targetFPS: Int = 60
     var thermalThrottledZeroFG: Bool = false
+    var isRenderPaused: Bool = false
+    private var hasZeroFGContext: Bool = false
+    private var presentingScreenIs120Hz: Bool? = nil
 
     private var screenMaxHz: Int {
         let sceneMax = UIApplication.shared.connectedScenes
@@ -81,11 +95,21 @@ final class BeamStreamClient {
     }
 
     var displayTargetFPS: Int {
-        if streamFXMode == 0 && !thermalThrottledZeroFG && zeroFGThermalAllowed {
-            if screenMaxHz >= 120 { return 120 }
-            if targetFPS <= 45 { return 60 }
+        if streamFXMode == 0 && !thermalThrottledZeroFG && zeroFGThermalAllowed && hasZeroFGContext && zeroFGContext != nil {
+            let is120 = presentingScreenIs120Hz ?? (screenMaxHz >= 120)
+            if is120 {
+                if targetFPS <= 62 { return 120 }
+            } else {
+                if targetFPS <= 32 { return 60 }
+            }
         }
         return targetFPS
+    }
+
+    func updatePresentingScreen(isProMotion120Hz: Bool) {
+        if presentingScreenIs120Hz != isProMotion120Hz {
+            presentingScreenIs120Hz = isProMotion120Hz
+        }
     }
 
     private func zeroFGMultiplier(isProMotion120Hz: Bool) -> Int {
@@ -96,18 +120,33 @@ final class BeamStreamClient {
               videoWidth >= 64, videoHeight >= 64 else {
             return 1
         }
-        let is120 = isProMotion120Hz || screenMaxHz >= 120
-        if targetFPS <= 45 && is120 { return 4 }
-        if targetFPS <= 45 { return 2 }
-        if targetFPS <= 75 && is120 { return 2 }
-        return 1
+        if isProMotion120Hz {
+            if targetFPS <= 32 { return 4 }
+            if targetFPS <= 62 { return 2 }
+            return 1
+        } else {
+            if targetFPS <= 32 { return 2 }
+            return 1
+        }
     }
 
     var wantsOversample: Bool { streamFXMode != 0 && streamFXMode != 4 && targetFPS < 120 }
 
     func cycleStreamFX() {
+        let prevMode = streamFXMode
         streamFXMode = (streamFXMode + 1) % 5
         clearPendingZeroFG(resetContext: true)
+        if prevMode == 0 && streamFXMode != 0 {
+            zeroFGContext?.releaseResources()
+        }
+        if prevMode == 3 && streamFXMode != 3 {
+            vtSessionGen &+= 1
+            vtRenderInFlight = false
+            if let vt = vtProcessor {
+                vtProcessor = nil
+                Task { await vt.stop() }
+            }
+        }
     }
     var assignedPlayer: Int = 0
     var joinCode: String? = nil
@@ -136,23 +175,33 @@ final class BeamStreamClient {
     @ObservationIgnored private var metalRenderer: BeamStreamMetalRenderer?
     @ObservationIgnored private var zeroFGContext: BeamZeroFGContext?
     @ObservationIgnored private var zfgPendingOuts: [MTLTexture] = []
+    @ObservationIgnored private var zfgPendingDeadlines: [CFTimeInterval] = []
     @ObservationIgnored private var zfgPendingNextIdx: Int = 0
     @ObservationIgnored private var zfgPendingReal: MTLTexture?
+    @ObservationIgnored private var zfgPendingRealDeadline: CFTimeInterval = 0
+    @ObservationIgnored private var zfgPendingStep: CFTimeInterval = 0
     @ObservationIgnored private var zfgPendingFrameID: UInt32?
     @ObservationIgnored private var zfgPendingIsHDR: Bool = false
+    @ObservationIgnored private var lastZeroFGFrameID: UInt32?
     @ObservationIgnored private var vtProcessor: BeamStreamVTProcessor?
     @ObservationIgnored private var vtRenderInFlight: Bool = false
     @ObservationIgnored private var vtSessionGen: UInt64 = 0
     @ObservationIgnored private var renderSeq: UInt64 = 0
+    @ObservationIgnored private var workerToken: UInt64 = 0
     @ObservationIgnored private var worker: BeamStreamWorker?
     @ObservationIgnored private var statsTimer: Timer?
+    @ObservationIgnored private var thermalThrottleSince: CFAbsoluteTime?
     @ObservationIgnored private var hapticEngine: CHHapticEngine?
     @ObservationIgnored private var virtualInput = BeamStreamInputPacket()
     @ObservationIgnored private var controllerObserverTokens: [NSObjectProtocol] = []
+    @ObservationIgnored private var systemObserverTokens: [NSObjectProtocol] = []
     @ObservationIgnored private var isHDR10: Bool = false
 
     func start(host: String, session: RemoteStreamStartResponse) {
         stop()
+        workerToken &+= 1
+        let activeToken = workerToken
+        isRenderPaused = (UIApplication.shared.applicationState != .active)
         phase = .connecting
         connectFraction = 0.25
         connectStage = (session.tunnel_url?.isEmpty == false)
@@ -179,10 +228,13 @@ final class BeamStreamClient {
         if zeroFGContext == nil, let dev = metalLayer.device {
             zeroFGContext = BeamZeroFGContext(device: dev)
         }
+        hasZeroFGContext = (zeroFGContext != nil)
         thermalThrottledZeroFG = !zeroFGThermalAllowed
+        thermalThrottleSince = thermalThrottledZeroFG ? CFAbsoluteTimeGetCurrent() : nil
         clearPendingZeroFG(resetContext: true)
         updateControllerPresence()
         installControllerObservers()
+        installSystemObservers()
         prepareHaptics()
 
         let tunnelURL: URL? = if let raw = session.tunnel_url, !raw.isEmpty { URL(string: raw) } else { nil }
@@ -198,19 +250,22 @@ final class BeamStreamClient {
             tunnelBearerToken: tunnelToken,
             onEvent: { [weak self] event in
                 Task { @MainActor [weak self] in
-                    self?.handle(event)
+                    guard let self, self.workerToken == activeToken else { return }
+                    self.handle(event)
                 }
             }
         )
         worker = w
         w.onShortcutToggleHUD = { [weak self] in
             Task { @MainActor [weak self] in
-                self?.onToggleHUD?()
+                guard let self, self.workerToken == activeToken else { return }
+                self.onToggleHUD?()
             }
         }
         w.onHUDPadAction = { [weak self] action in
             Task { @MainActor [weak self] in
-                _ = self?.onHUDPadAction?(action)
+                guard let self, self.workerToken == activeToken else { return }
+                _ = self.onHUDPadAction?(action)
             }
         }
         w.setHUDInterceptsInput(hudNavActive)
@@ -220,7 +275,7 @@ final class BeamStreamClient {
 
         statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, let w = self.worker else { return }
+                guard let self, self.workerToken == activeToken, let w = self.worker else { return }
                 let s = w.snapshotStats()
                 self.fpsText = s.fps > 0 ? "\(s.fps) fps" : "—"
                 self.rttText = s.rttUs > 0 ? String(format: "%.1f ms", Double(s.rttUs) / 1000.0) : "—"
@@ -240,7 +295,7 @@ final class BeamStreamClient {
                 }
                 self.codecLabel = s.codecName
                 self.isHDR10 = s.isHDR10
-                self.thermalThrottledZeroFG = !self.zeroFGThermalAllowed
+                self.refreshThermalAndPowerState()
                 if case .connecting = self.phase {
                     if s.framesDecoded > 0 {
                         self.connectFraction = 1.0
@@ -260,21 +315,91 @@ final class BeamStreamClient {
         }
     }
 
+    func handleAppWillResignActive() {
+        pauseForBackground()
+    }
+
+    func handleAppDidEnterBackground() {
+        pauseForBackground()
+    }
+
+    private func pauseForBackground() {
+        isRenderPaused = true
+        clearPendingZeroFG(resetContext: true)
+        vtSessionGen &+= 1
+        renderSeq &+= 1
+        vtRenderInFlight = false
+        metalRenderer?.flushTextureCache()
+    }
+
+    func handleAppDidBecomeActive() {
+        guard isRenderPaused else { return }
+        isRenderPaused = false
+        refreshThermalAndPowerState()
+        worker?.requestKeyframeAfterForeground()
+    }
+
+    private func handleMemoryWarning() {
+        clearPendingZeroFG(resetContext: true)
+        zeroFGContext?.releaseResources()
+        metalRenderer?.flushTextureCache()
+    }
+
+    private func refreshThermalAndPowerState() {
+        let throttled = !zeroFGThermalAllowed
+        let changed = (throttled != thermalThrottledZeroFG)
+        thermalThrottledZeroFG = throttled
+        if throttled {
+            if changed {
+                clearPendingZeroFG(resetContext: true)
+                thermalThrottleSince = CFAbsoluteTimeGetCurrent()
+            } else if let since = thermalThrottleSince,
+                      CFAbsoluteTimeGetCurrent() - since >= 5.0 {
+                zeroFGContext?.releaseResources()
+                thermalThrottleSince = nil
+            }
+        } else {
+            thermalThrottleSince = nil
+            if changed {
+                clearPendingZeroFG(resetContext: true)
+            }
+        }
+    }
+
     private func clearPendingZeroFG(resetContext: Bool) {
         zfgPendingOuts.removeAll()
+        zfgPendingDeadlines.removeAll()
         zfgPendingNextIdx = 0
         zfgPendingReal = nil
+        zfgPendingRealDeadline = 0
+        zfgPendingStep = 0
         zfgPendingFrameID = nil
         zfgPendingIsHDR = false
         if resetContext {
+            lastZeroFGFrameID = nil
             zeroFGContext?.resetTemporal()
         }
     }
 
     func presentTick(targetTimestamp: CFTimeInterval, isProMotion120Hz: Bool = false) {
+        guard !isRenderPaused else { return }
+        if presentingScreenIs120Hz != isProMotion120Hz {
+            presentingScreenIs120Hz = isProMotion120Hz
+        }
+
         // 1. Drain any pending monotonic ZeroFG sub-ticks (G_0.50 -> G_0.75 -> F_1.00) with zero FG compute.
+        // Drop stale intermediate generated frames to jump straight to realTex whenever behind real-time.
         if let realTex = zfgPendingReal, let renderer = metalRenderer {
             renderSeq &+= 1
+            let tol = min(0.002, zfgPendingStep * 0.25)
+            if targetTimestamp >= zfgPendingRealDeadline - tol {
+                zfgPendingNextIdx = zfgPendingOuts.count
+            } else {
+                while zfgPendingNextIdx + 1 < zfgPendingOuts.count &&
+                      targetTimestamp >= zfgPendingDeadlines[zfgPendingNextIdx + 1] - tol {
+                    zfgPendingNextIdx += 1
+                }
+            }
             if zfgPendingNextIdx < zfgPendingOuts.count {
                 let genTex = zfgPendingOuts[zfgPendingNextIdx]
                 zfgPendingNextIdx += 1
@@ -299,28 +424,39 @@ final class BeamStreamClient {
             renderSeq &+= 1
             if let prevPB = realPaced.prevPB {
                 let pictures = zfgMult - 1
+                let zfgConsecutive = realPaced.isConsecutive && (lastZeroFGFrameID == (realPaced.frameID &- 1))
                 if let res = renderer.renderZeroFGPair(
                     zfg: zfg,
                     prevPB: prevPB,
                     currPB: realPaced.currPB,
                     pictures: pictures,
-                    consecutive: realPaced.isConsecutive,
+                    consecutive: zfgConsecutive,
                     isHDR10: isHDR10,
                     to: metalLayer
                 ) {
+                    lastZeroFGFrameID = realPaced.frameID
+                    let basePeriod = 1.0 / Double(max(30, targetFPS))
+                    let step = basePeriod / Double(zfgMult)
+                    zfgPendingStep = step
                     if res.outs.count > 1 {
                         zfgPendingOuts = Array(res.outs.dropFirst())
+                        zfgPendingDeadlines = (1..<res.outs.count).map { idx in
+                            targetTimestamp + step * Double(idx)
+                        }
                     } else {
                         zfgPendingOuts = []
+                        zfgPendingDeadlines = []
                     }
                     zfgPendingNextIdx = 0
                     zfgPendingReal = res.realCurr
+                    zfgPendingRealDeadline = targetTimestamp + step * Double(res.outs.count)
                     zfgPendingFrameID = realPaced.frameID
                     zfgPendingIsHDR = res.useHDR
                     return
                 }
             }
-            // First frame of stream or unsupported pixel format: present real frame cleanly with SGSR v1.
+            // First frame of stream, unsupported pixel format, or ZeroFG fallback: reset temporal history and present cleanly with SGSR v1.
+            clearPendingZeroFG(resetContext: true)
             renderer.render(
                 pixelBuffer: realPaced.currPB,
                 prevPixelBuffer: nil,
@@ -331,6 +467,10 @@ final class BeamStreamClient {
             )
             worker?.noteFramePresented(frameID: realPaced.frameID)
             return
+        }
+
+        if lastZeroFGFrameID != nil || zfgPendingReal != nil {
+            clearPendingZeroFG(resetContext: true)
         }
 
         // 3. Non-ZeroFG modes: SGSR (1), Crisp (2), VT-LL (3), Std (4) — or ZeroFG on 1x native refresh (SGSR v1).
@@ -437,9 +577,13 @@ final class BeamStreamClient {
     }
 
     func stop() {
+        workerToken &+= 1
         statsTimer?.invalidate()
         statsTimer = nil
+        isRenderPaused = false
+        thermalThrottleSince = nil
         clearPendingZeroFG(resetContext: true)
+        zeroFGContext?.releaseResources()
         vtSessionGen &+= 1
         renderSeq &+= 1
         vtRenderInFlight = false
@@ -455,11 +599,19 @@ final class BeamStreamClient {
             NotificationCenter.default.removeObserver(tok)
         }
         controllerObserverTokens.removeAll()
+        for tok in systemObserverTokens {
+            NotificationCenter.default.removeObserver(tok)
+        }
+        systemObserverTokens.removeAll()
         hapticEngine?.stop()
         hapticEngine = nil
         isHDR10 = false
-        metalLayer.wantsExtendedDynamicRangeContent = false
-        metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+        if let renderer = metalRenderer {
+            renderer.resetLayerState(for: metalLayer)
+        } else {
+            metalLayer.wantsExtendedDynamicRangeContent = false
+            metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+        }
         phase = .stopped
     }
 
@@ -520,6 +672,29 @@ final class BeamStreamClient {
             Task { @MainActor [weak self] in self?.updateControllerPresence() }
         }
         controllerObserverTokens = [t1, t2, t3]
+    }
+
+    private func installSystemObservers() {
+        let nc = NotificationCenter.default
+        let resign = nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleAppWillResignActive() }
+        }
+        let bg = nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleAppDidEnterBackground() }
+        }
+        let active = nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleAppDidBecomeActive() }
+        }
+        let mem = nc.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleMemoryWarning() }
+        }
+        let thermal = nc.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshThermalAndPowerState() }
+        }
+        let power = nc.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshThermalAndPowerState() }
+        }
+        systemObserverTokens = [resign, bg, active, mem, thermal, power]
     }
 
     private func prepareHaptics() {
@@ -600,6 +775,8 @@ private struct BeamStreamColorParams {
     var fxMode: Int32          // 0 = SGSR v1, 1 = 5-tap Catmull-Rom, 3 = Bilinear
     var oversampleAlpha: Float // 0 = curr only, >0 = dual-frame oversample blend with static-HUD lock
     var hasPrev: Int32
+    var isP010: Int32          // 0 = 8-bit NV12, 1 = 10-bit P010 MSB-aligned
+    var pad0: Int32 = 0
 }
 
 private actor BeamStreamVTProcessor {
@@ -838,6 +1015,8 @@ private final class BeamStreamMetalRenderer {
         int fxMode;
         float oversampleAlpha;
         int hasPrev;
+        int isP010;
+        int pad0;
     };
 
     struct VSOut {
@@ -951,12 +1130,24 @@ private final class BeamStreamMetalRenderer {
         float cb;
         float cr;
         if (params.fullRange == 0) {
-            y = (y - 16.0f / 255.0f) * (255.0f / 219.0f);
-            cb = (uv.x - 128.0f / 255.0f) * (255.0f / 224.0f);
-            cr = (uv.y - 128.0f / 255.0f) * (255.0f / 224.0f);
+            if (params.isP010 != 0) {
+                y = (y - 4096.0f / 65535.0f) * (65535.0f / 56064.0f);
+                cb = (uv.x - 32768.0f / 65535.0f) * (65535.0f / 57344.0f);
+                cr = (uv.y - 32768.0f / 65535.0f) * (65535.0f / 57344.0f);
+            } else {
+                y = (y - 16.0f / 255.0f) * (255.0f / 219.0f);
+                cb = (uv.x - 128.0f / 255.0f) * (255.0f / 224.0f);
+                cr = (uv.y - 128.0f / 255.0f) * (255.0f / 224.0f);
+            }
         } else {
-            cb = uv.x - 0.5f;
-            cr = uv.y - 0.5f;
+            if (params.isP010 != 0) {
+                y = y * (65535.0f / 65472.0f);
+                cb = (uv.x - 32768.0f / 65535.0f) * (65535.0f / 65472.0f);
+                cr = (uv.y - 32768.0f / 65535.0f) * (65535.0f / 65472.0f);
+            } else {
+                cb = uv.x - 128.0f / 255.0f;
+                cr = uv.y - 128.0f / 255.0f;
+            }
         }
         float r, g, b;
         if (params.matrixMode == 1) {
@@ -1135,6 +1326,19 @@ private final class BeamStreamMetalRenderer {
         bgraPipeline = try? device.makeRenderPipelineState(descriptor: bgraDesc)
     }
 
+    func flushTextureCache() {
+        if let cache = textureCache {
+            CVMetalTextureCacheFlush(cache, 0)
+        }
+    }
+
+    func resetLayerState(for layer: CAMetalLayer) {
+        configuredHDR = nil
+        layer.wantsExtendedDynamicRangeContent = false
+        layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+        flushTextureCache()
+    }
+
     func render(
         pixelBuffer spb: SendablePixelBuffer,
         prevPixelBuffer prevSPB: SendablePixelBuffer? = nil,
@@ -1183,13 +1387,15 @@ private final class BeamStreamMetalRenderer {
         let isFullRange = fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
                           fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
 
-        var matrixMode: Int32 = 0 // BT.709 default
+        var matrixMode: Int32 = useHDR ? 2 : 0
         if let raw = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil) {
             let s = raw as? String ?? ""
             if s == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String) {
                 matrixMode = 1
             } else if s == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as String) {
                 matrixMode = 2
+            } else if s == (kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String) {
+                matrixMode = 0
             }
         }
         let fittedW = Float(dSize.width) * scale.x
@@ -1206,7 +1412,8 @@ private final class BeamStreamMetalRenderer {
             isHDR: useHDR ? 1 : 0,
             fxMode: effFX,
             oversampleAlpha: wantPrev ? min(0.95, max(0.0, oversampleAlpha)) : 0.0,
-            hasPrev: 0
+            hasPrev: 0,
+            isP010: isP010 ? 1 : 0
         )
 
         let rpd = MTLRenderPassDescriptor()
@@ -1331,7 +1538,8 @@ private final class BeamStreamMetalRenderer {
             isHDR: useHDR ? 1 : 0,
             fxMode: upscaling ? fxMode : 3,
             oversampleAlpha: 0.0,
-            hasPrev: 0
+            hasPrev: 0,
+            isP010: 0
         )
 
         let rpd = MTLRenderPassDescriptor()
@@ -1375,23 +1583,30 @@ private final class BeamStreamMetalRenderer {
         }
         let dSize = layer.drawableSize
         guard dSize.width >= 2, dSize.height >= 2,
+              bgraPipeline != nil,
               let queue = commandQueue,
               let cache = textureCache,
-              let drawable = layer.nextDrawable(),
               let cmd = queue.makeCommandBuffer() else {
             return nil
         }
 
         let fmt = CVPixelBufferGetPixelFormatType(pb)
+        let isNV12 = fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                     fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        let isP010 = fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                     fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        guard isNV12 || isP010 else { return nil }
         let isFullRange = fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
                           fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
-        var matrixMode: Int32 = 0 // BT.709 default
+        var matrixMode: Int32 = useHDR ? 2 : 0
         if let raw = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil) {
             let s = raw as? String ?? ""
             if s == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String) {
                 matrixMode = 1
             } else if s == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as String) {
                 matrixMode = 2
+            } else if s == (kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String) {
+                matrixMode = 0
             }
         }
 
@@ -1409,14 +1624,17 @@ private final class BeamStreamMetalRenderer {
             return nil
         }
 
-        guard encodeRGBBlit(
-            commandBuffer: cmd,
-            texture: firstOut,
-            fxMode: 0,
-            drawable: drawable,
-            dSize: dSize,
-            useHDR: useHDR
-        ) else {
+        guard let drawable = layer.nextDrawable(),
+              encodeRGBBlit(
+                commandBuffer: cmd,
+                texture: firstOut,
+                fxMode: 0,
+                drawable: drawable,
+                dSize: dSize,
+                useHDR: useHDR
+              ) else {
+            // Command buffer will not be committed; discard any temporal state advanced by encodePair.
+            zfg.resetTemporal()
             return nil
         }
 
@@ -1512,6 +1730,23 @@ private final class BeamStreamWorker: @unchecked Sendable {
         lock.withLock { hudInterceptsInput = active }
     }
 
+    private final class ActiveWorkerCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count: Int = 0
+        func increment() {
+            lock.withLock { count += 1 }
+        }
+        func decrementAndReturnIsZero() -> Bool {
+            lock.withLock {
+                count = max(0, count - 1)
+                return count == 0
+            }
+        }
+    }
+
+    private static let teardownQueue = DispatchQueue(label: "org.nx18.beam.stream.teardown", qos: .userInitiated)
+    private static let activeWorkers = ActiveWorkerCounter()
+
     private let ioQueue = DispatchQueue(label: "org.nx18.beam.stream.io", qos: .userInteractive)
     private let videoQueue = DispatchQueue(label: "org.nx18.beam.stream.video", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "org.nx18.beam.stream.audio", qos: .userInteractive)
@@ -1519,7 +1754,11 @@ private final class BeamStreamWorker: @unchecked Sendable {
     private let lock = NSLock()
     private let tcpSendLock = NSLock()
     private var running = false
+    private var didCountActiveWorker = false
     private var sockFD: Int32 = -1
+    private var pendingFD: Int32 = -1
+    private var pendingPunchTask: URLSessionDataTask?
+    private var pendingPunchSema: DispatchSemaphore?
     private var usingDirectUDP = false
     private var c2hSeq: UInt64 = 0
     private var replayWin = BeamStreamReplayWindow()
@@ -1610,11 +1849,102 @@ private final class BeamStreamWorker: @unchecked Sendable {
             return
         }
         key = k
-        lock.withLock { running = true }
+        lock.withLock {
+            running = true
+            if !didCountActiveWorker {
+                didCountActiveWorker = true
+                Self.activeWorkers.increment()
+            }
+        }
         setupAudio()
         setupMotion()
         ioQueue.async { [weak self] in self?.runSocketLoop() }
         inputQueue.async { [weak self] in self?.runInputLoop() }
+    }
+
+    func requestKeyframeAfterForeground() {
+        lock.withLock {
+            needIDR = true
+            compressedQueue.removeAll()
+            decodedRing.removeAll()
+            currDisplayedPB = nil
+            isPrimed = false
+            firstQueuedTime = 0
+            lastPresentTargetTS = 0
+            videoDrainScheduled = false
+        }
+        ioQueue.async { [weak self] in
+            self?.assembler.markNeedKeyframe()
+        }
+        videoQueue.async { [weak self] in
+            guard let self else { return }
+            if let ds = self.decompSession {
+                VTDecompressionSessionInvalidate(ds)
+                self.decompSession = nil
+            }
+            self.decompFormat = nil
+        }
+    }
+
+    private func registerPendingFD(_ fd: Int32) -> Bool {
+        lock.withLock {
+            guard running else { return false }
+            pendingFD = fd
+            return true
+        }
+    }
+
+    private func unregisterPendingFD(_ fd: Int32) {
+        lock.withLock {
+            if pendingFD == fd {
+                pendingFD = -1
+            }
+        }
+    }
+
+    private func cancellableSleep(ms: Int) {
+        let slices = max(1, (ms + 24) / 25)
+        for _ in 0..<slices {
+            guard isRunning() else { return }
+            usleep(25_000)
+        }
+    }
+
+    private func connectNonBlocking(
+        fd: Int32,
+        addr: UnsafePointer<sockaddr>,
+        addrLen: socklen_t,
+        timeoutMs: Int32
+    ) -> Bool {
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+        let rc = Darwin.connect(fd, addr, addrLen)
+        if rc == 0 { return true }
+        if errno != EINPROGRESS { return false }
+
+        let deadline = CFAbsoluteTimeGetCurrent() + Double(timeoutMs) / 1000.0
+        while isRunning() {
+            let remMs = Int32(max(1, min(50, Int((deadline - CFAbsoluteTimeGetCurrent()) * 1000.0))))
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            let pr = Darwin.poll(&pfd, 1, remMs)
+            if !isRunning() { return false }
+            if pr > 0 {
+                var soErr: Int32 = 0
+                var errLen = socklen_t(MemoryLayout<Int32>.size)
+                if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &errLen) == 0 && soErr == 0 {
+                    return true
+                }
+                return false
+            } else if pr < 0 && errno != EINTR {
+                return false
+            }
+            if CFAbsoluteTimeGetCurrent() >= deadline {
+                return false
+            }
+        }
+        return false
     }
 
     private func closeSocket(matching expectedFD: Int32? = nil) {
@@ -1630,19 +1960,34 @@ private final class BeamStreamWorker: @unchecked Sendable {
     }
 
     func stop() {
-        let shouldSendBye = lock.withLock { () -> Bool in
+        let (shouldSendBye, activeFD, pendFD, punchTask, punchSema) = lock.withLock {
+            () -> (Bool, Int32, Int32, URLSessionDataTask?, DispatchSemaphore?) in
             let was = running
             running = false
-            return was
+            return (was, sockFD, pendingFD, pendingPunchTask, pendingPunchSema)
         }
-        if shouldSendBye {
+        punchTask?.cancel()
+        punchSema?.signal()
+        if pendFD >= 0 {
+            _ = Darwin.shutdown(pendFD, SHUT_RDWR)
+        }
+        inputWakeSema.signal()
+        Self.teardownQueue.async {
+            self.performAsyncTeardown(shouldSendBye: shouldSendBye, initialActiveFD: activeFD)
+        }
+    }
+
+    private func performAsyncTeardown(shouldSendBye: Bool, initialActiveFD: Int32) {
+        if shouldSendBye && initialActiveFD >= 0 {
             sendEncrypted(type: BeamStreamConst.pktBye, payload: Data())
         }
-        // Wake any blocked poll/send/recv and wait for ioQueue + inputQueue to exit before closing fd.
         tcpSendLock.withLock {
             lock.withLock {
                 if sockFD >= 0 {
                     _ = Darwin.shutdown(sockFD, SHUT_RDWR)
+                }
+                if pendingFD >= 0 {
+                    _ = Darwin.shutdown(pendingFD, SHUT_RDWR)
                 }
             }
         }
@@ -1669,7 +2014,14 @@ private final class BeamStreamWorker: @unchecked Sendable {
                 opusDecoder = nil
             }
         }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        let shouldDeactivateAudio = lock.withLock { () -> Bool in
+            guard didCountActiveWorker else { return false }
+            didCountActiveWorker = false
+            return Self.activeWorkers.decrementAndReturnIsZero()
+        }
+        if shouldDeactivateAudio {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
         lock.withLock {
             compressedQueue.removeAll()
             videoDrainScheduled = false
@@ -1688,6 +2040,8 @@ private final class BeamStreamWorker: @unchecked Sendable {
             maxGapMsInWindow = 0
             starveCountInWindow = 0
             quietSeconds = 0
+            pendingPunchTask = nil
+            pendingPunchSema = nil
         }
         closeSocket()
     }
@@ -1711,7 +2065,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
         let (result, shouldWakeDecoder): (RealPacedFrame?, Bool) = lock.withLock {
             oversampleActive = false
             let basePeriod = 1.0 / Double(max(30, stats.streamFPS))
-            if lastPresentTargetTS > 0 && (targetTimestamp - lastPresentTargetTS) < (basePeriod * 0.72) {
+            if lastPresentTargetTS > 0 && (targetTimestamp - lastPresentTargetTS) < (basePeriod * 0.85) {
                 return (nil, false)
             }
 
@@ -2019,26 +2373,27 @@ private final class BeamStreamWorker: @unchecked Sendable {
 
         var fd: Int32 = -1
         var cur: UnsafeMutablePointer<addrinfo>? = first
-        while let info = cur {
+        while let info = cur, isRunning() {
             let s = Darwin.socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
             if s >= 0 {
                 var one: Int32 = 1
                 var rcvBuf: Int32 = 4 << 20
                 var sndBuf: Int32 = 256 << 10
                 var svcType: Int32 = NET_SERVICE_TYPE_VO
-                var rcvTV = timeval(tv_sec: 12, tv_usec: 0)
-                var sndTV = timeval(tv_sec: 10, tv_usec: 0)
                 _ = setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
                 _ = setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
                 _ = setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
                 _ = setsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
                 _ = setsockopt(s, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svcType, socklen_t(MemoryLayout<Int32>.size))
-                _ = setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &rcvTV, socklen_t(MemoryLayout<timeval>.size))
-                _ = setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &sndTV, socklen_t(MemoryLayout<timeval>.size))
-                if Darwin.connect(s, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 {
+                guard registerPendingFD(s) else {
+                    Darwin.close(s)
+                    return .failed("Stream stopped.")
+                }
+                if connectNonBlocking(fd: s, addr: info.pointee.ai_addr, addrLen: info.pointee.ai_addrlen, timeoutMs: 8000) {
                     fd = s
                     break
                 }
+                unregisterPendingFD(s)
                 Darwin.close(s)
             }
             cur = info.pointee.ai_next
@@ -2058,22 +2413,29 @@ private final class BeamStreamWorker: @unchecked Sendable {
             "Upgrade: nx18-stream\r\n\r\n"
         let reqData = Data(reqText.utf8)
 
+        let sendDeadline = CFAbsoluteTimeGetCurrent() + 10.0
         let reqSent = reqData.withUnsafeBytes { raw -> Bool in
             guard let base = raw.baseAddress else { return false }
             var sent = 0
-            while sent < raw.count {
+            while sent < raw.count && isRunning() {
                 let n = Darwin.send(fd, base.advanced(by: sent), raw.count - sent, 0)
                 if n > 0 {
                     sent += n
                 } else if n < 0 && errno == EINTR {
                     continue
+                } else if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    if CFAbsoluteTimeGetCurrent() >= sendDeadline { return false }
+                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                    let pr = Darwin.poll(&pfd, 1, 50)
+                    if pr < 0 && errno != EINTR { return false }
                 } else {
                     return false
                 }
             }
-            return true
+            return sent == raw.count
         }
         guard reqSent else {
+            unregisterPendingFD(fd)
             Darwin.close(fd)
             return .failed("Failed sending stream tunnel handshake.")
         }
@@ -2083,7 +2445,28 @@ private final class BeamStreamWorker: @unchecked Sendable {
         acc.reserveCapacity(1024)
         var scratch = [UInt8](repeating: 0, count: 4096)
         var sepRange: Range<Data.Index>? = nil
-        while sepRange == nil {
+        let recvDeadline = CFAbsoluteTimeGetCurrent() + 12.0
+        while sepRange == nil && isRunning() {
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let pr = Darwin.poll(&pfd, 1, 50)
+            if !isRunning() {
+                unregisterPendingFD(fd)
+                Darwin.close(fd)
+                return .failed("Stream stopped.")
+            }
+            if pr == 0 {
+                if CFAbsoluteTimeGetCurrent() >= recvDeadline {
+                    unregisterPendingFD(fd)
+                    Darwin.close(fd)
+                    return .failed("Cellular stream tunnel handshake timed out.")
+                }
+                continue
+            } else if pr < 0 {
+                if errno == EINTR { continue }
+                unregisterPendingFD(fd)
+                Darwin.close(fd)
+                return .failed("Cellular stream tunnel closed before handshake completed.")
+            }
             let n = Darwin.recv(fd, &scratch, scratch.count, 0)
             if n > 0 {
                 acc.append(contentsOf: scratch[0..<n])
@@ -2092,18 +2475,21 @@ private final class BeamStreamWorker: @unchecked Sendable {
                     break
                 }
                 if acc.count > 16_384 {
+                    unregisterPendingFD(fd)
                     Darwin.close(fd)
                     return .failed("Invalid stream tunnel handshake response.")
                 }
-            } else if n < 0 && errno == EINTR {
+            } else if n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue
             } else {
+                unregisterPendingFD(fd)
                 Darwin.close(fd)
                 return .failed("Cellular stream tunnel closed before handshake completed.")
             }
         }
 
         guard let sep = sepRange else {
+            unregisterPendingFD(fd)
             Darwin.close(fd)
             return .failed("Incomplete stream tunnel handshake response.")
         }
@@ -2111,15 +2497,12 @@ private final class BeamStreamWorker: @unchecked Sendable {
         let headStr = String(decoding: headData, as: UTF8.self)
         let statusLine = headStr.components(separatedBy: "\r\n").first ?? ""
         guard statusLine.hasPrefix("HTTP/1.1 101") || statusLine.hasPrefix("HTTP/1.0 101") else {
+            unregisterPendingFD(fd)
             Darwin.close(fd)
             return .failed("Mac rejected cellular stream tunnel (\(statusLine.isEmpty ? "no status" : statusLine)). Update NX 18 Beam on your Mac if needed.")
         }
 
         let remainder = Data(acc[sep.upperBound...])
-        let flags = fcntl(fd, F_GETFL, 0)
-        if flags >= 0 {
-            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-        }
         return .opened(fd, remainder)
     }
 
@@ -2204,10 +2587,21 @@ private final class BeamStreamWorker: @unchecked Sendable {
     }
 
     private func attemptDirectUDPPunch() -> Int32? {
-        guard let key, let tURL = tunnelURL, let tHost = tURL.host else { return nil }
+        guard isRunning(), let key, let tURL = tunnelURL, let tHost = tURL.host else { return nil }
         let tPort = UInt16(clamping: tURL.port ?? 41818)
         let fd = Darwin.socket(AF_INET6, SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }
+        guard registerPendingFD(fd) else {
+            Darwin.close(fd)
+            return nil
+        }
+        var transferred = false
+        defer {
+            if !transferred {
+                unregisterPendingFD(fd)
+                Darwin.close(fd)
+            }
+        }
         var v6only: Int32 = 0
         var one: Int32 = 1
         var rcvBuf: Int32 = 4 << 20
@@ -2225,8 +2619,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
                 Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in6>.size)) == 0
             }
         }
-        guard bound, let clientEP = BeamSTUN.probeSocket(fd: fd, isV6: true, timeoutMs: 300) else {
-            Darwin.close(fd)
+        guard bound, isRunning(), let clientEP = BeamSTUN.probeSocket(fd: fd, isV6: true, timeoutMs: 300), isRunning() else {
             return nil
         }
 
@@ -2239,7 +2632,6 @@ private final class BeamStreamWorker: @unchecked Sendable {
         let formattedHost = (tHost.contains(":") && !tHost.hasPrefix("[")) ? "[\(tHost)]" : tHost
         guard let bodyData = try? JSONSerialization.data(withJSONObject: bodyObj),
               let punchURL = URL(string: "http://\(formattedHost):\(tPort)/api/v1/stream/punch") else {
-            Darwin.close(fd)
             return nil
         }
         var req = URLRequest(url: punchURL, timeoutInterval: 1.0)
@@ -2274,15 +2666,30 @@ private final class BeamStreamWorker: @unchecked Sendable {
             }
             sema.signal()
         }
+        let registeredPunch = lock.withLock { () -> Bool in
+            guard running else { return false }
+            pendingPunchTask = punchTask
+            pendingPunchSema = sema
+            return true
+        }
+        guard registeredPunch else { return nil }
+        defer {
+            lock.withLock {
+                if pendingPunchTask === punchTask {
+                    pendingPunchTask = nil
+                }
+                if pendingPunchSema === sema {
+                    pendingPunchSema = nil
+                }
+            }
+        }
         punchTask.resume()
-        if sema.wait(timeout: .now() + 1.0) != .success {
+        if sema.wait(timeout: .now() + 1.0) != .success || !isRunning() {
             punchTask.cancel()
-            Darwin.close(fd)
             return nil
         }
         let (hostIP, hostPort) = resultBox.get()
         guard let targetIP = hostIP, hostPort > 0 else {
-            Darwin.close(fd)
             return nil
         }
 
@@ -2292,7 +2699,6 @@ private final class BeamStreamWorker: @unchecked Sendable {
         hints.ai_family = AF_UNSPEC
         var res: UnsafeMutablePointer<addrinfo>?
         guard getaddrinfo(targetIP, String(hostPort), &hints, &res) == 0, let first = res else {
-            Darwin.close(fd)
             return nil
         }
         defer { freeaddrinfo(first) }
@@ -2323,7 +2729,6 @@ private final class BeamStreamWorker: @unchecked Sendable {
             ai = cur.pointee.ai_next
         }
         guard connected else {
-            Darwin.close(fd)
             return nil
         }
 
@@ -2341,7 +2746,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
                 probesSent += 1
             }
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            if Darwin.poll(&pfd, 1, 100) > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
+            if Darwin.poll(&pfd, 1, 50) > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
                 let n = Darwin.recv(fd, &rxBuf, rxBuf.count, MSG_DONTWAIT)
                 if n > 0 {
                     let dg = Data(bytes: rxBuf, count: n)
@@ -2350,18 +2755,19 @@ private final class BeamStreamWorker: @unchecked Sendable {
                         handlePacket(hdr: hdr, payload: payload)
                         let flags = fcntl(fd, F_GETFL, 0)
                         if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+                        transferred = true
                         return fd
                     }
                 }
             }
         }
-        Darwin.close(fd)
         return nil
     }
 
     private func runUDPLoop(fd: Int32, allowTunnelFallback: Bool) -> Bool {
         lock.withLock {
             sockFD = fd
+            if pendingFD == fd { pendingFD = -1 }
             usingDirectUDP = true
         }
         guard let key else { return false }
@@ -2511,7 +2917,6 @@ private final class BeamStreamWorker: @unchecked Sendable {
             case .opened(let newFD, let remainder):
                 fd = newFD
                 tcpAcc = [UInt8](remainder)
-                reconnectAttempts = 0
             case .failed(let msg):
                 lastErrorMsg = msg
                 reconnectAttempts += 1
@@ -2521,7 +2926,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
                     }
                     return
                 }
-                usleep(250_000)
+                cancellableSleep(ms: 250)
                 continue
             }
 
@@ -2532,11 +2937,13 @@ private final class BeamStreamWorker: @unchecked Sendable {
                         Darwin.close(sockFD)
                     }
                     sockFD = fd
+                    if pendingFD == fd { pendingFD = -1 }
                     needIDR = true
                 }
             }
 
-            sendEncrypted(type: BeamStreamConst.pktHello, payload: Data([BeamStreamConst.helloCapRSFEC | BeamStreamConst.helloCapECN]))
+            let tunnelHelloCaps = Data([BeamStreamConst.helloCapRSFEC])
+            sendEncrypted(type: BeamStreamConst.pktHello, payload: tunnelHelloCaps)
             var tcpReadOff = 0
             var lastHello = CFAbsoluteTimeGetCurrent()
             var lastFeedback = lastHello
@@ -2559,6 +2966,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
                     tcpReadOff += 2 + frameLen
                     if let (hdr, payload) = BeamStreamWire.unpack(key: key, dirSalt: BeamStreamConst.dirH2C, datagram: dg),
                        replayWin.check(hdr.seq) {
+                        reconnectAttempts = 0
                         handlePacket(hdr: hdr, payload: payload)
                     }
                 }
@@ -2609,7 +3017,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
                 let (decodedCount, lf) = lock.withLock { (stats.framesDecoded, lastFrameID) }
                 let decodedZero = decodedCount == 0
                 if decodedZero && now - lastHello >= 0.25 {
-                    sendEncrypted(type: BeamStreamConst.pktHello, payload: Data([BeamStreamConst.helloCapRSFEC | BeamStreamConst.helloCapECN]))
+                    sendEncrypted(type: BeamStreamConst.pktHello, payload: tunnelHelloCaps)
                     lastHello = now
                 }
                 if (decodedZero || assembler.isAwaitingKeyframe) && now - lastIDRReq >= 0.12 {
@@ -2655,7 +3063,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
                 onEvent(.failed("Cellular stream tunnel disconnected."))
                 return
             }
-            usleep(250_000)
+            cancellableSleep(ms: 250)
         }
     }
 

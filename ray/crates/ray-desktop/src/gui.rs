@@ -1199,15 +1199,8 @@ impl RayApp {
                     let (maybe_frame, oversample_alpha, next_delay) =
                         st.frame_queue.pop_for_display_paced(Instant::now(), st.stats.fps);
                     let pfx_mode = RayPostFxMode::from_id(&settings.stream_post_fx);
-                    let pfx_available = pfx_mode != RayPostFxMode::Off
-                        && gpu_postfx.lock().map(|g| g.is_available()).unwrap_or(false);
-                    if !pfx_available {
-                        if let Ok(mut pfx) = gpu_postfx.lock() {
-                            if pfx.has_frame() {
-                                pfx.reset_stream();
-                            }
-                        }
-                    }
+                    let pfx_gl_ok = gpu_postfx.lock().map(|g| g.is_available()).unwrap_or(false);
+                    let pfx_available = pfx_mode != RayPostFxMode::Off && pfx_gl_ok;
                     if let Some(decoded) = maybe_frame {
                         st.decode_ms = decoded.decode_us as f32 / 1000.0;
                         st.last_frame_size = Some(decoded.image.size);
@@ -1225,20 +1218,30 @@ impl RayApp {
                             } else if let Ok(mut pfx) = gpu_postfx.lock() {
                                 pfx.stage_owned_color_image(decoded.image);
                             }
-                        } else if let Some(tex) = st.texture.as_mut() {
-                            tex.set(decoded.image, egui::TextureOptions::LINEAR);
                         } else {
-                            st.texture = Some(ctx.load_texture(
-                                "stream_video",
-                                decoded.image,
-                                egui::TextureOptions::LINEAR,
-                            ));
+                            if let Some(tex) = st.texture.as_mut() {
+                                tex.set(decoded.image, egui::TextureOptions::LINEAR);
+                            } else {
+                                st.texture = Some(ctx.load_texture(
+                                    "stream_video",
+                                    decoded.image,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                            }
+                            // Defer resetting GPU Post-FX state until `st.texture` has been refreshed
+                            // with a fresh decoded frame so toggling FX -> Off never flashes frame #1.
+                            if let Ok(mut pfx) = gpu_postfx.lock() {
+                                if pfx.has_frame() {
+                                    pfx.reset_stream();
+                                }
+                            }
                         }
                     }
 
-                    // Aspect-fit video frame (Rust-GPU GL shader when a visual filter is active) or connecting overlay
-                    let use_gpu_pfx = pfx_available
-                        && gpu_postfx.lock().map(|g| g.has_frame()).unwrap_or(false);
+                    // Aspect-fit video frame (Rust-GPU GL shader when a visual filter is active, or
+                    // raw Off passthrough for 1 frame while deferring reset after toggling FX -> Off)
+                    let pfx_has_frame =
+                        pfx_gl_ok && gpu_postfx.lock().map(|g| g.has_frame()).unwrap_or(false);
                     let frame_size_vec = st
                         .last_frame_size
                         .map(|[w, h]| Vec2::new(w as f32, h as f32))
@@ -1248,12 +1251,18 @@ impl RayApp {
                         let scale = (rect.width() / ts.x.max(1.0)).min(rect.height() / ts.y.max(1.0));
                         let draw_size = ts * scale;
                         let draw_rect = egui::Rect::from_center_size(rect.center(), draw_size);
-                        if use_gpu_pfx {
+                        if pfx_has_frame {
+                            let paint_mode = if pfx_available {
+                                pfx_mode
+                            } else {
+                                RayPostFxMode::Off
+                            };
+                            let paint_alpha = if pfx_available { oversample_alpha } else { 0.0 };
                             ui.painter().add(gpu_postfx::make_paint_callback(
                                 Arc::clone(gpu_postfx),
                                 draw_rect,
-                                pfx_mode,
-                                oversample_alpha,
+                                paint_mode,
+                                paint_alpha,
                             ));
                         } else if let Some(tex) = &st.texture {
                             ui.painter().image(
@@ -1484,7 +1493,9 @@ impl RayApp {
                                 let cur_pfx = RayPostFxMode::from_id(&settings.stream_post_fx);
                                 let next_pfx = cur_pfx.next();
                                 settings.stream_post_fx = next_pfx.id().to_string();
-                                if (cur_pfx == RayPostFxMode::Off) != (next_pfx == RayPostFxMode::Off) {
+                                // Only reset eagerly when entering Post-FX from Off; when leaving to Off,
+                                // defer reset until the next decoded frame refreshes `st.texture`.
+                                if cur_pfx == RayPostFxMode::Off && next_pfx != RayPostFxMode::Off {
                                     if let Ok(mut pfx) = gpu_postfx.lock() {
                                         pfx.reset_stream();
                                     }
@@ -1586,7 +1597,7 @@ impl RayApp {
                                                 if fx_resp.clicked() {
                                                     let next_pfx = cur_pfx.next();
                                                     settings.stream_post_fx = next_pfx.id().to_string();
-                                                    if (cur_pfx == RayPostFxMode::Off) != (next_pfx == RayPostFxMode::Off) {
+                                                    if cur_pfx == RayPostFxMode::Off && next_pfx != RayPostFxMode::Off {
                                                         if let Ok(mut pfx) = gpu_postfx.lock() {
                                                             pfx.reset_stream();
                                                         }

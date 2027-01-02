@@ -40866,6 +40866,10 @@ static void dlss_eval(const p_dlss *c) {
             // Opt-in Qualcomm SGSR v2 2-pass TBDR TAAU (DM_UPSCALER=sgsr2): 7.7x faster than MetalFX Temporal when depth+motion are valid
             if (g_up_mfx_spatial_alg == 2 && (a.flags & DLSS_F_MV_LOW_RES) &&
                 mtl_fmt_depth(dep.pixelFormat) && dep.pixelFormat != MTLPixelFormatX32_Stencil8 && dep.pixelFormat != MTLPixelFormatStencil8 &&
+                col.textureType == MTLTextureType2D && col.sampleCount == 1 &&
+                dep.textureType == MTLTextureType2D && dep.sampleCount == 1 &&
+                mot.textureType == MTLTextureType2D && mot.sampleCount == 1 &&
+                out.textureType == MTLTextureType2D && out.sampleCount == 1 &&
                 (col.usage & MTLTextureUsageShaderRead) && (dep.usage & MTLTextureUsageShaderRead) && (mot.usage & MTLTextureUsageShaderRead) &&
                 (out.usage & MTLTextureUsageShaderWrite) && pf_srgb_linear(out.pixelFormat) == MTLPixelFormatInvalid) {
                 if (fg_on()) fg_capture_dlss(&a, dep, mot, iw, ih, ow, oh, a.reset);
@@ -40911,7 +40915,7 @@ static void dlss_eval(const p_dlss *c) {
     if (bias && used_auto_react && (bias.usage & sc.reactiveMaskTextureUsage) != sc.reactiveMaskTextureUsage) {
         id<MTLTexture> ar = dlss_auto_reactive_tex(col.width, col.height, col.pixelFormat, sc.reactiveMaskTextureUsage, &auto_react_prev);
         if (ar && (ar.usage & sc.reactiveMaskTextureUsage) == sc.reactiveMaskTextureUsage) bias = ar;
-        else { used_auto_react = 0; auto_react_prev = nil; }
+        else { bias = nil; used_auto_react = 0; auto_react_prev = nil; }
     }
     if (bias && !used_auto_react && (bias.usage & sc.reactiveMaskTextureUsage) != sc.reactiveMaskTextureUsage) bias = tex_upgrade(c->tex[DLSS_BIAS], bias, sc.reactiveMaskTextureUsage, bias.pixelFormat);
     id<MTLTexture> expo = c->tex[DLSS_EXPOSURE] ? tex_mtl(c->tex[DLSS_EXPOSURE]) : nil;
@@ -43669,6 +43673,10 @@ static int up_sgsr2_encode(id<MTLTexture> col, id<MTLTexture> dep, id<MTLTexture
                            float vsx, float vsy, float jx, float jy, int dep_ox, int dep_oy, int mv_ox, int mv_oy, int react_ox, int react_oy) {
     if (!ndsr_compute_init() || !g_sgsr2_conv_ps || !g_sgsr2_up_ps || !g_sgsr2_at) return 0;
     if (!mtl_fmt_depth(dep.pixelFormat) || dep.pixelFormat == MTLPixelFormatX32_Stencil8 || dep.pixelFormat == MTLPixelFormatStencil8) return 0;
+    if (col.textureType != MTLTextureType2D || col.sampleCount != 1 ||
+        dep.textureType != MTLTextureType2D || dep.sampleCount != 1 ||
+        vel.textureType != MTLTextureType2D || vel.sampleCount != 1 ||
+        out.textureType != MTLTextureType2D || out.sampleCount != 1) return 0;
     if (!(col.usage & MTLTextureUsageShaderRead) || !(dep.usage & MTLTextureUsageShaderRead) ||
         !(vel.usage & MTLTextureUsageShaderRead) || !(out.usage & MTLTextureUsageShaderWrite) ||
         pf_srgb_linear(out.pixelFormat) != MTLPixelFormatInvalid) return 0;
@@ -43710,7 +43718,8 @@ static int up_sgsr2_encode(id<MTLTexture> col, id<MTLTexture> dep, id<MTLTexture
     id<MTLTexture> hist_out = g_up_sgsr2.hist[(g_up_sgsr2.flip ^ 1) & 1];
     g_up_sgsr2.flip ^= 1;
     id<MTLTexture> mdca = g_up_sgsr2.mdca, ycocg = g_up_sgsr2.ycocg;
-    int react_ok = react && (react.usage & MTLTextureUsageShaderRead) &&
+    int react_ok = react && react.textureType == MTLTextureType2D && react.sampleCount == 1 &&
+                   (react.usage & MTLTextureUsageShaderRead) &&
                    react_ox >= 0 && react_oy >= 0 &&
                    (NSUInteger)react_ox + rw <= react.width && (NSUInteger)react_oy + rh <= react.height;
     id<MTLTexture> rtex = react_ok ? react : g_up_sgsr2.dummy_react;
@@ -46585,7 +46594,7 @@ static void link_sync(void) {   // Called every frame by the game's present thre
     pthread_mutex_unlock(&g_pq_mu);
     int ui_idle = dm_game_panel_shown() || front_window_covered();
     int fps30 = want && mtl_fps_target() == 30, fg_keep = 0;
-    int fps60 = want && fg_on() && (fg_120_on() || fg_zfg_mode() == 1) && mtl_fps_target() == 60 && nvn_game_present_itv() <= 1 && front_screen_capable_fps() >= 120 && (!g_present_link_env || want == 2);
+    int fps60 = want && fg_on() && (fg_120_on() || fg_zfg_on()) && mtl_fps_target() == 60 && nvn_game_present_itv() <= 1 && front_screen_capable_fps() >= 120 && (!g_present_link_env || want == 2);
     int fps30_4x = fps30 && fg_on() && fg_zfg_4x_on() && (!g_present_link_env || want == 2);
     int fg_keep_120 = 0;
     if (fg_on() && !ui_idle) {
@@ -46669,7 +46678,7 @@ static void *present_main(void *arg) {
             atomic_fetch_add_explicit(&g_pmain_wakes, 1, memory_order_relaxed);
         }
         pq_item it; uint64_t ticket;
-        if (g_fg_seq.has) { fg_clear_multi_pending_locked(); it = g_fg_pend_it; g_fg_pend_it.src = NULL; ticket = fg_flush(&g_fg_seq); int lm = g_fg_pend_link_mode ? g_fg_pend_link_mode : g_link_mode; g_fg_pend_link_mode = 0; fg_shift_note_mode(ticket, lm); }   // the link stopped between a generated frame and its real one (a rescue): the real one first, after its generated frame's tick
+        if (g_fg_seq.has) { int st = g_fg_multi_next > 1 ? g_fg_multi_next : 1; fg_clear_multi_pending_locked(); it = g_fg_pend_it; g_fg_pend_it.src = NULL; ticket = fg_flush(&g_fg_seq); int lm = g_fg_pend_link_mode ? g_fg_pend_link_mode : g_link_mode; g_fg_pend_link_mode = 0; fg_shift_note_sec(ticket, (double)st * fg_tick_shift_sec(lm)); }   // the link stopped between a generated frame and its real one (a rescue): the real one first, after its generated frame's tick
         else { it = g_pq[g_pq_read % PQ]; g_pq[g_pq_read % PQ].src = NULL; ticket = ++g_pq_read; }
         g_pq_holding = 1;
         pthread_mutex_unlock(&g_pq_mu);
@@ -46831,7 +46840,7 @@ static uint64_t snap_take(id<MTLTexture> src, const int crop[4], id<MTLTexture> 
         NSUInteger nw = (dst && !force_shrink && dst.pixelFormat == src.pixelFormat) ? MAX(dst.width, rg.size.width) : rg.size.width;
         NSUInteger nh = (dst && !force_shrink && dst.pixelFormat == src.pixelFormat) ? MAX(dst.height, rg.size.height) : rg.size.height;
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:nw height:nh mipmapped:NO];
-        d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead;
+        d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead | (pf_srgb_linear(src.pixelFormat) != MTLPixelFormatInvalid ? MTLTextureUsagePixelFormatView : 0);
         // The old texture stays resident (and referenced) until the slot's next use: the busy check above means its last present was committed, not that the GPU has run it,
         // and a texture removed here was sampled outside the residency set by a display command buffer still queued. It becomes .old only once its replacement exists: a failed
         // allocation leaves the slot as it was, where .old = .tex would have taken the live texture out of the residency set at the slot's next use (a GPU fault after a flip back)

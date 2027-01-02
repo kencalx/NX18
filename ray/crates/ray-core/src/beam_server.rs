@@ -331,8 +331,10 @@ pub fn start_server(cart_dir: PathBuf, port: u16) -> Result<BeamLinkHandle> {
                 break;
             }
             if let Ok(mut sock) = stream {
+                // Use fetch_update for compatibility with Rust <1.97 CI toolchains.
+                #[allow(deprecated)]
                 let reserved = conns_clone
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                         if n < 16 { Some(n + 1) } else { None }
                     })
                     .is_ok();
@@ -847,27 +849,32 @@ fn handle_connection(mut stream: TcpStream, state: &BeamLinkState) -> Result<()>
                         #[cfg(target_os = "linux")]
                         {
                             use std::os::fd::AsRawFd;
-                            stream.flush()?;
-                            let sock_fd = stream.as_raw_fd();
-                            let file_fd = file.as_raw_fd();
-                            let mut sf_off = cur_offset as libc::off_t;
-                            while remaining > 0 {
-                                let chunk = (remaining as usize).min(16 * 1024 * 1024);
-                                let sent = unsafe {
-                                    libc::sendfile(sock_fd, file_fd, &mut sf_off, chunk)
-                                };
-                                if sent > 0 {
-                                    let s = sent as u64;
-                                    remaining -= s;
-                                    cur_offset += s;
-                                } else if sent == 0 {
-                                    break;
-                                } else {
-                                    let err = std::io::Error::last_os_error();
-                                    match err.raw_os_error() {
-                                        Some(libc::EINTR) => continue,
-                                        Some(libc::EINVAL) | Some(libc::ENOSYS) => break,
-                                        _ => return Err(err.into()),
+                            if let Ok(mut sf_off) = libc::off_t::try_from(cur_offset) {
+                                stream.flush()?;
+                                let sock_fd = stream.as_raw_fd();
+                                let file_fd = file.as_raw_fd();
+                                while remaining > 0 {
+                                    let max_sf = (libc::off_t::MAX as u64).saturating_sub(cur_offset);
+                                    if max_sf == 0 {
+                                        break;
+                                    }
+                                    let chunk = (remaining.min(max_sf) as usize).min(16 * 1024 * 1024);
+                                    let sent = unsafe {
+                                        libc::sendfile(sock_fd, file_fd, &mut sf_off, chunk)
+                                    };
+                                    if sent > 0 {
+                                        let s = sent as u64;
+                                        remaining -= s;
+                                        cur_offset += s;
+                                    } else if sent == 0 {
+                                        break;
+                                    } else {
+                                        let err = std::io::Error::last_os_error();
+                                        match err.raw_os_error() {
+                                            Some(libc::EINTR) => continue,
+                                            Some(libc::EINVAL) | Some(libc::ENOSYS) => break,
+                                            _ => return Err(err.into()),
+                                        }
                                     }
                                 }
                             }

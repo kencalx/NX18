@@ -4,8 +4,10 @@
 #include "../dm_ioreport.h"
 
 #include <assert.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -56,6 +58,14 @@ static void test_amp_topo(void) {
 }
 
 static void test_ioreport_live(void) {
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !tmpdir[0]) tmpdir = "/tmp";
+    char tsv_path[512];
+    int n = snprintf(tsv_path, sizeof tsv_path, "%s/t_roi_perf_%ld.tsv", tmpdir, (long)getpid());
+    assert(n > 0 && (size_t)n < sizeof tsv_path);
+    unlink(tsv_path);
+    assert(setenv("DM_IOREPORT_TSV", tsv_path, 1) == 0);
+
     dm_ioreport_start();
     volatile uint64_t acc = 0;
     for (int i = 0; i < 2000000; i++) acc += (uint64_t)i * 3u;
@@ -65,13 +75,66 @@ static void test_ioreport_live(void) {
     memset(&s, 0, sizeof s);
     int avail = dm_ioreport_read(&s);
     dm_ioreport_stop();
+
+    static const char k_header[] = "t_s\tcpu_mw\tgpu_mw\tane_mw\tdram_mw\tpkg_mw\tsoc_temp_c\tmax_temp_c\n";
     if (avail) {
         assert(s.available == 1);
-        printf("PASS: dm_ioreport live (cpu=%umW gpu=%umW ane=%umW dram=%umW pkg=%umW)\n",
-               s.cpu_mw, s.gpu_mw, s.ane_mw, s.dram_mw, s.pkg_mw);
+        assert(isfinite(s.soc_temp_c) && isfinite(s.max_temp_c));
+        assert(s.soc_temp_c >= 0.0f && s.max_temp_c >= 0.0f);
+        if (s.soc_temp_c > 0.0f) {
+            assert(s.soc_temp_c > 10.0f && s.soc_temp_c < 130.0f);
+            assert(s.max_temp_c >= s.soc_temp_c - 0.01f && s.max_temp_c < 130.0f);
+        }
+
+        FILE *fp = fopen(tsv_path, "r");
+        assert(fp != NULL);
+        char line[256];
+        assert(fgets(line, sizeof line, fp) != NULL);
+        assert(strcmp(line, k_header) == 0);
+        int rows = 0;
+        while (fgets(line, sizeof line, fp) != NULL) {
+            double t_s = -1.0, soc_t = -1.0, max_t = -1.0;
+            unsigned cpu = 0, gpu = 0, ane = 0, dram = 0, pkg = 0;
+            assert(sscanf(line, "%lf\t%u\t%u\t%u\t%u\t%u\t%lf\t%lf",
+                          &t_s, &cpu, &gpu, &ane, &dram, &pkg, &soc_t, &max_t) == 8);
+            assert(t_s >= 0.0 && soc_t >= 0.0 && max_t >= 0.0);
+            if (soc_t > 0.0) {
+                assert(soc_t > 10.0 && soc_t < 130.0);
+                assert(max_t >= soc_t - 0.02 && max_t < 130.0);
+            }
+            rows++;
+        }
+        fclose(fp);
+        assert(rows >= 1);
+
+        // Verify DM_IOREPORT_TSV overwrites ("w") on a new run rather than appending duplicate headers.
+        dm_ioreport_start();
+        dm_ioreport_stop();
+        fp = fopen(tsv_path, "r");
+        assert(fp != NULL);
+        assert(fgets(line, sizeof line, fp) != NULL);
+        assert(strcmp(line, k_header) == 0);
+        int extra_headers = 0;
+        while (fgets(line, sizeof line, fp) != NULL) {
+            if (strcmp(line, k_header) == 0) extra_headers++;
+        }
+        fclose(fp);
+        assert(extra_headers == 0);
+
+        printf("PASS: dm_ioreport live (cpu=%umW gpu=%umW ane=%umW dram=%umW pkg=%umW soc=%.2fC max=%.2fC tsv_rows=%d)\n",
+               s.cpu_mw, s.gpu_mw, s.ane_mw, s.dram_mw, s.pkg_mw, s.soc_temp_c, s.max_temp_c, rows);
     } else {
+        FILE *fp = fopen(tsv_path, "r");
+        if (fp) {
+            char line[256];
+            assert(fgets(line, sizeof line, fp) != NULL);
+            assert(strcmp(line, k_header) == 0);
+            fclose(fp);
+        }
         printf("PASS: dm_ioreport started/stopped cleanly (no live Energy Model sample yet in 80ms)\n");
     }
+    unlink(tsv_path);
+    unsetenv("DM_IOREPORT_TSV");
 }
 
 int main(void) {

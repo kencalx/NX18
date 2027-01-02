@@ -256,6 +256,22 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
     public let allowsImplicitICloudSync: Bool
     private let lock = NSLock()
 
+    private struct PropCacheKey: Hashable {
+        let path: String
+        let mtime: TimeInterval
+    }
+
+    private struct CachedPropTemplate {
+        let contentNode: SCNNode
+        let minB: SCNVector3
+        let maxB: SCNVector3
+    }
+
+    private let propCacheLock = NSLock()
+    private var propTemplateCache: [PropCacheKey: CachedPropTemplate] = [:]
+    private var propTemplateOrder: [PropCacheKey] = []
+    private static let maxCachedPropTemplates = 16
+
     public init(
         miisRoot: URL = NX18MiiPaths.localMiisRoot(),
         allowsImplicitICloudSync: Bool? = nil
@@ -306,6 +322,23 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
         return decoded
     }
 
+    /// Validates a single-component child filename within `dir`, rejecting empty strings, `.`, `..`,
+    /// path separators (`/` and `\`), and any path escaping `dir.standardizedFileURL.path + "/"`.
+    public static func safeChildURL(named filename: String, in dir: URL) -> URL? {
+        guard !filename.isEmpty,
+              filename != ".",
+              filename != "..",
+              !filename.contains("/"),
+              !filename.contains("\\") else {
+            return nil
+        }
+        let candidate = dir.appendingPathComponent(filename)
+        let stdDir = dir.standardizedFileURL.path
+        let stdCandidate = candidate.standardizedFileURL.path
+        guard stdCandidate.hasPrefix(stdDir + "/") else { return nil }
+        return candidate
+    }
+
     @discardableResult
     private func saveLoadoutUnlocked(
         _ rawLoadout: NX18MiiCustomLoadout,
@@ -316,11 +349,9 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
         loadout.updatedAt = Date().timeIntervalSince1970
 
         let fm = FileManager.default
-        if loadout.isEmpty {
-            try? fm.removeItem(at: dir)
-            syncAssetDirectoryToICloudInBackground(safeID: safeID)
-            return loadout
-        }
+        // Retain an empty manifest.json with updatedAt when a loadout is cleared by user action
+        // so other devices see the newer timestamp and never resurrect cleared assets.
+        // The directory itself is only removed when the Mii is tombstoned (removeAllAssets / syncAllAssets).
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -405,9 +436,8 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
                 oldName = loadout.backdropImageFilename
                 loadout.backdropImageFilename = nil
             }
-            if let oldName {
-                let safeName = URL(fileURLWithPath: oldName).lastPathComponent
-                try? FileManager.default.removeItem(at: dir.appendingPathComponent(safeName))
+            if let oldName, let target = Self.safeChildURL(named: oldName, in: dir) {
+                try? FileManager.default.removeItem(at: target)
             }
             return try saveLoadoutUnlocked(loadout, safeID: safe, dir: dir)
         }()
@@ -444,9 +474,8 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
                 oldName = loadout.backdropImageFilename
                 loadout.backdropImageFilename = nil
             }
-            if let oldName {
-                let safeName = URL(fileURLWithPath: oldName).lastPathComponent
-                try? FileManager.default.removeItem(at: dir.appendingPathComponent(safeName))
+            if let oldName, let target = Self.safeChildURL(named: oldName, in: dir) {
+                try? FileManager.default.removeItem(at: target)
             }
             return try saveLoadoutUnlocked(loadout, safeID: safe, dir: dir)
         }()
@@ -462,11 +491,8 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
         let fm = FileManager.default
         let socketDir = propSocketDirectory(socket: socket, in: dir)
         try? fm.removeItem(at: socketDir)
-        if let prev, !prev.filename.contains("/") {
-            let safeName = URL(fileURLWithPath: prev.filename).lastPathComponent
-            if !safeName.isEmpty {
-                try? fm.removeItem(at: dir.appendingPathComponent(safeName))
-            }
+        if let prev, let target = Self.safeChildURL(named: prev.filename, in: dir) {
+            try? fm.removeItem(at: target)
         }
     }
 
@@ -582,10 +608,9 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
     }
 
     public func loadCGImage(filename: String, for createIDHex: String) -> CGImage? {
-        guard let dir = assetDirectory(for: createIDHex) else { return nil }
-        let safeName = URL(fileURLWithPath: filename).lastPathComponent
-        let url = dir.appendingPathComponent(safeName)
-        guard let data = try? Data(contentsOf: url),
+        guard let dir = assetDirectory(for: createIDHex),
+              let url = Self.safeChildURL(named: filename, in: dir),
+              let data = try? Data(contentsOf: url),
               let src = CGImageSourceCreateWithData(data as CFData, nil) else {
             return nil
         }
@@ -647,19 +672,23 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
         return found
     }
 
-    public func buildPropNode(
-        socket: NX18MiiPropSocket,
-        attachment: NX18MiiPropAttachment,
-        createIDHex: String
-    ) -> SCNNode? {
-        guard let fileURL = propFileURL(filename: attachment.filename, for: createIDHex),
-              let scene = Self.loadRawPropScene(from: fileURL),
+    private func loadOrCachePropTemplate(from fileURL: URL) -> CachedPropTemplate? {
+        let stdPath = fileURL.standardizedFileURL.path
+        let mtime = ((try? FileManager.default.attributesOfItem(atPath: stdPath)[.modificationDate]) as? Date)?.timeIntervalSince1970 ?? 0
+        let key = PropCacheKey(path: stdPath, mtime: mtime)
+
+        propCacheLock.lock()
+        if let hit = propTemplateCache[key] {
+            propCacheLock.unlock()
+            return hit
+        }
+        propCacheLock.unlock()
+
+        guard let scene = Self.loadRawPropScene(from: fileURL),
               Self.hasRenderableGeometry(scene.rootNode) else {
             return nil
         }
-
-        let contentNode = SCNNode()
-        contentNode.name = "prop_content_\(socket.rawValue)"
+        let templateNode = SCNNode()
         for child in scene.rootNode.childNodes {
             let cloned = child.clone()
             cloned.enumerateHierarchy { node, _ in
@@ -676,10 +705,44 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
                     }
                 }
             }
-            contentNode.addChildNode(cloned)
+            templateNode.addChildNode(cloned)
+        }
+        let (minB, maxB) = templateNode.boundingBox
+        let spanX = Double(maxB.x - minB.x)
+        let spanY = Double(maxB.y - minB.y)
+        let spanZ = Double(maxB.z - minB.z)
+        let maxSpan = max(spanX, max(spanY, spanZ))
+        guard maxSpan.isFinite && maxSpan > 1e-6 else { return nil }
+
+        let entry = CachedPropTemplate(contentNode: templateNode, minB: minB, maxB: maxB)
+        propCacheLock.lock()
+        if propTemplateCache[key] == nil {
+            propTemplateOrder.append(key)
+            if propTemplateOrder.count > Self.maxCachedPropTemplates {
+                let oldest = propTemplateOrder.removeFirst()
+                propTemplateCache.removeValue(forKey: oldest)
+            }
+        }
+        propTemplateCache[key] = entry
+        propCacheLock.unlock()
+        return entry
+    }
+
+    public func buildPropNode(
+        socket: NX18MiiPropSocket,
+        attachment: NX18MiiPropAttachment,
+        createIDHex: String
+    ) -> SCNNode? {
+        guard let fileURL = propFileURL(filename: attachment.filename, for: createIDHex),
+              let template = loadOrCachePropTemplate(from: fileURL) else {
+            return nil
         }
 
-        let (minB, maxB) = contentNode.boundingBox
+        let contentNode = template.contentNode.clone()
+        contentNode.name = "prop_content_\(socket.rawValue)"
+
+        let minB = template.minB
+        let maxB = template.maxB
         let spanX = Double(maxB.x - minB.x)
         let spanY = Double(maxB.y - minB.y)
         let spanZ = Double(maxB.z - minB.z)
@@ -710,6 +773,29 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
         wrapper.scale = SCNVector3(normScale, normScale, normScale)
         wrapper.addChildNode(rotNode)
         return wrapper
+    }
+
+    /// Updates a live attached prop node's uniform scale in-place on `rigRoot` without rebuilding the scene.
+    @MainActor
+    public static func updateLivePropScale(
+        in rigRoot: SCNNode,
+        socket: NX18MiiPropSocket,
+        scale: Double
+    ) -> Bool {
+        guard let wrapper = rigRoot.childNode(withName: "prop_\(socket.rawValue)", recursively: true),
+              let contentNode = wrapper.childNode(withName: "prop_content_\(socket.rawValue)", recursively: true) else {
+            return false
+        }
+        let (minB, maxB) = contentNode.boundingBox
+        let maxSpan = max(Double(maxB.x - minB.x), max(Double(maxB.y - minB.y), Double(maxB.z - minB.z)))
+        guard maxSpan.isFinite && maxSpan > 1e-6 else { return false }
+        let clampedUserScale = Double(max(0.15, min(3.0, scale)))
+        let normScale = Float((Double(socket.targetSpan) / maxSpan) * clampedUserScale)
+        SCNTransaction.begin()
+        SCNTransaction.animationDuration = 0
+        wrapper.scale = SCNVector3(normScale, normScale, normScale)
+        SCNTransaction.commit()
+        return true
     }
 
     // MARK: - Private Image & Sync Helpers
@@ -849,7 +935,7 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
                 }
                 lock.unlock()
                 var delErr: NSError?
-                coord.coordinate(writingItemAt: remoteDir, options: .forMerging, error: &delErr) { dst in
+                coord.coordinate(writingItemAt: remoteDir, options: .forDeleting, error: &delErr) { dst in
                     if fm.fileExists(atPath: dst.path) {
                         try? fm.removeItem(at: dst)
                     }
@@ -858,15 +944,14 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
             }
 
             lock.lock()
-            let localLoadout = decodeManifestIfPresentUnlocked(dir: localDir).flatMap { $0.isEmpty ? nil : $0 }
+            let localLoadout = decodeManifestIfPresentUnlocked(dir: localDir)
             lock.unlock()
 
             var remoteLoadout: NX18MiiCustomLoadout?
             var rErr: NSError?
             coord.coordinate(readingItemAt: remoteDir.appendingPathComponent("manifest.json"), options: [], error: &rErr) { url in
                 if let data = try? Data(contentsOf: url),
-                   let decoded = try? JSONDecoder().decode(NX18MiiCustomLoadout.self, from: data),
-                   !decoded.isEmpty {
+                   let decoded = try? JSONDecoder().decode(NX18MiiCustomLoadout.self, from: data) {
                     remoteLoadout = decoded
                 }
             }
@@ -890,12 +975,11 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
                 }
                 guard copied,
                       let stagedData = try? Data(contentsOf: stage.appendingPathComponent("manifest.json")),
-                      let stagedManifest = try? JSONDecoder().decode(NX18MiiCustomLoadout.self, from: stagedData),
-                      !stagedManifest.isEmpty else {
+                      let stagedManifest = try? JSONDecoder().decode(NX18MiiCustomLoadout.self, from: stagedData) else {
                     continue
                 }
                 lock.lock()
-                let latestLocal = decodeManifestIfPresentUnlocked(dir: localDir).flatMap { $0.isEmpty ? nil : $0 }
+                let latestLocal = decodeManifestIfPresentUnlocked(dir: localDir)
                 if latestLocal == nil || stagedManifest.updatedAt > latestLocal!.updatedAt {
                     if fm.fileExists(atPath: localDir.path) {
                         if (try? fm.replaceItemAt(localDir, withItemAt: stage, backupItemName: nil, options: .usingNewMetadataOnly)) == nil {

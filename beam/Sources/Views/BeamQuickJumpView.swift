@@ -84,7 +84,7 @@ enum BeamQuickJumpBuilder {
             } else if g.isVirtualCart {
                 primaryAction = .loadCartOnMac(g.id)
                 subtitle = "Virtual Cart · Load on this Mac"
-                symbol = "macbook.and.arrow.down"
+                symbol = "laptopcomputer.and.arrow.down"
                 badge = ".NX"
             } else if g.canConvertToVirtualCart {
                 primaryAction = .convertGameToNX(g.id)

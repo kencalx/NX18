@@ -32,6 +32,10 @@ enum LibraryFilter: String, CaseIterable, Identifiable, Equatable, Sendable {
         }
     }
 
+    static func isSwitch2Game(_ game: LibraryGame) -> Bool {
+        game.identity?.isSwitch2 == true || game.identity?.titleId.uppercased().hasPrefix("0400") == true
+    }
+
     func matches(_ game: LibraryGame, query: String, hasMacBuild: Bool, hasIOSBuild: Bool) -> Bool {
         let passesFilter: Bool = switch self {
         case .all: true
@@ -39,7 +43,7 @@ enum LibraryFilter: String, CaseIterable, Identifiable, Equatable, Sendable {
         case .needsNX: !game.isVirtualCart
         case .mac: hasMacBuild
         case .ios: hasIOSBuild
-        case .switch2: game.identity?.isSwitch2 == true || game.identity?.titleId.uppercased().hasPrefix("0400") == true
+        case .switch2: Self.isSwitch2Game(game)
         }
         guard passesFilter else { return false }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -85,7 +89,7 @@ struct LibraryView: View {
             .needsNX: allGames.filter { !$0.isVirtualCart }.count,
             .mac: allGames.filter { macFlags[$0.id] == true }.count,
             .ios: allGames.filter { iosFlags[$0.id] == true }.count,
-            .switch2: allGames.filter { $0.identity?.isSwitch2 == true || $0.identity?.titleId.uppercased().hasPrefix("0400") == true }.count,
+            .switch2: allGames.filter { LibraryFilter.isSwitch2Game($0) }.count,
         ]
         let effectiveFilter: LibraryFilter = (filter == .needsNX && (counts[.needsNX] ?? 0) == 0) ? .all : filter
         let filteredGames = allGames.filter { g in
@@ -683,18 +687,6 @@ enum NXPlayPicture: String {
         let tid = titleID.uppercased()
         return ((kind == .icon ? cache.appending(path: "icons") : cache).appending(path: "\(tid).jpg"),
                 art.appending(path: tid, directoryHint: .isDirectory).appending(path: "nxplay-\(kind.rawValue).jpg"))
-    }
-    static func image(_ kind: NXPlayPicture, titleID: String, cache: URL = cacheFolder, art: URL = Library.defaultFolder.appending(path: "Art")) -> NSImage? {
-        let fm = FileManager.default
-        let (src, kept) = files(kind, titleID: titleID, cache: cache, art: art)
-        if let img = NSImage(contentsOfFile: src.path) {
-            if !fm.fileExists(atPath: kept.path) {
-                try? fm.createDirectory(at: kept.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? fm.copyItem(at: src, to: kept)
-            }
-            return img
-        }
-        return NSImage(contentsOfFile: kept.path)
     }
 }
 

@@ -624,6 +624,7 @@ impl AcnetGlPipeline {
         if self.alloc_w == w && self.alloc_h == h {
             return true;
         }
+        gl.active_texture(glow::TEXTURE0);
         for tex in [
             self.feat_a[0],
             self.feat_a[1],
@@ -1143,11 +1144,7 @@ impl GlowPostFxRenderer {
                 return;
             }
 
-            let effective_alpha = if res.has_prev_frame {
-                oversample_alpha.clamp(0.0, 0.5)
-            } else {
-                0.0
-            };
+            let effective_alpha = effective_oversample_alpha(mode, res.has_prev_frame, oversample_alpha);
             let prev_bind = if res.has_prev_frame {
                 res.prev_texture
             } else {
@@ -1259,6 +1256,21 @@ impl GlowPostFxRenderer {
     }
 }
 
+/// Gates temporal oversampling off whenever any stylistic or upscaling filter is active:
+/// `prev_tex` stores raw pre-FX / un-upscaled pixels, so blending it against post-FX `curr`
+/// would flicker toward unfiltered pixels on intermediate display refreshes.
+pub(crate) fn effective_oversample_alpha(
+    mode: RayPostFxMode,
+    has_prev_frame: bool,
+    oversample_alpha: f32,
+) -> f32 {
+    if mode == RayPostFxMode::Off && has_prev_frame {
+        oversample_alpha.clamp(0.0, 0.5)
+    } else {
+        0.0
+    }
+}
+
 pub fn make_paint_callback(
     renderer: Arc<Mutex<GlowPostFxRenderer>>,
     draw_rect: egui::Rect,
@@ -1297,6 +1309,22 @@ mod tests {
         assert!(GL330_FRAG.contains("in vec2 v_uv;"));
         assert!(GL330_FRAG.contains("uniform sampler2D tex;"));
         assert!(GL330_FRAG.contains("uniform sampler2D prev_tex;"));
+    }
+
+    #[test]
+    fn oversample_alpha_disabled_for_all_stylistic_and_upscaling_modes() {
+        for mode in RayPostFxMode::ALL {
+            let alpha = effective_oversample_alpha(mode, true, 0.35);
+            if mode == RayPostFxMode::Off {
+                assert!((alpha - 0.35).abs() < 1e-6);
+            } else {
+                assert_eq!(
+                    alpha, 0.0,
+                    "mode {mode:?} must disable oversample_alpha so post-FX curr never flickers toward raw prev_tex"
+                );
+            }
+        }
+        assert_eq!(effective_oversample_alpha(RayPostFxMode::Off, false, 0.35), 0.0);
     }
 
     #[test]

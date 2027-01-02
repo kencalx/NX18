@@ -113,34 +113,105 @@ static void draw_hdr_scene(int k, id<MTLTexture> win) {
     upload_tex(win, buf, 8);
 }
 
-static CAMetalLayer *offscreen_layer(void) {
+static void draw_srgb_midtone(id<MTLTexture> win) {
+    NSUInteger w = win.width, h = win.height;
+    uint8_t *buf = malloc((size_t)w * h * 4);
+    for (NSUInteger i = 0; i < w * h; i++) {
+        buf[4 * i + 0] = 128; buf[4 * i + 1] = 128; buf[4 * i + 2] = 128; buf[4 * i + 3] = 255;
+    }
+    upload_tex(win, buf, 4);
+    free(buf);
+}
+
+static void draw_srgb_720p_partial(int k, id<MTLTexture> win) {
+    const int W = 1280, H = 720;
+    static uint8_t *buf;
+    if (!buf) buf = malloc((size_t)W * H * 4);
+    // Flat static gray background so inactive SIMD-groups stay strictly inactive (_578 == false).
+    for (int j = 0; j < H; j++) {
+        for (int i = 0; i < W; i++) {
+            uint8_t *q = buf + 4 * (j * W + i);
+            q[0] = 96; q[1] = 96; q[2] = 96; q[3] = 255;
+        }
+    }
+    // 16px-tall moving high-contrast band at y in [256, 272): 256 % 32 == 0, so in the 32px-tall
+    // full-res tile covered by each 64-lane zfg_fine_apple32 threadgroup (g_zfg_finest == 2),
+    // SIMD-group 0 (y=256..271) is active while SIMD-group 1 (y=272..287) is inactive!
+    int bx = 180 + k * 32;
+    for (int j = 256; j < 272; j++) {
+        for (int i = bx; i < bx + 160 && i < W; i++) {
+            uint8_t *q = buf + 4 * (j * W + i);
+            int chk = (((i - bx) >> 2) ^ ((j - 256) >> 2)) & 1;
+            q[0] = chk ? 245 : 30; q[1] = chk ? 245 : 30; q[2] = chk ? 245 : 30; q[3] = 255;
+        }
+    }
+    // Also place a 64x64 moving red square at y=416..480 for midpoint verification at 720p.
+    int sx = 240 + k * 32, sy = 416;
+    for (int j = sy; j < sy + 64; j++) {
+        for (int i = sx; i < sx + 64 && i < W; i++) {
+            uint8_t *q = buf + 4 * (j * W + i);
+            uint8_t v = ((((i - sx) >> 3) ^ ((j - sy) >> 3)) & 1) ? 245 : 190;
+            q[0] = v; q[1] = 20; q[2] = 20; q[3] = 255;
+        }
+    }
+    upload_tex(win, buf, 4);
+}
+
+static void center_avg_rgb(id<MTLTexture> t, double *r_out, double *g_out, double *b_out) {
+    NSUInteger row = t.width * 4, bytes = row * t.height;
+    id<MTLBuffer> b = [g_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    T4 *cb = t4_begin(); id<MTL4ComputeCommandEncoder> e = t4_copy(cb); t4_use(cb, t); t4_use(cb, b);
+    [e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(t.width, t.height, 1)
+              toBuffer:b destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:bytes];
+    t4_end(cb, e); t4_wait(cb);
+    const uint8_t *p = b.contents;
+    double sr = 0, sg = 0, sb = 0, cnt = 0;
+    for (NSUInteger j = t.height / 4; j < 3 * t.height / 4; j++) {
+        for (NSUInteger i = t.width / 4; i < 3 * t.width / 4; i++) {
+            const uint8_t *q = p + 4 * (j * t.width + i);   // BGRA8
+            sb += q[0]; sg += q[1]; sr += q[2]; cnt++;
+        }
+    }
+    *r_out = sr / cnt; *g_out = sg / cnt; *b_out = sb / cnt;
+}
+
+static CAMetalLayer *offscreen_layer_sz(NSUInteger w, NSUInteger h) {
     CAMetalLayer *l = [CAMetalLayer layer];
-    l.device = g_dev; l.pixelFormat = MTLPixelFormatBGRA8Unorm; l.framebufferOnly = NO; l.drawableSize = CGSizeMake(OW, OH);
+    l.device = g_dev; l.pixelFormat = MTLPixelFormatBGRA8Unorm; l.framebufferOnly = NO; l.drawableSize = CGSizeMake(w, h);
     return l;
 }
 
-static id<CAMetalDrawable> next_dr(void) {
-    static CAMetalLayer *ls[6]; static int k;
-    CAMetalLayer *l = ls[k % 6];
-    if (!l) { ls[k % 6] = l = offscreen_layer(); [g_q4 addResidencySet:l.residencySet]; }
+static CAMetalLayer *offscreen_layer(void) { return offscreen_layer_sz(OW, OH); }
+
+static id<CAMetalDrawable> next_dr_sz(NSUInteger w, NSUInteger h) {
+    static CAMetalLayer *ls[6]; static NSUInteger lw[6], lh[6]; static int k;
+    int idx = k % 6;
+    if (!ls[idx] || lw[idx] != w || lh[idx] != h) {
+        ls[idx] = offscreen_layer_sz(w, h); lw[idx] = w; lh[idx] = h;
+        [g_q4 addResidencySet:ls[idx].residencySet];
+    }
     k++;
-    return [l nextDrawable];
+    return [ls[idx] nextDrawable];
 }
+
+static id<CAMetalDrawable> next_dr(void) { return next_dr_sz(OW, OH); }
 
 static NvMetalDisplayLinkDelegate *g_delegate;
 static double g_ts;
 static int g_tick;
 static double g_tick_hz = 60.0;
 
-static id<CAMetalDrawable> tick(void) {
+static id<CAMetalDrawable> tick_sz(NSUInteger w, NSUInteger h) {
     FakeLinkUpdateW70 *u = [FakeLinkUpdateW70 new];
-    u.drawable = next_dr();
+    u.drawable = next_dr_sz(w, h);
     double t = g_ts + g_tick++ / g_tick_hz;
     u.targetPresentationTimestamp = t;
     u.targetTimestamp = t + 0.008;
     [g_delegate metalDisplayLink:(CAMetalDisplayLink *)(id)u needsUpdate:(CAMetalDisplayLinkUpdate *)u];
     return u.drawable;
 }
+
+static id<CAMetalDrawable> tick(void) { return tick_sz(OW, OH); }
 
 static void settle(void) {
     pthread_mutex_lock(&g_pq_mu);
@@ -215,6 +286,22 @@ int main(void) { @autoreleasepool {
     CHECK(fabs(cx0 - ex0) <= 3.0 && fabs(cy0 - ey0) <= 3.0 && n0 > SQ * SQ * 0.7, "ZeroFG x2 sRGB places moving square at midpoint");
     CHECK(fabs(cx1 - ex1) <= 1.5 && fabs(cy1 - ey1) <= 1.5, "Real frame F(5) shown accurately on following tick");
 
+    // ---- Test 1b: Uniform (128,128,128) RGBA8_SRGB midtone preservation (no sRGB-vs-linear 128 -> 91 drop) ----
+    for (int k = 0; k < 4; k++) {
+        atomic_fetch_add(&g_cur_frame, 1);
+        draw_srgb_midtone(tex_mtl(&win_srgb));
+        present_enqueue(&win_srgb, per60, NULL, NULL);
+        d0 = tick();
+        d1 = tick();
+        settle();
+    }
+    double mr0, mg0, mb0, mr1, mg1, mb1;
+    center_avg_rgb(d0.texture, &mr0, &mg0, &mb0);
+    center_avg_rgb(d1.texture, &mr1, &mg1, &mb1);
+    printf("ZeroFG sRGB midtone (128,128,128): G=(%.1f, %.1f, %.1f) F=(%.1f, %.1f, %.1f)\n", mr0, mg0, mb0, mr1, mg1, mb1);
+    CHECK(fabs(mr0 - 128.0) <= 4.0 && fabs(mg0 - 128.0) <= 4.0 && fabs(mb0 - 128.0) <= 4.0,
+          "ZeroFG RGBA8_SRGB preserves uniform (128,128,128) midtone within +/-4");
+
     // ---- Test 2: Hard Scene Cut Detection ----
     uint64_t cuts0 = atomic_load(&g_fg_me_cuts);
     atomic_fetch_add(&g_cur_frame, 1);
@@ -256,7 +343,38 @@ int main(void) { @autoreleasepool {
     CHECK(fabs(qx[1] - (sq_x(4) - DX * 0.5 + SQ * 0.5)) <= 3.5, "ZeroFG 4x G_0.50 midpoint matches analytical center");
     CHECK(fabs(mtl_presented_shift(last_tk) - 3.0 / 120.0) < 1e-9, "ZeroFG 4x records exact 3-tick (25 ms) presentation shift for hle_nvn");
 
-    // ---- Test 4: Memory Trim Cleanup ----
+    // ---- Test 4: 1280x720 Partial-Row Motion (exercises zfg_fine_apple32 with g_zfg_finest == 2 and asymmetric SIMD-group activity) ----
+    setenv("DM_FRAMEGEN_MODE", "zerofg", 1);
+    atomic_store(&g_fg_preset_at, 0);
+    (void)fg_power_why();
+    g_link_mode = 1;
+    g_tick_hz = 60.0;
+    g_ts = CACurrentMediaTime() + 20.0;
+    g_tick = 0;
+    g_test_layer = offscreen_layer_sz(1280, 720);
+    mtl_present_layer(1280, 720);
+    tex_t win_720 = make_tex(97003, 1280, 720, NVN_FORMAT_RGBA8_SRGB);
+    mtl_tex_init(&win_720);
+    uint64_t runs720_0 = atomic_load(&g_fg_zfg_runs);
+    for (int k = 0; k < 5; k++) {
+        atomic_fetch_add(&g_cur_frame, 1);
+        draw_srgb_720p_partial(k, tex_mtl(&win_720));
+        present_enqueue(&win_720, per60, NULL, NULL);
+        d0 = tick_sz(1280, 720);
+        d1 = tick_sz(1280, 720);
+        settle();
+    }
+    red_centre(d0.texture, &cx0, &cy0, &n0);
+    red_centre(d1.texture, &cx1, &cy1, &n1);
+    double ex720 = (240 + 4 * 32) - 16.0 + 32.0, ey720 = 416.0 + 32.0;
+    printf("ZeroFG 720p fine_apple32 (finest=%u): G=(%.1f, %.1f, n=%.0f; exp %.1f, %.1f) F=(%.1f, %.1f)\n",
+           g_zfg_finest, cx0, cy0, n0, ex720, ey720, cx1, cy1);
+    CHECK(g_zfg_finest == 2 && atomic_load(&g_fg_zfg_runs) >= runs720_0 + 3,
+          "ZeroFG 1280x720 executes zfg_fine_apple32 (g_zfg_finest == 2) cleanly under partial-row SIMD-group divergence");
+    CHECK(fabs(cx0 - ex720) <= 4.0 && fabs(cy0 - ey720) <= 4.0 && n0 > 64 * 64 * 0.7,
+          "ZeroFG 1280x720 zfg_fine_apple32 places moving square accurately at midpoint");
+
+    // ---- Test 5: Memory Trim Cleanup ----
     fg_trim(3, g_fence);
     CHECK(!fg_zfg_link_held(), "Background memory trim releases all ZeroFG working resources cleanly");
 

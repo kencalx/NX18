@@ -755,11 +755,6 @@ enum BeamIOSInstaller {
         return Int64(sz)
     }
 
-    /// Returns the discovered RomFS image size in bytes, if present in the game's work folder or staged bundle.
-    @MainActor static func romfsSizeBytes(for game: LibraryGame, settings: BeamSettings) -> Int64? {
-        romfsSizeBytesSync(game: game, buildSpace: settings.buildSpace)
-    }
-
     nonisolated static func findRomFSImage(workDir: URL, stagedApp: URL?) -> URL? {
         let fm = FileManager.default
         let stamp = workDir.appending(path: "romfs_image_path.txt")

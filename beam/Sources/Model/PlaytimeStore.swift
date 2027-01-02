@@ -115,10 +115,6 @@ final class PlaytimeStore {
         sessions(for: titleID).map(\.endedAt).max()
     }
 
-    func recentSessions(limit: Int = 10) -> [PlaytimeSession] {
-        Array(ledger.sessions.prefix(limit))
-    }
-
     nonisolated static func formatDuration(_ seconds: TimeInterval) -> String {
         let total = max(0, Int(seconds.rounded()))
         if total < 60 { return "\(total)s" }

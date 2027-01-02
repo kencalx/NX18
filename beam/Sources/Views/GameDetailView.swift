@@ -289,7 +289,7 @@ private struct GameHeroCard: View {
                         Button("Settings", systemImage: "slider.horizontal.3", action: onOpenSettings)
                             .buttonStyle(.glass)
                     } else {
-                        Button(isLoadingVC ? "Loading…" : "Load on This Mac", systemImage: "macbook.and.arrow.down") {
+                        Button(isLoadingVC ? "Loading…" : "Load on This Mac", systemImage: "laptopcomputer.and.arrow.down") {
                             let chosen = selectedVersion ?? vcManager.inspections[game.id]?.playablePayload?.defaultVersion ?? game.identity?.packs
                             vcManager.loadCartOnMac(
                                 gameID: game.id,

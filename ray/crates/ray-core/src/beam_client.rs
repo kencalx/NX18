@@ -1284,13 +1284,45 @@ pub fn discover_lan_hosts(timeout: Duration) -> Vec<DiscoveredBeamHost> {
 }
 
 fn extract_url_host(base_url: &str) -> Option<String> {
-    let s = base_url
-        .trim()
+    let trimmed = base_url.trim();
+    let s = trimmed
         .strip_prefix("http://")
-        .or_else(|| base_url.trim().strip_prefix("https://"))?;
+        .or_else(|| trimmed.strip_prefix("https://"))?;
     let host_port = s.split('/').next()?;
     if let Some(rest) = host_port.strip_prefix('[') {
-        return rest.split(']').next().map(|x| x.to_string());
+        let (host, _) = rest.split_once(']')?;
+        let host = host.trim();
+        return (!host.is_empty()).then(|| host.to_string());
     }
-    host_port.split(':').next().map(|x| x.to_string())
+    if host_port.parse::<std::net::IpAddr>().is_ok() {
+        return Some(host_port.to_string());
+    }
+    let host = host_port.split(':').next()?.trim();
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_url_host;
+
+    #[test]
+    fn extract_url_host_handles_ipv4_ipv6_and_hostnames() {
+        assert_eq!(
+            extract_url_host("http://192.168.1.50:41818/api"),
+            Some("192.168.1.50".to_string())
+        );
+        assert_eq!(
+            extract_url_host("http://[2001:db8::1]:41818/api"),
+            Some("2001:db8::1".to_string())
+        );
+        assert_eq!(
+            extract_url_host("https://[::1]/"),
+            Some("::1".to_string())
+        );
+        assert_eq!(
+            extract_url_host("http://macbook.local:41818"),
+            Some("macbook.local".to_string())
+        );
+        assert_eq!(extract_url_host("http://[2001:db8::1"), None);
+    }
 }

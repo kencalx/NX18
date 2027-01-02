@@ -75,13 +75,9 @@ enum GameManual {
         default: return false
         }
     }
-    /// The Finder's Move to Trash for one file, coordinated
+    /// Removes one manual copy (coordinated: tries Trash first and falls back when TCC blocks `~/.Trash`)
     static func trashItem(_ u: URL) -> Bool {
-        var done = false, err: NSError?
-        NSFileCoordinator(filePresenter: nil).coordinate(writingItemAt: u, options: .forDeleting, error: &err) { d in
-            done = (try? FileManager.default.trashItem(at: d, resultingItemURL: nil)) != nil
-        }
-        return done
+        (try? Album.deleteItem(at: u)) != nil
     }
 
     /// A manual still in iCloud brought down before a build: a coordinated read, which makes iCloud download it and waits. Blocks: run it off the main thread

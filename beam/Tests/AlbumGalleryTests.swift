@@ -168,4 +168,68 @@ enum AlbumFixtures {
         let listed = Album.read(rec.deletingLastPathComponent(), place: .mac, captures: true, download: false)
         #expect(listed.count == 3 && listed.allSatisfy { $0.kind == .recording }, "nothing half-written left in the folder")
     }
+
+    @Test func deleteItemRemovesCaptureAndCachedThumbnail() async throws {
+        let dir = AlbumFixtures.folder(); defer { try? FileManager.default.removeItem(at: dir) }
+        let shot = dir.appending(path: "Captures/2026-12-28 17.10.49.heic")
+        let cache = dir.appending(path: "cache")
+        try AlbumFixtures.heic(shot)
+        let thumb = await AlbumThumbnails.thumbnail(for: shot, kind: .screenshot, folder: cache)
+        #expect(thumb != nil)
+        let key = try #require(AlbumThumbnails.key(for: shot))
+        let thumbFile = AlbumThumbnails.cacheFile(key, in: cache)
+        #expect(FileManager.default.fileExists(atPath: thumbFile.path))
+
+        try Album.deleteItem(at: shot, thumbnailFolder: cache)
+        #expect(!FileManager.default.fileExists(atPath: shot.path))
+        #expect(!FileManager.default.fileExists(atPath: thumbFile.path))
+    }
+
+    @Test func deleteItemRemovesICloudPlaceholder() throws {
+        let dir = AlbumFixtures.folder(); defer { try? FileManager.default.removeItem(at: dir) }
+        let captures = dir.appending(path: "Captures", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        let placeholder = captures.appending(path: ".2026-12-28 17.10.49.heic.icloud")
+        try Data("placeholder".utf8).write(to: placeholder)
+        #expect(FileManager.default.fileExists(atPath: placeholder.path))
+
+        try Album.deleteItem(
+            at: captures.appending(path: "2026-12-28 17.10.49.heic"),
+            thumbnailFolder: dir.appending(path: "cache")
+        )
+        #expect(!FileManager.default.fileExists(atPath: placeholder.path))
+    }
+
+    @MainActor @Test func browserDeleteAdvancesAndClosesWhenEmpty() async throws {
+        let dir = AlbumFixtures.folder(); defer { try? FileManager.default.removeItem(at: dir) }
+        let a = dir.appending(path: "Captures/a.heic")
+        let b = dir.appending(path: "Captures/b.heic")
+        try AlbumFixtures.heic(a)
+        try AlbumFixtures.heic(b)
+        let now = Date.now
+        let itemA = AlbumItem(url: a, kind: .screenshot, place: .mac, date: now)
+        let itemB = AlbumItem(url: b, kind: .screenshot, place: .mac, date: now.addingTimeInterval(-10))
+
+        let browser = AlbumBrowser {
+            [AlbumBrowser.Group(id: "today", title: "Today", items: [itemA, itemB])]
+        }
+        await browser.reload()
+        #expect(browser.items.count == 2)
+
+        browser.open(0)
+        browser.mode = .confirmDelete
+        await browser.deleteCurrent()
+        #expect(browser.items.count == 1)
+        #expect(browser.viewing == 0)
+        #expect(browser.mode == .look)
+        #expect(browser.message == nil)
+        #expect(!FileManager.default.fileExists(atPath: a.path))
+
+        browser.mode = .confirmDelete
+        await browser.deleteCurrent()
+        #expect(browser.items.isEmpty)
+        #expect(browser.viewing == nil)
+        #expect(browser.mode == .grid)
+        #expect(!FileManager.default.fileExists(atPath: b.path))
+    }
 }

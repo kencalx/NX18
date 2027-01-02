@@ -18,43 +18,54 @@ JSONDecoder = _stdlib_json.JSONDecoder
 
 _MSGSPEC_DECODE = None
 _MSGSPEC_ENCODE = None
+_MSGSPEC_DECODE_ERROR: type[Exception] = _stdlib_json.JSONDecodeError
 _ORJSON = None
+_ORJSON_DECODE_ERROR: type[Exception] = _stdlib_json.JSONDecodeError
 BACKEND = 'json'
 
 try:
+    import msgspec as _msgspec  # pyright: ignore[reportMissingImports]
     import msgspec.json as _ms_json  # pyright: ignore[reportMissingImports]
 
     _MSGSPEC_DECODE = _ms_json.decode
     _MSGSPEC_ENCODE = _ms_json.encode
+    _MSGSPEC_DECODE_ERROR = _msgspec.DecodeError
     BACKEND = 'msgspec'
 except Exception:
     try:
         import orjson as _oj  # pyright: ignore[reportMissingImports]
 
         _ORJSON = _oj
+        _ORJSON_DECODE_ERROR = _oj.JSONDecodeError
         BACKEND = 'orjson'
     except Exception:
         pass
 
 
-def loads(data):
+def loads(data, **kwargs):
     """Parse JSON from `bytes`, `bytearray`, `memoryview`, or `str`."""
-    if _MSGSPEC_DECODE is not None:
-        try:
-            return _MSGSPEC_DECODE(data)
-        except Exception as exc:
-            raise _stdlib_json.JSONDecodeError(str(exc), '', 0) from exc
-    if _ORJSON is not None:
-        try:
-            return _ORJSON.loads(data)
-        except Exception as exc:
-            raise _stdlib_json.JSONDecodeError(str(exc), '', 0) from exc
-    return _stdlib_json.loads(data)
+    if not kwargs:
+        if _MSGSPEC_DECODE is not None:
+            try:
+                return _MSGSPEC_DECODE(data)
+            except _MSGSPEC_DECODE_ERROR as exc:
+                raise _stdlib_json.JSONDecodeError(str(exc), '', 0) from exc
+        if _ORJSON is not None:
+            try:
+                return _ORJSON.loads(data)
+            except _ORJSON_DECODE_ERROR as exc:
+                raise _stdlib_json.JSONDecodeError(str(exc), '', 0) from exc
+    if isinstance(data, memoryview):
+        data = bytes(data)
+    try:
+        return _stdlib_json.loads(data, **kwargs)
+    except UnicodeDecodeError as exc:
+        raise _stdlib_json.JSONDecodeError(str(exc), '', 0) from exc
 
 
-def load(fp):
+def load(fp, **kwargs):
     """Parse JSON from a binary or text file-like object."""
-    return loads(fp.read())
+    return loads(fp.read(), **kwargs)
 
 
 def _is_compact_fast_path(kwargs) -> bool:

@@ -723,27 +723,6 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_startStreamSession(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_nx18_ray_RayBridge_pollVideoFrame(
-    env: JNIEnv,
-    _cls: JClass,
-) -> jbyteArray {
-    // Wire format: [codec:u8][flags:u8][pts_us:u32_le][bytes...]
-    // flags: bits 0..1: 0 = delta frame, 1 = keyframe, 2 = codec config CSD; bit 2 = 10-bit; bit 3 = HDR10
-    let item = stream_rt().video_q.lock().ok().and_then(|mut q| q.pop_front());
-    let Some(v) = item else {
-        return std::ptr::null_mut();
-    };
-    let mut out = Vec::with_capacity(6 + v.data.len());
-    out.push(v.codec);
-    out.push(v.flags);
-    out.extend_from_slice(&v.pts_us.to_le_bytes());
-    out.extend_from_slice(&v.data);
-    env.byte_array_from_slice(&out)
-        .map(|a| a.into_raw())
-        .unwrap_or(std::ptr::null_mut())
-}
-
-#[no_mangle]
 pub extern "system" fn Java_org_nx18_ray_RayBridge_waitVideoFrameInto(
     env: JNIEnv,
     _cls: JClass,
@@ -794,37 +773,11 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_waitVideoFrameInto(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_nx18_ray_RayBridge_getVideoQueueDepth(
-    _env: JNIEnv,
-    _cls: JClass,
-) -> jint {
-    stream_rt()
-        .video_q
-        .lock()
-        .map(|q| q.len() as jint)
-        .unwrap_or(0)
-}
-
-#[no_mangle]
 pub extern "system" fn Java_org_nx18_ray_RayBridge_wakeVideoWaiters(
     _env: JNIEnv,
     _cls: JClass,
 ) {
     stream_rt().video_cv.notify_all();
-}
-
-#[no_mangle]
-pub extern "system" fn Java_org_nx18_ray_RayBridge_isNativeAAudioActive(
-    _env: JNIEnv,
-    _cls: JClass,
-) -> jboolean {
-    let active = stream_rt()
-        .aaudio
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|a| a.is_active()))
-        .unwrap_or(false);
-    if active { 1 } else { 0 }
 }
 
 #[no_mangle]
@@ -855,18 +808,6 @@ pub extern "system" fn Java_org_nx18_ray_RayBridge_setNativeAudioActive(
         }
     }
     0
-}
-
-#[no_mangle]
-pub extern "system" fn Java_org_nx18_ray_RayBridge_requestIdr(
-    _env: JNIEnv,
-    _cls: JClass,
-) {
-    if let Ok(guard) = stream_rt().worker.lock() {
-        if let Some(st) = guard.as_ref() {
-            st.request_idr();
-        }
-    }
 }
 
 #[no_mangle]

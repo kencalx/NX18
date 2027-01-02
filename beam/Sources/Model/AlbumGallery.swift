@@ -10,6 +10,55 @@ import UniformTypeIdentifiers
 extension Album {
     /// Ask iCloud for a file it has not brought down yet: only when the player opens it, never for the whole Album
     static func fetch(_ url: URL) { try? FileManager.default.startDownloadingUbiquitousItem(at: url) }
+
+    /// Whether an error from `FileManager.trashItem` means `~/.Trash` is unavailable (e.g. macOS TCC `513`
+    /// `NSFileWriteNoPermissionError` for non-sandboxed Hardened Runtime apps without Full Disk Access, or a
+    /// volume that does not support a Trash folder).
+    static func isTrashUnavailableError(_ error: NSError) -> Bool {
+        if error.domain == NSCocoaErrorDomain &&
+            (error.code == CocoaError.fileWriteNoPermission.rawValue || error.code == CocoaError.featureUnsupported.rawValue) {
+            return true
+        }
+        if error.domain == NSPOSIXErrorDomain && (error.code == Int(EPERM) || error.code == Int(EACCES)) {
+            return true
+        }
+        if error.domain == NSOSStatusErrorDomain && (error.code == -54 || error.code == -5000) {
+            return true
+        }
+        return false
+    }
+
+    /// Coordinated delete for an Album capture, document, manual copy, or build folder: tries Trash first and
+    /// falls back to `removeItem` when `~/.Trash` is blocked by TCC or unsupported on the volume. Also handles
+    /// undownloaded `.icloud` placeholders and removes any cached thumbnail.
+    static func deleteItem(at url: URL, thumbnailFolder: URL = AlbumThumbnails.folder) throws {
+        let thumbKey = AlbumThumbnails.key(for: url)
+        var coordError: NSError?
+        var invoked = false
+        var opError: Error?
+        NSFileCoordinator(filePresenter: nil).coordinate(writingItemAt: url, options: .forDeleting, error: &coordError) { d in
+            invoked = true
+            let fm = FileManager.default
+            let placeholder = d.deletingLastPathComponent().appending(path: ".\(d.lastPathComponent).icloud")
+            let target = (!fm.fileExists(atPath: d.path) && fm.fileExists(atPath: placeholder.path)) ? placeholder : d
+            do {
+                try fm.trashItem(at: target, resultingItemURL: nil)
+            } catch let err as NSError where isTrashUnavailableError(err) {
+                do {
+                    try fm.removeItem(at: target)
+                } catch {
+                    opError = error
+                }
+            } catch {
+                opError = error
+            }
+        }
+        if let opError { throw opError }
+        if !invoked { throw coordError ?? CocoaError(.fileWriteUnknown) }
+        if let thumbKey {
+            try? FileManager.default.removeItem(at: AlbumThumbnails.cacheFile(thumbKey, in: thumbnailFolder))
+        }
+    }
 }
 
 /// The gallery's groups: days for one game, games for the all-games Album

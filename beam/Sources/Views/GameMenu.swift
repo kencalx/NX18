@@ -37,7 +37,7 @@ struct GameContextMenu: View {
                 if mac {
                     Button("Play on This Mac", systemImage: "play.fill") { library.play(g.id) }.disabled(library.playing != nil)
                 } else {
-                    Button("Load on This Mac", systemImage: "macbook.and.arrow.down") {
+                    Button("Load on This Mac", systemImage: "laptopcomputer.and.arrow.down") {
                         let chosen = vcManager.inspections[g.id]?.playablePayload?.defaultVersion ?? g.identity?.packs
                         vcManager.loadCartOnMac(gameID: g.id, library: library, mountMode: .virtual, version: chosen)
                     }

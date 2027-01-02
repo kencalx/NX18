@@ -97,6 +97,8 @@ public struct NX18MiiStudioDashboardCard: View {
     @State private var feedbackIsError = false
     @State private var isSyncingMac = false
 
+    public var showHeaderTitle: Bool
+
     #if os(iOS)
     public var onSyncMiisFromMac: (() async -> (Bool, String))?
     public var onPullMiiModelFromMac: (() async -> (Bool, String))?
@@ -104,11 +106,13 @@ public struct NX18MiiStudioDashboardCard: View {
     public var prodKeysProvider: (() -> URL?)?
 
     public init(
+        showHeaderTitle: Bool = true,
         macPaired: Bool = false,
         onSyncMiisFromMac: (() async -> (Bool, String))? = nil,
         onPullMiiModelFromMac: (() async -> (Bool, String))? = nil,
         prodKeysProvider: (() -> URL?)? = nil
     ) {
+        self.showHeaderTitle = showHeaderTitle
         self.macPaired = macPaired
         self.onSyncMiisFromMac = onSyncMiisFromMac
         self.onPullMiiModelFromMac = onPullMiiModelFromMac
@@ -117,7 +121,8 @@ public struct NX18MiiStudioDashboardCard: View {
     #else
     public var prodKeysProvider: (() -> URL?)?
 
-    public init(prodKeysProvider: (() -> URL?)? = nil) {
+    public init(showHeaderTitle: Bool = true, prodKeysProvider: (() -> URL?)? = nil) {
+        self.showHeaderTitle = showHeaderTitle
         self.prodKeysProvider = prodKeysProvider
     }
     #endif
@@ -169,21 +174,31 @@ public struct NX18MiiStudioDashboardCard: View {
 
     private var headerRow: some View {
         HStack(spacing: 10) {
-            Image(systemName: "person.crop.rectangle.stack.fill")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(NX18Palette.cyan)
-                .frame(width: 30, height: 30)
-                .background(NX18Palette.cyan.opacity(0.16), in: Circle())
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Mii Studio & 3D Assets")
-                    .font(.headline)
+            if showHeaderTitle {
+                Image(systemName: "person.crop.rectangle.stack.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(NX18Palette.cyan)
+                    .frame(width: 30, height: 30)
+                    .background(NX18Palette.cyan.opacity(0.16), in: Circle())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Mii Studio & 3D Assets")
+                        .font(.headline)
+                    Text("\(store.miis.count) / \(NX18MiiStore.maxActiveMiis) Miis · Primary Mii also signs scanned Amiibos")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
                 Text("\(store.miis.count) / \(NX18MiiStore.maxActiveMiis) Miis · Primary Mii also signs scanned Amiibos")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer()
+            Spacer(minLength: 8)
             Text(store.hasMiiModelAssets ? "3D Ready" : "2D Mode")
                 .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+                .fixedSize()
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background((store.hasMiiModelAssets ? Color.green : NX18Palette.cyan).opacity(0.18), in: Capsule())
@@ -271,13 +286,75 @@ public struct NX18MiiStudioDashboardCard: View {
         }
     }
 
+    #if os(iOS)
+    private func iosChipLabel(
+        _ title: String,
+        systemImage: String,
+        prominent: Bool = false,
+        expand: Bool = true
+    ) -> some View {
+        Label(title, systemImage: systemImage)
+            .nxFont(.caption, weight: .bold)
+            .lineLimit(1)
+            .minimumScaleFactor(0.82)
+            .foregroundStyle(prominent ? GateColor.ink : GateColor.text)
+            .frame(maxWidth: expand ? .infinity : nil)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(Capsule().fill(prominent ? GateColor.chosen : GateColor.well))
+            .overlay(Capsule().strokeBorder(prominent ? Color.clear : GateColor.hairline, lineWidth: 1))
+    }
+    #endif
+
+    @ViewBuilder
     private var actionButtonsRow: some View {
+        #if os(iOS)
+        let cols = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+        LazyVGrid(columns: cols, spacing: 8) {
+            Button {
+                let fresh = NX18MiiCharInfo.random(nickname: "Player")
+                editingMii = fresh
+            } label: {
+                iosChipLabel("Create Mii", systemImage: "plus.circle.fill", prominent: true)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                showImportSheet = true
+            } label: {
+                iosChipLabel("Import Code / File…", systemImage: "square.and.arrow.down")
+            }
+            .buttonStyle(.plain)
+
+            if let primary = store.primaryMii {
+                Button {
+                    viewingMii = primary
+                } label: {
+                    iosChipLabel("3D Viewer", systemImage: "camera.viewfinder")
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    let model3D = store.hasMiiModelAssets
+                        ? (NX18MiiModel3D.cachedDefaultModel() ?? NX18MiiModel3D.load(from: store.modelRoot))
+                        : nil
+                    let ok = NX18MiiAvatarExporter.applyToProfile(primary, prefer3D: model3D != nil, model3D: model3D)
+                    feedbackIsError = !ok
+                    feedback = ok ? "Applied \(primary.nickname) as your NX 18 Profile avatar." : "Could not export Mii avatar JPEG."
+                } label: {
+                    iosChipLabel("Use as Avatar", systemImage: "person.crop.circle.badge.checkmark")
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        #else
         HStack(spacing: 8) {
             Button {
                 let fresh = NX18MiiCharInfo.random(nickname: "Player")
                 editingMii = fresh
             } label: {
                 Label("Create Mii", systemImage: "plus.circle.fill")
+                    .lineLimit(1)
             }
             .buttonStyle(.borderedProminent)
             .tint(NX18Palette.cyan)
@@ -286,6 +363,7 @@ public struct NX18MiiStudioDashboardCard: View {
                 showImportSheet = true
             } label: {
                 Label("Import Code / File…", systemImage: "square.and.arrow.down")
+                    .lineLimit(1)
             }
             .buttonStyle(.bordered)
 
@@ -294,6 +372,7 @@ public struct NX18MiiStudioDashboardCard: View {
                     viewingMii = primary
                 } label: {
                     Label("3D Viewer", systemImage: "camera.viewfinder")
+                        .lineLimit(1)
                 }
                 .buttonStyle(.bordered)
 
@@ -306,11 +385,86 @@ public struct NX18MiiStudioDashboardCard: View {
                     feedback = ok ? "Applied \(primary.nickname) as your NX 18 Profile avatar." : "Could not export Mii avatar JPEG."
                 } label: {
                     Label("Use as Avatar", systemImage: "person.crop.circle.badge.checkmark")
+                        .lineLimit(1)
                 }
                 .buttonStyle(.bordered)
             }
         }
+        #endif
     }
+
+    #if os(iOS)
+    @ViewBuilder
+    private func iosMiiModelAssetChips(expand: Bool) -> some View {
+        Menu {
+            Button {
+                NX18IOSDocumentPicker.presentFiles(asCopy: true) { urls in
+                    handleMiiModelImport(.success(urls))
+                }
+            } label: {
+                Label("Choose File (.zip / .nca)…", systemImage: "zipper.page")
+            }
+            Button {
+                NX18IOSDocumentPicker.presentFolder { url in
+                    handleMiiModelImport(.success([url]))
+                }
+            } label: {
+                Label("Choose MiiModel Folder…", systemImage: "folder")
+            }
+        } label: {
+            iosChipLabel(
+                store.hasMiiModelAssets ? "Re-import MiiModel…" : "Import MiiModel…",
+                systemImage: "cube.transparent",
+                expand: expand
+            )
+            .fixedSize(horizontal: !expand, vertical: false)
+        }
+        .buttonStyle(.plain)
+        .disabled(store.isImportingModel)
+
+        if macPaired {
+            Button {
+                guard !isSyncingMac else { return }
+                isSyncingMac = true
+                Task {
+                    defer { isSyncingMac = false }
+                    if let syncFn = onSyncMiisFromMac {
+                        let (ok, msg) = await syncFn()
+                        feedbackIsError = !ok
+                        feedback = msg
+                    }
+                }
+            } label: {
+                iosChipLabel("Sync Miis", systemImage: "arrow.trianglehead.2.clockwise.rotate.90", expand: expand)
+                    .fixedSize(horizontal: !expand, vertical: false)
+            }
+            .buttonStyle(.plain)
+            .disabled(isSyncingMac)
+
+            if !store.hasMiiModelAssets, let pullFn = onPullMiiModelFromMac {
+                Button {
+                    guard !isSyncingMac else { return }
+                    isSyncingMac = true
+                    Task {
+                        defer { isSyncingMac = false }
+                        let (ok, msg) = await pullFn()
+                        if ok {
+                            NX18MiiModel3D.invalidateCachedDefaultModel()
+                            NX18MiiPortraitCache.invalidateAll()
+                        }
+                        feedbackIsError = !ok
+                        feedback = msg
+                    }
+                } label: {
+                    iosChipLabel("Pull 3D from Mac", systemImage: "desktopcomputer.and.arrow.down", prominent: true, expand: expand)
+                        .fixedSize(horizontal: !expand, vertical: false)
+                }
+                .buttonStyle(.plain)
+                .disabled(isSyncingMac)
+            }
+        }
+    }
+    #endif
 
     private var miiModelAssetsRow: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -330,81 +484,27 @@ public struct NX18MiiStudioDashboardCard: View {
                     ProgressView().controlSize(.small)
                 }
             }
-            HStack(spacing: 8) {
-                #if os(iOS)
-                Menu {
-                    Button {
-                        NX18IOSDocumentPicker.presentFiles(asCopy: true) { urls in
-                            handleMiiModelImport(.success(urls))
-                        }
-                    } label: {
-                        Label("Choose File (.zip / .nca)…", systemImage: "zipper.page")
-                    }
-                    Button {
-                        NX18IOSDocumentPicker.presentFolder { url in
-                            handleMiiModelImport(.success([url]))
-                        }
-                    } label: {
-                        Label("Choose MiiModel Folder…", systemImage: "folder")
-                    }
-                } label: {
-                    Label(store.hasMiiModelAssets ? "Re-import MiiModel…" : "Import MiiModel / Firmware…", systemImage: "cube.transparent")
+            #if os(iOS)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    iosMiiModelAssetChips(expand: false)
                 }
-                .buttonStyle(.bordered)
-                .disabled(store.isImportingModel)
-                #else
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                    iosMiiModelAssetChips(expand: true)
+                }
+            }
+            #else
+            HStack(spacing: 8) {
                 Button {
                     showModelImporter = true
                 } label: {
                     Label(store.hasMiiModelAssets ? "Re-import MiiModel…" : "Import MiiModel / Firmware…", systemImage: "cube.transparent")
+                        .lineLimit(1)
                 }
                 .buttonStyle(.bordered)
                 .disabled(store.isImportingModel)
-                #endif
-
-                #if os(iOS)
-                if macPaired {
-                    Button {
-                        guard !isSyncingMac else { return }
-                        isSyncingMac = true
-                        Task {
-                            defer { isSyncingMac = false }
-                            if let syncFn = onSyncMiisFromMac {
-                                let (ok, msg) = await syncFn()
-                                feedbackIsError = !ok
-                                feedback = msg
-                            }
-                        }
-                    } label: {
-                        Label("Sync Miis", systemImage: "arrow.trianglehead.2.clockwise.rotate.90")
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(isSyncingMac)
-
-                    if !store.hasMiiModelAssets, let pullFn = onPullMiiModelFromMac {
-                        Button {
-                            guard !isSyncingMac else { return }
-                            isSyncingMac = true
-                            Task {
-                                defer { isSyncingMac = false }
-                                let (ok, msg) = await pullFn()
-                                if ok {
-                                    NX18MiiModel3D.invalidateCachedDefaultModel()
-                                    NX18MiiPortraitCache.invalidateAll()
-                                }
-                                feedbackIsError = !ok
-                                feedback = msg
-                            }
-                        } label: {
-                            Label("Pull 3D from Mac", systemImage: "desktopcomputer.and.arrow.down")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(NX18Palette.cyan)
-                        .disabled(isSyncingMac)
-                    }
-                }
-                #endif
             }
+            #endif
         }
     }
 
@@ -460,8 +560,25 @@ public struct NX18MiiStudioDashboardCard: View {
         #endif
     }
 
+    #if os(iOS)
+    private func cleanupStagedPickedURL(_ url: URL) {
+        let stagingRoot = NX18IOSDocumentPicker.fileStagingRootURL.standardizedFileURL.path + "/"
+        let std = url.standardizedFileURL
+        guard std.path.hasPrefix(stagingRoot) else { return }
+        let parent = std.deletingLastPathComponent()
+        if parent.standardizedFileURL.path.hasPrefix(stagingRoot) {
+            try? FileManager.default.removeItem(at: parent)
+        } else {
+            try? FileManager.default.removeItem(at: std)
+        }
+    }
+    #endif
+
     private func handleMiiFileImport(_ result: Result<[URL], Error>) {
         guard case .success(let urls) = result, let url = urls.first else { return }
+        #if os(iOS)
+        defer { cleanupStagedPickedURL(url) }
+        #endif
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         do {
@@ -482,9 +599,13 @@ public struct NX18MiiStudioDashboardCard: View {
         let keysURL = prodKeysProvider?()
         Task {
             defer {
-                if keysURL?.lastPathComponent == "nx18_mii_vault_keys.tmp", let u = keysURL {
+                if let u = keysURL,
+                   u.lastPathComponent.hasPrefix("nx18_mii_vault_keys_") || u.lastPathComponent == "nx18_mii_vault_keys.tmp" {
                     try? FileManager.default.removeItem(at: u)
                 }
+                #if os(iOS)
+                cleanupStagedPickedURL(url)
+                #endif
             }
             do {
                 try await store.importMiiModel(from: url, prodKeysURL: keysURL)
@@ -557,9 +678,11 @@ public struct NX18MiiStudioEditorSheet: View {
     }
 
     private var topBar: some View {
+        #if os(macOS)
         HStack(spacing: 12) {
             Text(isNew ? "Create Mii" : "Edit Mii — \(draft.nickname)")
                 .font(.title3.weight(.bold))
+                .lineLimit(1)
             Spacer()
             if model3D != nil {
                 Picker("Preview", selection: $use3DPreview) {
@@ -584,6 +707,45 @@ public struct NX18MiiStudioEditorSheet: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
+        #else
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                Text(isNew ? "Create Mii" : "Edit \(draft.nickname)")
+                    .font(.headline.weight(.bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Spacer(minLength: 8)
+                Button("Cancel") { dismiss() }
+                    .font(.subheadline.weight(.medium))
+            }
+            HStack(spacing: 10) {
+                if model3D != nil {
+                    Picker("Preview", selection: $use3DPreview) {
+                        Text("3D").tag(true)
+                        Text("2D").tag(false)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 96)
+                }
+                Spacer(minLength: 0)
+                Button {
+                    draft = NX18MiiCharInfo.random(
+                        gender: Int(draft.gender),
+                        preserveID: draft.createIDBytes,
+                        nickname: draft.nickname
+                    )
+                } label: {
+                    Label("Randomize", systemImage: "dice.fill")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        #endif
     }
 
     @ViewBuilder

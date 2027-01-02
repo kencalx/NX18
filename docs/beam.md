@@ -20,7 +20,7 @@ A full-screen, controller-first console interface supporting Dark and Light Liqu
 - Optional **Menu Sounds**, idle **Rest Screen** with key-art crossfades, and toast cards when builds or installs finish.
 
 ### Album & Replay Clips
-View screenshots (`.heic` and `.png`), full recordings (`.mov`), and **30-second Replay Clips** grouped by game or date. Supports **Trim** (non-destructive copy), Quick Look for guides/maps, iCloud placeholder downloads, Share, Show in Finder, and Move to Trash.
+View screenshots (`.heic` and `.png`), full recordings (`.mov`), and **30-second Replay Clips** grouped by game or date. Supports **Trim** (non-destructive copy), Quick Look for guides/maps, iCloud placeholder downloads, Share, Show in Finder, and Delete.
 
 ## iPhone & iPad Beam
 

@@ -198,7 +198,6 @@ struct JitterQueueState {
     in_underrun: bool,
     first_arrival: Option<Instant>,
     last_arrival: Option<Instant>,
-    last_present_at: Option<Instant>,
     next_due: Option<Instant>,
     underruns_in_window: u32,
     clean_windows: u32,
@@ -238,7 +237,6 @@ impl DecodedFrameQueue {
                 in_underrun: false,
                 first_arrival: None,
                 last_arrival: None,
-                last_present_at: None,
                 next_due: None,
                 underruns_in_window: 0,
                 clean_windows: 0,
@@ -288,7 +286,6 @@ impl DecodedFrameQueue {
             st.in_underrun = false;
             st.first_arrival = None;
             st.last_arrival = None;
-            st.last_present_at = None;
             st.next_due = None;
             st.arrival_jitter_ring = [0.0; 64];
             st.arrival_jitter_count = 0;
@@ -394,20 +391,9 @@ impl DecodedFrameQueue {
         if let Some(due) = st.next_due {
             if now + Duration::from_micros(750) < due {
                 let wait = due.saturating_duration_since(now).max(Duration::from_millis(1));
-                let oversample_alpha = st
-                    .last_present_at
-                    .map(|t0| {
-                        let frac = (now.saturating_duration_since(t0).as_secs_f32()
-                            / base_period.as_secs_f32().max(1e-4))
-                        .clamp(0.0, 1.0);
-                        if frac > 0.08 && frac < 0.85 {
-                            ((1.0 - frac) * 0.35).clamp(0.0, 0.35)
-                        } else {
-                            0.0
-                        }
-                    })
-                    .unwrap_or(0.0);
-                return (None, oversample_alpha, wait);
+                // Once frame_N is displayed at 100% (alpha = 0.0 on pop), never step backward
+                // toward frame_{N-1} on intermediate refreshes.
+                return (None, 0.0, wait);
             }
         }
 
@@ -427,7 +413,6 @@ impl DecodedFrameQueue {
                 _ => now + step,
             };
             st.next_due = Some(next_due);
-            st.last_present_at = Some(now);
             let wait = next_due
                 .saturating_duration_since(now)
                 .max(Duration::from_millis(1));
@@ -1386,5 +1371,33 @@ mod tests {
         // Jitter spike immediately raises target depth >= 2
         q.update_network_jitter_at(22.0, 60, t0 + Duration::from_secs(8));
         assert!(q.snapshot_depths().1 >= 2, "jitter spike must restore buffer headroom");
+    }
+
+    #[test]
+    fn pacer_oversample_alpha_never_steps_backward_after_pop() {
+        let q = DecodedFrameQueue::new();
+        let t0 = Instant::now();
+        let dummy = || DecodedVideoFrame {
+            image: egui::ColorImage::new([2, 2], egui::Color32::WHITE),
+            width: 2,
+            height: 2,
+            decode_us: 500,
+        };
+        q.push_at(dummy(), t0);
+        q.push_at(dummy(), t0 + Duration::from_millis(16));
+        let (first, alpha0, _) = q.pop_for_display_paced(t0 + Duration::from_millis(16), 60);
+        assert!(first.is_some());
+        assert_eq!(alpha0, 0.0);
+
+        // Intermediate high-refresh repaints before next_due must never raise alpha > 0
+        // (which would blend backward toward frame_{N-1} after showing 100% frame_N).
+        for ms in [20u64, 24, 28, 30] {
+            let (mid, alpha, _) = q.pop_for_display_paced(t0 + Duration::from_millis(ms), 60);
+            assert!(mid.is_none());
+            assert_eq!(
+                alpha, 0.0,
+                "intermediate repaint at +{ms}ms must not step backward toward previous frame"
+            );
+        }
     }
 }

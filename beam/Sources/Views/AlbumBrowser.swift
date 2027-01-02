@@ -16,6 +16,7 @@ enum AlbumPress: Sendable { case left, right, up, down, a, b, y }
     private(set) var groups: [Group] = []
     private(set) var items: [AlbumItem] = []
     private(set) var loaded = false
+    private(set) var deleting = false
     var focus = 0
     var viewing: Int?
     var mode: Mode = .grid
@@ -77,7 +78,7 @@ enum AlbumPress: Sendable { case left, right, up, down, a, b, y }
 
     /// One press. False only for B in the grid: the caller closes the Album
     @discardableResult func press(_ p: AlbumPress) -> Bool {
-        guard working == nil else { return true }   // a trim being saved: wait
+        guard working == nil, !deleting else { return true }   // a trim or delete in flight: wait
         switch mode {
         case .grid:
             switch p {
@@ -135,15 +136,47 @@ enum AlbumPress: Sendable { case left, right, up, down, a, b, y }
         }
     }
 
-    /// The Finder's Move to Trash (Put Back works); the next item takes its place
+    /// Deletes the current capture (trying Trash first, falling back to direct removal when macOS TCC blocks `~/.Trash`); the next item takes its place
     func trash() {
-        guard let item = current else { return }
-        do { try FileManager.default.trashItem(at: item.url, resultingItemURL: nil) }
-        catch { message = "Could not move it to the Trash: \(error.localizedDescription)"; mode = .look; return }
-        let at = viewing ?? 0
-        groups = groups.compactMap { g in let rest = g.items.filter { $0 != item }; return rest.isEmpty ? nil : Group(id: g.id, title: g.title, items: rest) }
+        guard !deleting, current != nil else { return }
+        Task { await deleteCurrent() }
+    }
+
+    func deleteCurrent() async {
+        guard !deleting, let item = current else { return }
+        deleting = true
+        defer { deleting = false }
+        let url = item.url
+        do {
+            try await Task.detached(priority: .userInitiated) { try Album.deleteItem(at: url) }.value
+        } catch {
+            message = "Could not delete capture: \(error.localizedDescription)"
+            mode = .look
+            return
+        }
+        message = nil
+        let at = items.firstIndex(of: item) ?? viewing ?? 0
+        groups = groups.compactMap { g in
+            let rest = g.items.filter { $0 != item }
+            return rest.isEmpty ? nil : Group(id: g.id, title: g.title, items: rest)
+        }
         items = groups.flatMap(\.items)
-        if items.isEmpty { close() } else { viewing = min(at, items.count - 1); focus = viewing!; mode = .look }
+        if items.isEmpty {
+            close()
+        } else {
+            viewing = min(at, items.count - 1)
+            focus = viewing!
+            mode = .look
+        }
+    }
+
+    func sendToFriend(_ item: AlbumItem, gameName: String, friend: FriendRecord) {
+        let kindLabel = item.kind == .recording ? "clip" : "screenshot"
+        let notice = "Shared a \(gameName) \(kindLabel): \(item.url.lastPathComponent)"
+        Task {
+            await SocialManager.shared.sendMediaLinkOrClipNotice(to: friend.friendCode, text: notice)
+            self.message = "Sent notice to \(friend.displayName)"
+        }
     }
 
     func beginTrim() async {

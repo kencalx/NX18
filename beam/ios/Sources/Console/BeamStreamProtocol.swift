@@ -10,7 +10,6 @@ enum BeamStreamConst {
     static let hdrLen = 16
     static let tagLen = 16
     static let maxFrag = 1150
-    static let maxPacket = 1400
     static let maxTouches = 4
     static let maxParamSets = 16
     static let replayWords = 32
@@ -30,7 +29,6 @@ enum BeamStreamConst {
     static let pktFeedback: UInt8 = 0x11
     static let pktHello: UInt8 = 0x12
     static let pktBye: UInt8 = 0x13
-    static let pktPunchReq: UInt8 = 0x14
 
     static let helloCapRSFEC: UInt8 = 0x01
     static let helloCapECN: UInt8 = 0x02
@@ -45,7 +43,6 @@ enum BeamStreamConst {
     static let flagKeyframe: UInt16 = 1 << 0
     static let flagHDR10: UInt16 = 1 << 1
     static let flag10Bit: UInt16 = 1 << 2
-    static let flagEndOfFrame: UInt16 = 1 << 3
     static let flagAudioPCM: UInt16 = 1 << 4
 
     static let fbReqIDR: UInt32 = 1 << 0
@@ -670,7 +667,7 @@ final class BeamStreamFrameAssembler: @unchecked Sendable {
             pf.completedPayload = buildPayload(pf)
             pf.frags.removeAll(keepingCapacity: false)
             pf.fecPackets.removeAll(keepingCapacity: false)
-            pf.rsGroups.removeAll(keepingCapacity: true)
+            pf.rsGroups.removeAll(keepingCapacity: false)
         }
         pending[frag.frameID] = pf
         let (frames, req) = drainReadyFrames()

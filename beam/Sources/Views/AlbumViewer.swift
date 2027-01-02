@@ -1,5 +1,5 @@
 // The Album's viewer (beam-design §2a): one capture at full size, a recording played with AVKit, left and right to the next, and an action bar: Share (the Mac's share
-// menu), Show in Finder, Trim (a recording), Move to Trash (asked first). A controller reaches the bar with Y; the mouse clicks it. The same view serves the game page
+// menu), Show in Finder, Trim (a recording), Delete (asked first). A controller reaches the bar with Y; the mouse clicks it. The same view serves the game page
 // (in a sheet) and Beam Home (full screen)
 import AVKit
 import AppKit
@@ -148,7 +148,7 @@ struct AlbumViewer: View {
         case .trim: ("Trim", "timeline.selection")
         case .setHeroVideo: ("Set as Hero Video", "sparkles.tv")
         case .sendToFriend: ("Send to Friend", "paperplane")
-        case .delete: ("Move to Trash", "trash")
+        case .delete: ("Delete", "trash")
         }
     }
 
@@ -156,12 +156,12 @@ struct AlbumViewer: View {
         ZStack {
             Color.black.opacity(0.60).ignoresSafeArea().onTapGesture { browser.mode = .look }
             VStack(spacing: 14) {
-                Text("Move this \(item.kind == .recording ? "recording" : "screenshot") to the Trash?").nxFont(.title3, weight: .semibold).foregroundStyle(NX18Palette.text)
-                Text(item.place == .iCloud ? "It leaves iCloud Drive, so your other devices lose it too. You can put it back from the Trash." : "You can put it back from the Trash.")
+                Text("Delete this \(item.kind == .recording ? "recording" : "screenshot")?").nxFont(.title3, weight: .semibold).foregroundStyle(NX18Palette.text)
+                Text(item.place == .iCloud ? "It will be deleted from iCloud Drive across your devices. This cannot be undone." : "This capture will be deleted. This cannot be undone.")
                     .nxFont(.callout).foregroundStyle(NX18Palette.muted).multilineTextAlignment(.center)
                 HStack(spacing: 12) {
-                    Button("Cancel (B)") { browser.mode = .look }.keyboardShortcut(.cancelAction)
-                    Button("Move to Trash (A)", role: .destructive) { browser.trash() }.keyboardShortcut(.defaultAction)
+                    Button("Cancel (B)") { browser.mode = .look }.keyboardShortcut(.cancelAction).disabled(browser.deleting)
+                    Button("Delete (A)", role: .destructive) { browser.trash() }.keyboardShortcut(.defaultAction).disabled(browser.deleting)
                 }
                 .controlSize(.large)
             }

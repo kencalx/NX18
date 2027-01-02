@@ -96,6 +96,21 @@ pub fn parse_binding_response(buf: &[u8], expected_txid: Option<[u8; 12]>) -> Op
     fallback
 }
 
+fn normalize_target_for_socket(sock: &UdpSocket, addr: SocketAddr) -> SocketAddr {
+    let is_v6_sock = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+    if is_v6_sock {
+        if let SocketAddr::V4(v4) = addr {
+            return SocketAddr::V6(std::net::SocketAddrV6::new(
+                v4.ip().to_ipv6_mapped(),
+                v4.port(),
+                0,
+                0,
+            ));
+        }
+    }
+    addr
+}
+
 pub fn probe_socket(sock: &UdpSocket, timeout: Duration) -> Option<SocketAddr> {
     let mut txid = [0u8; 12];
     getrandom::getrandom(&mut txid).ok()?;
@@ -109,7 +124,8 @@ pub fn probe_socket(sock: &UdpSocket, timeout: Duration) -> Option<SocketAddr> {
         if let Ok(addrs) = (host, port).to_socket_addrs() {
             let mut sent = false;
             for addr in addrs {
-                if sock.send_to(&req, addr).is_ok() {
+                let target = normalize_target_for_socket(sock, addr);
+                if sock.send_to(&req, target).is_ok() {
                     sent = true;
                     break;
                 }
@@ -180,5 +196,22 @@ mod tests {
         }
         let addr6 = parse_binding_response(&pkt6, Some(txid)).expect("v6 parse");
         assert_eq!(addr6.to_string(), "[2001:db8::1]:50000");
+    }
+
+    #[test]
+    fn stun_target_maps_ipv4_for_ipv6_socket() {
+        let v4_target: SocketAddr = "1.1.1.1:3478".parse().unwrap();
+        let v6_target: SocketAddr = "[2606:4700:4700::1111]:3478".parse().unwrap();
+        let v4_sock = UdpSocket::bind("127.0.0.1:0").expect("bind v4");
+        assert_eq!(normalize_target_for_socket(&v4_sock, v4_target), v4_target);
+
+        if let Ok(v6_sock) = UdpSocket::bind("[::1]:0") {
+            let mapped = normalize_target_for_socket(&v6_sock, v4_target);
+            assert_eq!(
+                mapped,
+                "[::ffff:1.1.1.1]:3478".parse::<SocketAddr>().unwrap()
+            );
+            assert_eq!(normalize_target_for_socket(&v6_sock, v6_target), v6_target);
+        }
     }
 }

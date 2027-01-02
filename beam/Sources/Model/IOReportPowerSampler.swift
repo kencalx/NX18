@@ -170,8 +170,8 @@ final class IOReportPowerSampler {
 
     @ObservationIgnored nonisolated(unsafe) private var dlHandle: UnsafeMutableRawPointer?
     @ObservationIgnored nonisolated(unsafe) private var subscription: UnsafeMutableRawPointer?
-    @ObservationIgnored private var subChannels: CFMutableDictionary?
-    @ObservationIgnored private var prevSample: CFDictionary?
+    @ObservationIgnored nonisolated(unsafe) private var subChannels: CFMutableDictionary?
+    @ObservationIgnored nonisolated(unsafe) private var prevSample: CFDictionary?
     @ObservationIgnored private var prevUptimeNs: UInt64 = 0
     @ObservationIgnored nonisolated(unsafe) private var timer: Timer?
     @ObservationIgnored private var createSamplesFn: CreateSamplesFn?
@@ -182,6 +182,7 @@ final class IOReportPowerSampler {
     @ObservationIgnored private var getSimpleFn: GetSimpleFn?
     @ObservationIgnored private let dieTempReader = DieTempReader()
     @ObservationIgnored private var latestSocTempC: Double? = nil
+    @ObservationIgnored private var pollGeneration: UInt64 = 0
     @ObservationIgnored nonisolated(unsafe) private var tempPollTask: Task<Void, Never>?
 
     private init() {}
@@ -191,6 +192,8 @@ final class IOReportPowerSampler {
         timer = nil
         tempPollTask?.cancel()
         tempPollTask = nil
+        prevSample = nil
+        subChannels = nil
         if let sub = subscription {
             Unmanaged<AnyObject>.fromOpaque(sub).release()
             subscription = nil
@@ -201,7 +204,7 @@ final class IOReportPowerSampler {
         }
     }
 
-    static func energyToWatts(rawValue: Int64, unit: String, dtSec: Double) -> Double {
+    nonisolated static func energyToWatts(rawValue: Int64, unit: String, dtSec: Double) -> Double {
         guard rawValue > 0, dtSec > 0 else { return 0 }
         let joules: Double = switch unit {
         case "nJ": Double(rawValue) * 1e-9
@@ -218,6 +221,7 @@ final class IOReportPowerSampler {
         if subscription == nil {
             guard setupSubscription() else { return }
         }
+        pollGeneration &+= 1
         let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.sampleOnce()
@@ -229,12 +233,14 @@ final class IOReportPowerSampler {
     }
 
     func stop() {
+        pollGeneration &+= 1
         timer?.invalidate()
         timer = nil
         tempPollTask?.cancel()
         tempPollTask = nil
         prevSample = nil
         prevUptimeNs = 0
+        latestSocTempC = nil
     }
 
     private func setupSubscription() -> Bool {
@@ -341,11 +347,12 @@ final class IOReportPowerSampler {
 
         if tempPollTask == nil {
             let reader = dieTempReader
+            let gen = pollGeneration
             tempPollTask = Task.detached(priority: .utility) { [weak self] in
                 let temp = reader.readMeanCelsius()
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.pollGeneration == gen else { return }
                     self.tempPollTask = nil
                     guard self.timer != nil else { return }
                     self.latestSocTempC = temp

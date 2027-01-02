@@ -2276,6 +2276,7 @@ kernel void zfg_fine_apple32(constant zfg_ns_4::Push& pc [[buffer(0)]], const de
     using namespace zfg_ns_4;
 
     threadgroup float4 zfg_s_lanes[64];
+    threadgroup uint zfg_sg_any[2];
     do
     {
         int _100 = pc.b.x * pc.b.y;
@@ -2397,7 +2398,13 @@ kernel void zfg_fine_apple32(constant zfg_ns_4::Push& pc [[buffer(0)]], const de
         {
             _578 = _569;
         }
-        if (!simd_any(_578))
+        bool _zfg_sg_act = simd_any(_578);
+        if (gl_SubgroupInvocationID == 0u)
+        {
+            zfg_sg_any[gl_LocalInvocationID.x >> 5u] = uint(_zfg_sg_act);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if ((zfg_sg_any[0] | zfg_sg_any[1]) == 0u)
         {
             break;
         }
@@ -3570,7 +3577,7 @@ kernel void zfg_fine_apple32(constant zfg_ns_4::Push& pc [[buffer(0)]], const de
         float4 _2787 = float4(_4039, _2782, float(_578));
         float4 _2791 = spvSubgroupShuffleXor(_2787, 8u);
         float4 _2795 = spvSubgroupShuffleXor(_2787, 24u);
-        zfg_s_lanes[gl_LocalInvocationID.x] = _2787;
+        zfg_s_lanes[gl_LocalInvocationID.x] = _578 ? _2787 : float4(0.0);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float4 _2799 = zfg_s_lanes[gl_LocalInvocationID.x ^ 32u];
         float4 _4053;
@@ -5272,18 +5279,6 @@ inline uint spvSubgroupBallotBitCount(uint4 ballot, uint gl_SubgroupSize)
     return spvPopCount4(ballot & mask);
 }
 
-inline uint spvSubgroupBallotInclusiveBitCount(uint4 ballot, uint gl_SubgroupInvocationID)
-{
-    uint4 mask = uint4(extract_bits(0xFFFFFFFF, 0, min(gl_SubgroupInvocationID + 1, 32u)), extract_bits(0xFFFFFFFF, 0, (uint)max((int)gl_SubgroupInvocationID + 1 - 32, 0)), uint2(0));
-    return spvPopCount4(ballot & mask);
-}
-
-inline uint spvSubgroupBallotExclusiveBitCount(uint4 ballot, uint gl_SubgroupInvocationID)
-{
-    uint4 mask = uint4(extract_bits(0xFFFFFFFF, 0, min(gl_SubgroupInvocationID, 32u)), extract_bits(0xFFFFFFFF, 0, (uint)max((int)gl_SubgroupInvocationID - 32, 0)), uint2(0));
-    return spvPopCount4(ballot & mask);
-}
-
 struct Push
 {
     int4 a;
@@ -5922,18 +5917,6 @@ inline uint spvPopCount4(uint4 ballot)
 inline uint spvSubgroupBallotBitCount(uint4 ballot, uint gl_SubgroupSize)
 {
     uint4 mask = uint4(extract_bits(0xFFFFFFFF, 0, min(gl_SubgroupSize, 32u)), extract_bits(0xFFFFFFFF, 0, (uint)max((int)gl_SubgroupSize - 32, 0)), uint2(0));
-    return spvPopCount4(ballot & mask);
-}
-
-inline uint spvSubgroupBallotInclusiveBitCount(uint4 ballot, uint gl_SubgroupInvocationID)
-{
-    uint4 mask = uint4(extract_bits(0xFFFFFFFF, 0, min(gl_SubgroupInvocationID + 1, 32u)), extract_bits(0xFFFFFFFF, 0, (uint)max((int)gl_SubgroupInvocationID + 1 - 32, 0)), uint2(0));
-    return spvPopCount4(ballot & mask);
-}
-
-inline uint spvSubgroupBallotExclusiveBitCount(uint4 ballot, uint gl_SubgroupInvocationID)
-{
-    uint4 mask = uint4(extract_bits(0xFFFFFFFF, 0, min(gl_SubgroupInvocationID, 32u)), extract_bits(0xFFFFFFFF, 0, (uint)max((int)gl_SubgroupInvocationID - 32, 0)), uint2(0));
     return spvPopCount4(ballot & mask);
 }
 
