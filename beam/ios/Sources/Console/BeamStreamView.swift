@@ -35,7 +35,7 @@ struct BeamStreamView: View {
                     ZStack(alignment: .topLeading) {
                         BeamStreamVideoSurface(
                             metalLayer: client.metalLayer,
-                            targetFPS: client.targetFPS,
+                            targetFPS: client.displayTargetFPS,
                             oversampleEnabled: client.wantsOversample,
                             videoWidth: client.videoWidth,
                             videoHeight: client.videoHeight,
@@ -63,7 +63,7 @@ struct BeamStreamView: View {
             } else {
                 BeamStreamVideoSurface(
                     metalLayer: client.metalLayer,
-                    targetFPS: client.targetFPS,
+                    targetFPS: client.displayTargetFPS,
                     oversampleEnabled: client.wantsOversample,
                     videoWidth: client.videoWidth,
                     videoHeight: client.videoHeight,
@@ -320,9 +320,9 @@ struct BeamStreamView: View {
                 }
             }
             .buttonStyle(.bordered)
-            .tint(client.streamFXMode == 3 ? .white.opacity(0.7) : .purple)
+            .tint(client.streamFXMode == 4 ? .white.opacity(0.7) : (client.streamFXMode == 0 ? .cyan : .purple))
             .fixedSize(horizontal: true, vertical: false)
-            .accessibilityLabel("Cycle Stream Upscaler (\(client.streamFXLabel))")
+            .accessibilityLabel("Cycle Stream FX (\(client.streamFXLabel))")
             .overlay {
                 if hudNavActive && hudFocusIndex == 2 {
                     RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)

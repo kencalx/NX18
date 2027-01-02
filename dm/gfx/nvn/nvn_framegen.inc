@@ -79,6 +79,8 @@ static int fg_jitter(void) { static int v = -1; if (v < 0) { const char *e = get
 static _Atomic int g_fg_mode_eco;       // live-polled DM_FRAMEGEN_MODE=eco (when DM_FRAMEGEN_ECO is unset)
 DM_LINE(_Atomic int, g_fg_mode_smfg);   // live-polled DM_FRAMEGEN_MODE=smfg (98 us MetalFG bidirectional warp)
 #define g_fg_mode_smfg (g_fg_mode_smfg_line_.g_fg_mode_smfg)
+DM_LINE(_Atomic int, g_fg_mode_zfg);    // live-polled DM_FRAMEGEN_MODE=zerofg (1: x2) or zerofg4x (2: x4 Multi C.O.M.B.O.)
+#define g_fg_mode_zfg (g_fg_mode_zfg_line_.g_fg_mode_zfg)
 static _Atomic int g_fg_mode_120 = -1;  // live-polled DM_FRAMEGEN_MODE 60->120 (-1 uninit, 0 off, 1 on; when DM_FRAMEGEN_120 is unset)
 static _Atomic uint64_t g_fg_preset_at; // when power / mode env was last read (t_framegen_dlss clears it to read them again at once)
 static int fg_power_why(void);
@@ -97,12 +99,17 @@ static int fg_120_env(void) {   // -1 unset, 0 explicit off, 1 explicit on
     } else {
         v = -1;
         const char *m = getenv("DM_FRAMEGEN_MODE");
-        if (m && *m && strcmp(m, "eco") && strcmp(m, "60") && strcmp(m, "120") && strcmp(m, "smfg")) {
-            MLOG("[RED] DM_FRAMEGEN_MODE=%s: eco, 60, 120 or smfg; 60", m);
+        if (m && *m && strcmp(m, "eco") && strcmp(m, "60") && strcmp(m, "120") && strcmp(m, "smfg") && strcmp(m, "zerofg") && strcmp(m, "zerofg4x")) {
+            MLOG("[RED] DM_FRAMEGEN_MODE=%s: eco, 60, 120, smfg, zerofg or zerofg4x; 60", m);
         }
         if (m && !strcmp(m, "smfg")) {
             atomic_store_explicit(&g_fg_mode_smfg, 1, memory_order_relaxed);
             if (fg_on()) MLOG("frame generation (DM_FRAMEGEN_MODE=smfg): MetalFG SMFG 1.3 bidirectional warp + OpenFG static-UI mask enabled");
+        }
+        if (m && (!strcmp(m, "zerofg") || !strcmp(m, "zerofg4x"))) {
+            int zm = !strcmp(m, "zerofg4x") ? 2 : 1;
+            atomic_store_explicit(&g_fg_mode_zfg, zm, memory_order_relaxed);
+            if (fg_on()) MLOG("frame generation (DM_FRAMEGEN_MODE=%s): ZeroFG 1.4 color-only %s enabled", m, zm == 2 ? "x4 Multi C.O.M.B.O. (30 -> 120 Hz)" : "x2");
         }
         int init120 = fg_mode_is_120(m);
         int expected = -1;
@@ -140,6 +147,14 @@ static int fg_eco_env(void) {   // -1 unset, 0 explicit off, 1 explicit on
 }
 static int fg_eco_on(void) { int ev = fg_eco_env(); return ev >= 0 ? ev : atomic_load_explicit(&g_fg_mode_eco, memory_order_relaxed); }
 static int fg_smfg_on(void) { (void)fg_120_env(); return atomic_load_explicit(&g_fg_mode_smfg, memory_order_relaxed); }
+static int fg_zfg_mode(void) {
+    (void)fg_120_env();
+    uint64_t t = now_ns(), at = atomic_load_explicit(&g_fg_preset_at, memory_order_relaxed);
+    if (!at || (t >= at && t - at >= 1000000000ull)) (void)fg_power_why();
+    return atomic_load_explicit(&g_fg_mode_zfg, memory_order_relaxed);
+}
+static int fg_zfg_on(void) { return fg_zfg_mode() > 0; }
+static int fg_zfg_4x_on(void) { return fg_zfg_mode() == 2 && front_screen_capable_fps() >= 120; }
 static void fg_vel_scale(float *sx, float *sy) {
     static int init; static float vx = 1.0f, vy = 1.0f;
     if (!init) {
@@ -151,7 +166,10 @@ static void fg_vel_scale(float *sx, float *sy) {
     }
     *sx = vx; *sy = vy;
 }
-static int fg_supported(void) { static int v = -1; if (v < 0) v = g_dev && [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:g_dev]; return v; }
+static int fg_supported(void) {
+    if (fg_zfg_on()) return g_dev != nil;
+    static int v = -1; if (v < 0) v = g_dev && [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:g_dev]; return v;
+}
 static _Atomic int g_fg_hold;   // a hold of the caller's (the tests' stand-in for the in-game menu); the front end's menu is dm_front_menu_now
 void mtl_framegen_hold(int on) { atomic_store(&g_fg_hold, on != 0); }
 int dm_movie_playing(void);   // hle_movie.c: the SDK's movie library or an nn::codec video decoder handed out a picture in the last half second
@@ -187,6 +205,8 @@ static int fg_power_why(void) {
         char e[16], me_buf[16];
         int has_m = front_env_copy("DM_FRAMEGEN_MODE", me_buf, sizeof me_buf);
         atomic_store_explicit(&g_fg_mode_smfg, has_m && !strcmp(me_buf, "smfg"), memory_order_relaxed);
+        int zm = (has_m && !strcmp(me_buf, "zerofg4x")) ? 2 : (has_m && !strcmp(me_buf, "zerofg")) ? 1 : 0;
+        atomic_store_explicit(&g_fg_mode_zfg, zm, memory_order_relaxed);
         if (fg_eco_env() < 0) {
             int me = has_m && !strcmp(me_buf, "eco");
             atomic_store_explicit(&g_fg_mode_eco, me, memory_order_relaxed);
@@ -275,7 +295,10 @@ static inline int fg_vrr_mid_target(int tgt) {
     (void)tgt;
     return 0;
 }
-static int fg_cap_wanted(void) { return fg_supported() && (atomic_load_explicit(&g_fg_fps30, memory_order_relaxed) || fg_vrr_mid_target(mtl_fps_target())) && !atomic_load_explicit(&g_fg_power, memory_order_relaxed); }
+static int fg_cap_wanted(void) {
+    if (fg_zfg_on()) return 0;   // ZeroFG 1.4 is 100% color-only; skip depth/motion capture copies on the submit thread
+    return fg_supported() && (atomic_load_explicit(&g_fg_fps30, memory_order_relaxed) || fg_vrr_mid_target(mtl_fps_target())) && !atomic_load_explicit(&g_fg_power, memory_order_relaxed);
+}
 static void fg_cap_idle(void);   // an upscale not captured (below)
 static uint64_t g_fg_cap_idle_n, g_fg_cap_idle_frame;   // submit thread: frames in a row whose upscale was not captured, and the last of them
 static id<MTLTexture> g_fg_zero;   // the zero-motion texture (path (b)); submit thread
@@ -2053,8 +2076,17 @@ static int fg_effect_busy(int aa) {   // aa: edge smoothing, else MetalFX or act
 // aside for power, not before the game's upscaler gave it a capture (a game whose upscaler gives it nothing, DLSS without low-resolution motion or NDSR without
 // DM_FRAMEGEN_MOTION=zero, never does), not without MetalFX's frame interpolator, and not while MetalFX made none for the capture's sizes and formats. There the 30 fps cap keeps its
 // 30 Hz power-saving link. A movie, the menu or frames without an upscale keep the 60 Hz link once captures came: generation comes back on the next frame, without a change of rate
+static int fg_zfg_link_held(void);
+static void fg_zfg_release_working(int64_t *bytes_out);
+static void fg_clear_multi_pending_locked(void);
+static int g_zfg_init_state;
 static int fg_keeps_60hz(void) {
     if (!fg_supported()) return 0;
+    if (fg_zfg_on()) {
+        if (fg_power_why() || g_zfg_init_state == 2) return 0;
+        if (dm_movie_playing() && dm_gov_phase_now() == NX_GOV_PHASE_FMV_VIDEO) return 0;
+        return 1;
+    }
     if (fg_power_why() || !atomic_load_explicit(&g_fg_captured, memory_order_relaxed)) return 0;
     if (dm_movie_playing() && dm_gov_phase_now() == NX_GOV_PHASE_FMV_VIDEO) return 0;
     os_unfair_lock_lock(&g_fg_lk); int failed = g_fg_fi.state == 3; os_unfair_lock_unlock(&g_fg_lk);
@@ -2062,6 +2094,10 @@ static int fg_keeps_60hz(void) {
 }
 static int fg_keeps_120hz(void) {
     int tgt = mtl_fps_target();
+    if (fg_zfg_on()) {
+        int want_z120 = fg_zfg_4x_on() || (fg_zfg_mode() == 1 && tgt == 60);
+        return want_z120 && !fg_120_overbudget_now() && front_screen_capable_fps() >= 120 && fg_keeps_60hz();
+    }
     int vrr_mid = fg_vrr_mid_target(tgt);
     int want_60_to_120 = fg_120_on() && !fg_120_overbudget_now();
     return (want_60_to_120 || vrr_mid) && front_screen_capable_fps() >= 120 && fg_keeps_60hz();
@@ -2077,7 +2113,8 @@ static int fg_link_held(void) {
         || g_fg_me_mot || g_fg_me_l0[0] || g_fg_me_m0 || g_fg_me_cut_l0 || g_fg_me_stat[0]
         || g_fg_prev_col || g_fg_ui_persist[0] || g_fg_smfg_u[0]
         || g_fg_me_indirect[0] || g_fg_me_tiles[0] || g_fg_tvp
-        || g_fg_ml_pso || g_fg_ml_heap || g_fg_me_m1_ml || g_fg_ml_in_buf[0] || g_fg_ml_out_buf[0]) return 1;
+        || g_fg_ml_pso || g_fg_ml_heap || g_fg_me_m1_ml || g_fg_ml_in_buf[0] || g_fg_ml_out_buf[0]
+        || fg_zfg_link_held()) return 1;
     os_unfair_lock_lock(&g_fg_lk); int made = g_fg_fi.state == 2; os_unfair_lock_unlock(&g_fg_lk);
     return made;
 }
@@ -2196,7 +2233,8 @@ static int64_t fg_link_release(void) {   // under g_fg_res_mu: the bytes of the 
     }
     os_unfair_lock_unlock(&g_fg_lk);
     memset(g_fg_last_key, 0, sizeof g_fg_last_key); atomic_store(&g_fg_prev_ticket, 0);   // the next one starts with no history (fg_decide resets the new interpolator's)
-    pthread_mutex_lock(&g_pq_mu); fg_120_budget_reset_locked(); pthread_mutex_unlock(&g_pq_mu);
+    fg_zfg_release_working(&b);
+    pthread_mutex_lock(&g_pq_mu); fg_clear_multi_pending_locked(); fg_120_budget_reset_locked(); pthread_mutex_unlock(&g_pq_mu);
     res_commit();
     return b;
 }
@@ -2654,12 +2692,13 @@ static int fg_present_direct_crop_m4_ex(id<MTL4CommandBuffer> cb, id<MTLTexture>
 static int fg_present_direct_crop_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> win_src, id<MTLTexture> fg_out, id<MTLTexture> dst, const NSUInteger crop_r[4], id<MTLBuffer> uvb) {
     return fg_present_direct_crop_m4_ex(cb, win_src, fg_out, dst, crop_r, uvb, NULL);
 }
+#include "nvn_framegen_zerofg.inc"
 // The frame the display link takes on this tick (ticket, its item): when fg_decide says so, encode G and present it on dr. 1: G presented, the real frame is pending for the
 // next tick; 0: present the real frame now, as without frame generation
 static int fg_present_gen_(const pq_item *it, uint64_t ticket, id<CAMetalDrawable> dr, double target_ts);
 static int fg_present_gen(const pq_item *it, uint64_t ticket, id<CAMetalDrawable> dr, double target_ts) {
     pthread_mutex_lock(&g_fg_res_mu);
-    int gen = fg_present_gen_(it, ticket, dr, target_ts);
+    int gen = fg_zfg_on() ? fg_present_gen_zfg_(it, ticket, dr, target_ts) : fg_present_gen_(it, ticket, dr, target_ts);
     if (gen) { atomic_store(&g_fg_idle, 0); atomic_fetch_add(&g_fg_gen_n, 1); atomic_store(&g_fg_trim_req, 0); }   // generating again: a trim's request is taken back (in this order: fg_trim)
     else fg_idle_tick();
     pthread_mutex_unlock(&g_fg_res_mu);
@@ -3710,17 +3749,31 @@ static int g_fg_pend_link_mode;
 // switch between generated and real frames read as a late frame (three ticks) and a short one (one tick), though a picture was on screen at every tick
 typedef struct { uint64_t n; double s; } fg_shift_ent;
 static fg_shift_ent g_fg_shift[PRING];
-static void fg_shift_note_mode(uint64_t ticket, int link_mode) { g_fg_shift[ticket % PRING] = (fg_shift_ent){ticket, fg_tick_shift_sec(link_mode)}; }   // one tick of the active display link (1/60 s or 1/120 s)
+static void fg_shift_note_sec(uint64_t ticket, double sec) { g_fg_shift[ticket % PRING] = (fg_shift_ent){ticket, sec}; }
+static void fg_shift_note_mode(uint64_t ticket, int link_mode) { fg_shift_note_sec(ticket, fg_tick_shift_sec(link_mode)); }   // one tick of the active display link (1/60 s or 1/120 s)
 static void fg_shift_note(uint64_t ticket) { fg_shift_note_mode(ticket, g_link_mode); }
 double mtl_presented_shift(uint64_t n) { if (!fg_on()) return 0; fg_shift_ent e = g_fg_shift[n % PRING]; return e.n == n ? e.s : 0; }   // seconds; 0 for a frame shown on its own tick
 // The display link's tick, under g_pq_mu with a real frame pending behind the generated frame the tick before showed: shows it on this tick (dr, at target_ts; cb the callback's
 // time), before the hold and before a newer frame, and unlocks g_pq_mu. Returns 0 (still locked) when the link is not the one that showed the generated frame (stopped or rescued:
 // the present thread takes the pending frame first, present_main)
 static int fg_take_pending(id<CAMetalDrawable> dr, double target_ts, double cb) {
-    if (!g_dm_present_link || g_rescue_mode || fg_tick(&g_fg_seq, 0, 0, 0) != FG_A_PENDING) return 0;
+    if (!g_dm_present_link || g_rescue_mode) return 0;
+    if (g_fg_multi_next < g_fg_multi_total && g_fg_seq.has) {
+        int slot = g_fg_multi_next++;
+        id<MTLTexture> msrc = g_fg_multi_src;
+        int mpart = g_fg_multi_partial, mscale = g_fg_multi_scale_in;
+        NSUInteger mr[4]; memcpy(mr, g_fg_multi_r, sizeof mr);
+        int mcrop[4]; memcpy(mcrop, g_fg_multi_crop, sizeof mcrop);
+        pthread_mutex_unlock(&g_pq_mu);
+        @autoreleasepool { fg_present_zfg_cached_slot(slot, msrc, mpart, mscale, mr, mcrop, dr, target_ts); }
+        return 1;
+    }
+    int shift_ticks = g_fg_multi_total > 1 ? g_fg_multi_total : 1;
+    fg_clear_multi_pending_locked();
+    if (fg_tick(&g_fg_seq, 0, 0, 0) != FG_A_PENDING) return 0;
     pq_item it = g_fg_pend_it; g_fg_pend_it.src = NULL; uint64_t ticket = g_fg_seq.ticket; int lm = g_fg_pend_link_mode ? g_fg_pend_link_mode : g_link_mode; g_fg_pend_link_mode = 0; g_link_it_tin = it.t_in;   // this copy owns its texture now
     link_ent *le = &g_link_ring[ticket % PRING]; if (le->n == ticket) { le->target = target_ts; le->lead_ms = (target_ts - cb) * 1e3; }   // ticks and gap stay the take tick's
-    fg_shift_note_mode(ticket, lm);
+    fg_shift_note_sec(ticket, (double)shift_ticks * fg_tick_shift_sec(lm));
     pthread_mutex_unlock(&g_pq_mu);
     int submitted; @autoreleasepool { submitted = pq_present(&it, ticket, dr, target_ts); }
     if (rep_on()) rep_note(&it, ticket, submitted);   // the present repeat shows this real frame again on the ticks after it that take no frame (a hitch, a clock kick's hold)
@@ -3729,6 +3782,7 @@ static int fg_take_pending(id<CAMetalDrawable> dr, double target_ts, double cb) 
 }
 // Under g_pq_mu: a pending real frame that will not be shown (a suspend, a discard, a stall): counted as dropped, its texture unpinned. Returns its ticket (0: none)
 static uint64_t fg_drop_pending_locked(void) {
+    fg_clear_multi_pending_locked();
     uint64_t t = fg_flush(&g_fg_seq);
     g_fg_pend_link_mode = 0;
     if (t) { g_pres[t % PRING] = (pres_ent){t, -1}; pq_release(&g_fg_pend_it); g_link_dropped++; if (g_pq_done < t) g_pq_done = t; atomic_store(&g_fg_prev_ticket, 0); pthread_cond_broadcast(&g_pq_cv); dm_vihist_publish(&g_pq_done); }

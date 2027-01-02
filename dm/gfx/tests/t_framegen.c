@@ -48,6 +48,11 @@ static void reasons(void) {
     fg_gate u = {0}; in = eligible(); fg_decide(&u, &in); fg_undo(&u);
     CHECK(u.gen == 0 && u.real == 1 && u.why[FG_ENCODE] == 1, "an encode that failed counts as a real frame");
     o = fg_decide(&u, &in); CHECK(o.gen && o.reset_history, "after a failed encode the next generated frame resets the history");
+    // ZeroFG 4x Multi C.O.M.B.O. (30 -> 120 Hz): requires 120 Hz link (mode 2) and 4-tick period
+    fg_gate g4 = {0}; in = eligible(); in.mult4x = 1; in.link_mode = 2; in.period = 4;
+    o = fg_decide(&g4, &in); CHECK(o.gen && o.why == FG_GEN, "mult4x: 30 fps on 120 Hz link with 4-tick period is generated");
+    in.period = 2; o = fg_decide(&g4, &in); CHECK(!o.gen && o.why == FG_PERIOD, "mult4x: period 2 rejected as FG_PERIOD");
+    in.period = 4; in.link_mode = 1; o = fg_decide(&g4, &in); CHECK(!o.gen && o.why == FG_LINK, "mult4x: 60 Hz link rejected as FG_LINK");
 }
 // A small display link: frames of a 30 fps game arrive every `every` ticks (a hitch spreads one to 3), each is held for its period; returns the sequence of actions,
 // 'g' generated, 'p' pending real shown, 'r' real without generation, 'h' held, '.' empty. stall: a tick index that never calls back (the link was silent).

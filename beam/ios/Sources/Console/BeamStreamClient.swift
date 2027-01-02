@@ -55,21 +55,59 @@ final class BeamStreamClient {
     var fecRecoveredCount: UInt64 = 0
     var hasPhysicalController: Bool = false
     var touchModeEnabled: Bool = false
-    var streamFXMode: Int = 0   // 0=SGSR v1, 1=Catmull-Rom 5-tap, 2=VT Low-Lat (<=720p SDR), 3=Standard Bilinear
+    var streamFXMode: Int = 0   // 0=ZeroFG (default), 1=SGSR v1, 2=Catmull-Rom 5-tap, 3=VT Low-Lat (<=720p SDR), 4=Standard Bilinear
     var streamFXLabel: String {
         switch streamFXMode {
-        case 0: return "SGSR"
-        case 1: return "Crisp"
-        case 2: return "VT-LL"
+        case 0: return "ZeroFG"
+        case 1: return "SGSR"
+        case 2: return "Crisp"
+        case 3: return "VT-LL"
         default: return "Std"
         }
     }
     var targetFPS: Int = 60
+    var thermalThrottledZeroFG: Bool = false
 
-    var wantsOversample: Bool { streamFXMode != 3 && targetFPS < 120 }
+    private var screenMaxHz: Int {
+        let sceneMax = UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.screen.maximumFramesPerSecond }
+            .max()
+        return max(60, sceneMax ?? 60)
+    }
+
+    private var zeroFGThermalAllowed: Bool {
+        !ProcessInfo.processInfo.isLowPowerModeEnabled &&
+        ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
+    }
+
+    var displayTargetFPS: Int {
+        if streamFXMode == 0 && !thermalThrottledZeroFG && zeroFGThermalAllowed {
+            if screenMaxHz >= 120 { return 120 }
+            if targetFPS <= 45 { return 60 }
+        }
+        return targetFPS
+    }
+
+    private func zeroFGMultiplier(isProMotion120Hz: Bool) -> Int {
+        guard streamFXMode == 0,
+              !thermalThrottledZeroFG,
+              zeroFGThermalAllowed,
+              zeroFGContext != nil,
+              videoWidth >= 64, videoHeight >= 64 else {
+            return 1
+        }
+        let is120 = isProMotion120Hz || screenMaxHz >= 120
+        if targetFPS <= 45 && is120 { return 4 }
+        if targetFPS <= 45 { return 2 }
+        if targetFPS <= 75 && is120 { return 2 }
+        return 1
+    }
+
+    var wantsOversample: Bool { streamFXMode != 0 && streamFXMode != 4 && targetFPS < 120 }
 
     func cycleStreamFX() {
-        streamFXMode = (streamFXMode + 1) % 4
+        streamFXMode = (streamFXMode + 1) % 5
+        clearPendingZeroFG(resetContext: true)
     }
     var assignedPlayer: Int = 0
     var joinCode: String? = nil
@@ -96,6 +134,12 @@ final class BeamStreamClient {
     }()
 
     @ObservationIgnored private var metalRenderer: BeamStreamMetalRenderer?
+    @ObservationIgnored private var zeroFGContext: BeamZeroFGContext?
+    @ObservationIgnored private var zfgPendingOuts: [MTLTexture] = []
+    @ObservationIgnored private var zfgPendingNextIdx: Int = 0
+    @ObservationIgnored private var zfgPendingReal: MTLTexture?
+    @ObservationIgnored private var zfgPendingFrameID: UInt32?
+    @ObservationIgnored private var zfgPendingIsHDR: Bool = false
     @ObservationIgnored private var vtProcessor: BeamStreamVTProcessor?
     @ObservationIgnored private var vtRenderInFlight: Bool = false
     @ObservationIgnored private var vtSessionGen: UInt64 = 0
@@ -132,6 +176,11 @@ final class BeamStreamClient {
         if metalRenderer == nil, let dev = metalLayer.device {
             metalRenderer = BeamStreamMetalRenderer(device: dev)
         }
+        if zeroFGContext == nil, let dev = metalLayer.device {
+            zeroFGContext = BeamZeroFGContext(device: dev)
+        }
+        thermalThrottledZeroFG = !zeroFGThermalAllowed
+        clearPendingZeroFG(resetContext: true)
         updateControllerPresence()
         installControllerObservers()
         prepareHaptics()
@@ -191,6 +240,7 @@ final class BeamStreamClient {
                 }
                 self.codecLabel = s.codecName
                 self.isHDR10 = s.isHDR10
+                self.thermalThrottledZeroFG = !self.zeroFGThermalAllowed
                 if case .connecting = self.phase {
                     if s.framesDecoded > 0 {
                         self.connectFraction = 1.0
@@ -210,15 +260,88 @@ final class BeamStreamClient {
         }
     }
 
+    private func clearPendingZeroFG(resetContext: Bool) {
+        zfgPendingOuts.removeAll()
+        zfgPendingNextIdx = 0
+        zfgPendingReal = nil
+        zfgPendingFrameID = nil
+        zfgPendingIsHDR = false
+        if resetContext {
+            zeroFGContext?.resetTemporal()
+        }
+    }
+
     func presentTick(targetTimestamp: CFTimeInterval, isProMotion120Hz: Bool = false) {
+        // 1. Drain any pending monotonic ZeroFG sub-ticks (G_0.50 -> G_0.75 -> F_1.00) with zero FG compute.
+        if let realTex = zfgPendingReal, let renderer = metalRenderer {
+            renderSeq &+= 1
+            if zfgPendingNextIdx < zfgPendingOuts.count {
+                let genTex = zfgPendingOuts[zfgPendingNextIdx]
+                zfgPendingNextIdx += 1
+                renderer.renderRGBTexture(genTex, fxMode: 0, to: metalLayer, isHDR10: zfgPendingIsHDR)
+                return
+            } else {
+                let fid = zfgPendingFrameID
+                let hdr = zfgPendingIsHDR
+                clearPendingZeroFG(resetContext: false)
+                renderer.renderRGBTexture(realTex, fxMode: 0, to: metalLayer, isHDR10: hdr)
+                if let fid {
+                    worker?.noteFramePresented(frameID: fid)
+                }
+                return
+            }
+        }
+
+        // 2. ZeroFG 1.4 motion-compensated frame generation (x2 60->120 / 30->60, x4 30->120 Multi C.O.M.B.O.)
+        let zfgMult = zeroFGMultiplier(isProMotion120Hz: isProMotion120Hz)
+        if zfgMult > 1, let zfg = zeroFGContext, let renderer = metalRenderer {
+            guard let realPaced = worker?.consumeNextRealFramePaced(targetTimestamp: targetTimestamp) else { return }
+            renderSeq &+= 1
+            if let prevPB = realPaced.prevPB {
+                let pictures = zfgMult - 1
+                if let res = renderer.renderZeroFGPair(
+                    zfg: zfg,
+                    prevPB: prevPB,
+                    currPB: realPaced.currPB,
+                    pictures: pictures,
+                    consecutive: realPaced.isConsecutive,
+                    isHDR10: isHDR10,
+                    to: metalLayer
+                ) {
+                    if res.outs.count > 1 {
+                        zfgPendingOuts = Array(res.outs.dropFirst())
+                    } else {
+                        zfgPendingOuts = []
+                    }
+                    zfgPendingNextIdx = 0
+                    zfgPendingReal = res.realCurr
+                    zfgPendingFrameID = realPaced.frameID
+                    zfgPendingIsHDR = res.useHDR
+                    return
+                }
+            }
+            // First frame of stream or unsupported pixel format: present real frame cleanly with SGSR v1.
+            renderer.render(
+                pixelBuffer: realPaced.currPB,
+                prevPixelBuffer: nil,
+                oversampleAlpha: 0.0,
+                fxMode: 0,
+                to: metalLayer,
+                isHDR10: isHDR10
+            )
+            worker?.noteFramePresented(frameID: realPaced.frameID)
+            return
+        }
+
+        // 3. Non-ZeroFG modes: SGSR (1), Crisp (2), VT-LL (3), Std (4) — or ZeroFG on 1x native refresh (SGSR v1).
         let oversampleEnabled = isProMotion120Hz && wantsOversample
         guard let paced = worker?.consumeNextFramePaced(
             targetTimestamp: targetTimestamp,
             oversampleEnabled: oversampleEnabled
         ) else { return }
 
-        // Guardrailed VideoToolbox VTFrameProcessor: ONLY <=720p SDR, spatialScaleFactor=1 for FI; >720p or HDR auto-falls back to 25 us Metal SGSR v1.
-        let canUseVT = (streamFXMode == 2 && !isHDR10 && videoWidth <= 1280 && videoHeight <= 720)
+        // Guardrailed VideoToolbox VTFrameProcessor: ONLY <=720p SDR, pure temporal FI (spatialScaleFactor=1); >720p or HDR auto-falls back to 25 us Metal SGSR v1.
+        let canUseVT = (streamFXMode == 3 && !isHDR10 && videoWidth <= 1280 && videoHeight <= 720)
         if canUseVT {
             let wantInterp = (paced.prevPB != nil && paced.oversampleAlpha > 0.05 && paced.oversampleAlpha < 0.95)
             if !vtRenderInFlight {
@@ -292,7 +415,12 @@ final class BeamStreamClient {
         }
 
         renderSeq &+= 1
-        let effectiveFX: Int32 = (streamFXMode == 2) ? 0 : Int32(streamFXMode)
+        let effectiveFX: Int32
+        switch streamFXMode {
+        case 0, 1, 3: effectiveFX = 0 // SGSR v1 (also VT-LL fallback)
+        case 2:       effectiveFX = 1 // 5-tap Catmull-Rom
+        default:      effectiveFX = 3 // Standard Bilinear
+        }
         if let renderer = metalRenderer {
             renderer.render(
                 pixelBuffer: paced.currPB,
@@ -311,6 +439,7 @@ final class BeamStreamClient {
     func stop() {
         statsTimer?.invalidate()
         statsTimer = nil
+        clearPendingZeroFG(resetContext: true)
         vtSessionGen &+= 1
         renderSeq &+= 1
         vtRenderInFlight = false
@@ -424,6 +553,17 @@ final class BeamStreamClient {
 private final class SendablePixelBuffer: @unchecked Sendable {
     let buffer: CVPixelBuffer
     init(_ buffer: CVPixelBuffer) { self.buffer = buffer }
+}
+
+private final class SendableZeroFGHold: @unchecked Sendable {
+    let prevPB: SendablePixelBuffer
+    let currPB: SendablePixelBuffer
+    let retainedCV: [CVMetalTexture]
+    init(prevPB: SendablePixelBuffer, currPB: SendablePixelBuffer, retainedCV: [CVMetalTexture]) {
+        self.prevPB = prevPB
+        self.currPB = currPB
+        self.retainedCV = retainedCV
+    }
 }
 
 private final class SendableMetalTextures: @unchecked Sendable {
@@ -1160,6 +1300,171 @@ private final class BeamStreamMetalRenderer {
             CVMetalTextureCacheFlush(cache, 0)
         }
     }
+
+    private func encodeRGBBlit(
+        commandBuffer cmd: MTLCommandBuffer,
+        texture: MTLTexture,
+        fxMode: Int32,
+        drawable: CAMetalDrawable,
+        dSize: CGSize,
+        useHDR: Bool
+    ) -> Bool {
+        guard let pso = bgraPipeline else { return false }
+        let vw = texture.width
+        let vh = texture.height
+        guard vw > 0, vh > 0 else { return false }
+
+        let dAspect = Float(dSize.width / dSize.height)
+        let vAspect = Float(vw) / Float(vh)
+        let scale: SIMD2<Float> = vAspect > dAspect
+            ? SIMD2<Float>(1.0, dAspect / vAspect)
+            : SIMD2<Float>(vAspect / dAspect, 1.0)
+        let fittedW = Float(dSize.width) * scale.x
+        let fittedH = Float(dSize.height) * scale.y
+        let upscaling = (fittedW > Float(vw) + 0.5 || fittedH > Float(vh) + 0.5)
+        var params = BeamStreamColorParams(
+            scale: scale,
+            texSize: SIMD2<Float>(Float(vw), Float(vh)),
+            invTexSize: SIMD2<Float>(1.0 / Float(vw), 1.0 / Float(vh)),
+            matrixMode: 0,
+            fullRange: 1,
+            isHDR: useHDR ? 1 : 0,
+            fxMode: upscaling ? fxMode : 3,
+            oversampleAlpha: 0.0,
+            hasPrev: 0
+        )
+
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = drawable.texture
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].storeAction = .store
+        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
+        enc.setRenderPipelineState(pso)
+        enc.setVertexBytes(&params, length: MemoryLayout<BeamStreamColorParams>.stride, index: 0)
+        enc.setFragmentBytes(&params, length: MemoryLayout<BeamStreamColorParams>.stride, index: 0)
+        enc.setFragmentTexture(texture, index: 0)
+        enc.setFragmentTexture(texture, index: 1)
+        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        enc.endEncoding()
+        return true
+    }
+
+    func renderZeroFGPair(
+        zfg: BeamZeroFGContext,
+        prevPB: SendablePixelBuffer,
+        currPB: SendablePixelBuffer,
+        pictures: Int,
+        consecutive: Bool,
+        isHDR10: Bool,
+        to layer: CAMetalLayer
+    ) -> (outs: [MTLTexture], realCurr: MTLTexture, useHDR: Bool)? {
+        let pb = currPB.buffer
+        var useHDR = isHDR10
+        if !useHDR, let tf = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nil) {
+            let s = tf as? String ?? ""
+            if s == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String) {
+                useHDR = true
+            }
+        }
+        if configuredHDR != useHDR {
+            configuredHDR = useHDR
+            layer.wantsExtendedDynamicRangeContent = useHDR
+            layer.colorspace = CGColorSpace(name: useHDR ? CGColorSpace.itur_2100_PQ : CGColorSpace.sRGB)
+        }
+        let dSize = layer.drawableSize
+        guard dSize.width >= 2, dSize.height >= 2,
+              let queue = commandQueue,
+              let cache = textureCache,
+              let drawable = layer.nextDrawable(),
+              let cmd = queue.makeCommandBuffer() else {
+            return nil
+        }
+
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        let isFullRange = fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+                          fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        var matrixMode: Int32 = 0 // BT.709 default
+        if let raw = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil) {
+            let s = raw as? String ?? ""
+            if s == (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String) {
+                matrixMode = 1
+            } else if s == (kCVImageBufferYCbCrMatrix_ITU_R_2020 as String) {
+                matrixMode = 2
+            }
+        }
+
+        guard let encoded = zfg.encodePair(
+            commandBuffer: cmd,
+            cache: cache,
+            prevPB: prevPB.buffer,
+            currPB: pb,
+            pictures: pictures,
+            consecutive: consecutive,
+            isHDR10: useHDR,
+            matrixMode: matrixMode,
+            fullRange: isFullRange ? 1 : 0
+        ), let firstOut = encoded.outs.first else {
+            return nil
+        }
+
+        guard encodeRGBBlit(
+            commandBuffer: cmd,
+            texture: firstOut,
+            fxMode: 0,
+            drawable: drawable,
+            dSize: dSize,
+            useHDR: useHDR
+        ) else {
+            return nil
+        }
+
+        let hold = SendableZeroFGHold(prevPB: prevPB, currPB: currPB, retainedCV: encoded.retainedCV)
+        cmd.addCompletedHandler { _ in
+            _ = hold
+        }
+        cmd.present(drawable)
+        cmd.commit()
+
+        renderCount &+= 1
+        if renderCount % 60 == 0 {
+            CVMetalTextureCacheFlush(cache, 0)
+        }
+        return (encoded.outs, encoded.realCurr, useHDR)
+    }
+
+    func renderRGBTexture(
+        _ texture: MTLTexture,
+        fxMode: Int32 = 0,
+        to layer: CAMetalLayer,
+        isHDR10: Bool
+    ) {
+        if configuredHDR != isHDR10 {
+            configuredHDR = isHDR10
+            layer.wantsExtendedDynamicRangeContent = isHDR10
+            layer.colorspace = CGColorSpace(name: isHDR10 ? CGColorSpace.itur_2100_PQ : CGColorSpace.sRGB)
+        }
+        let dSize = layer.drawableSize
+        guard dSize.width >= 2, dSize.height >= 2,
+              let queue = commandQueue,
+              let drawable = layer.nextDrawable(),
+              let cmd = queue.makeCommandBuffer() else {
+            return
+        }
+        guard encodeRGBBlit(
+            commandBuffer: cmd,
+            texture: texture,
+            fxMode: fxMode,
+            drawable: drawable,
+            dSize: dSize,
+            useHDR: isHDR10
+        ) else {
+            return
+        }
+        cmd.present(drawable)
+        cmd.commit()
+    }
 }
 
 private final class BeamStreamWorker: @unchecked Sendable {
@@ -1392,6 +1697,93 @@ private final class BeamStreamWorker: @unchecked Sendable {
         let prevPB: SendablePixelBuffer?
         let currPB: SendablePixelBuffer
         let oversampleAlpha: Float
+    }
+
+    struct RealPacedFrame {
+        let frameID: UInt32
+        let prevPB: SendablePixelBuffer?
+        let currPB: SendablePixelBuffer
+        let isConsecutive: Bool
+    }
+
+    func consumeNextRealFramePaced(targetTimestamp: CFTimeInterval) -> RealPacedFrame? {
+        let now = CFAbsoluteTimeGetCurrent()
+        let (result, shouldWakeDecoder): (RealPacedFrame?, Bool) = lock.withLock {
+            oversampleActive = false
+            let basePeriod = 1.0 / Double(max(30, stats.streamFPS))
+            if lastPresentTargetTS > 0 && (targetTimestamp - lastPresentTargetTS) < (basePeriod * 0.72) {
+                return (nil, false)
+            }
+
+            let totalQueued = compressedQueue.count + decodedRing.count
+            if !isPrimed {
+                guard totalQueued > 0 else { return (nil, false) }
+                let waited = firstQueuedTime > 0 ? (now - firstQueuedTime) : 0
+                var wake = false
+                if !videoDrainScheduled && !compressedQueue.isEmpty && decodedRing.count < maxDecodedRing {
+                    videoDrainScheduled = true
+                    wake = true
+                }
+                if decodedRing.count >= min(2, targetQueueDepth) && (totalQueued >= targetQueueDepth || waited >= 0.200) {
+                    isPrimed = true
+                    minTotalQueueInWindow = totalQueued
+                } else {
+                    return (nil, wake)
+                }
+            }
+
+            if decodedRing.isEmpty {
+                stallsInWindow += 1
+                lastPresentTargetTS = targetTimestamp
+                var wake = false
+                if compressedQueue.isEmpty {
+                    starveCountInWindow += 1
+                    targetQueueDepth = min(maxTargetQueueDepth, targetQueueDepth + 2)
+                    quietSeconds = 0
+                    isPrimed = false
+                    firstQueuedTime = 0
+                    minTotalQueueInWindow = Int.max
+                } else if !videoDrainScheduled {
+                    videoDrainScheduled = true
+                    wake = true
+                }
+                stats.queueDepth = compressedQueue.count
+                stats.targetDepth = targetQueueDepth
+                return (nil, wake)
+            }
+
+            if totalQueued < minTotalQueueInWindow {
+                minTotalQueueInWindow = totalQueued
+            }
+            var trimmed = false
+            if pendingTrimFrames > 0 && decodedRing.count >= 2 {
+                decodedRing.removeFirst()
+                pendingTrimFrames -= 1
+                trimmed = true
+            }
+
+            let frame = decodedRing.removeFirst()
+            let prev = currDisplayedPB
+            let consecutive = !trimmed && prev != nil && frame.frameID == (lastFrameID &+ 1)
+            currDisplayedPB = frame.pb
+            lastPresentTargetTS = targetTimestamp
+            lastFrameID = frame.frameID
+            stats.queueDepth = compressedQueue.count + decodedRing.count
+            stats.targetDepth = targetQueueDepth
+
+            var wake = false
+            if !videoDrainScheduled && !compressedQueue.isEmpty && decodedRing.count < maxDecodedRing {
+                videoDrainScheduled = true
+                wake = true
+            }
+            return (RealPacedFrame(frameID: frame.frameID, prevPB: prev, currPB: frame.pb, isConsecutive: consecutive), wake)
+        }
+        if shouldWakeDecoder {
+            videoQueue.async { [weak self] in
+                self?.drainVideoQueue()
+            }
+        }
+        return result
     }
 
     func consumeNextFramePaced(targetTimestamp: CFTimeInterval, oversampleEnabled: Bool = false) -> PacedFrame? {

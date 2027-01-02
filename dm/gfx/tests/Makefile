@@ -1960,6 +1960,14 @@ t_w65_drs_residency_poolwalk_autohdr: t_w65_drs_residency_poolwalk_autohdr.m $(M
 	clang $(CFLAGS) -fobjc-arc -o $@ t_w65_drs_residency_poolwalk_autohdr.m $(MTL_T_SRC) $(FW)
 check_t_w65_drs_residency_poolwalk_autohdr: RUN_ENV = DM_NVN_BARRIER=game MTL_DEBUG_LAYER=1
 
+# Wave 70: ZeroFG 1.4 (ReallyZero, Apache-2.0) Metal 4.1 Color-Only x2 & x4 Multi C.O.M.B.O. Frame Generation
+t_w70_zerofg: t_w70_zerofg.m t_present_rescue_focus.c ../nvn/nvn_framegen.inc ../nvn/nvn_framegen_zerofg.inc ../nvn/nvn_framegen.h ../msl/zerofg.metal $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_w70_zerofg.m t_present_rescue_focus.c $(MTL_T_SRC) $(FW)
+.PHONY: check_t_w70_zerofg
+check_t_w70_zerofg: t_w70_zerofg
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_w70_zerofg
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_w70_zerofg
+
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c
 	clang -O2 -g -Wall -Wextra -o $@ t_yaz0.c ../tools/yaz0.c

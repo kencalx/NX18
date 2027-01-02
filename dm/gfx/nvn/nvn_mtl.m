@@ -46585,11 +46585,12 @@ static void link_sync(void) {   // Called every frame by the game's present thre
     pthread_mutex_unlock(&g_pq_mu);
     int ui_idle = dm_game_panel_shown() || front_window_covered();
     int fps30 = want && mtl_fps_target() == 30, fg_keep = 0;
-    int fps60 = want && fg_on() && fg_120_on() && mtl_fps_target() == 60 && nvn_game_present_itv() <= 1 && front_screen_capable_fps() >= 120 && (!g_present_link_env || want == 2);
+    int fps60 = want && fg_on() && (fg_120_on() || fg_zfg_mode() == 1) && mtl_fps_target() == 60 && nvn_game_present_itv() <= 1 && front_screen_capable_fps() >= 120 && (!g_present_link_env || want == 2);
+    int fps30_4x = fps30 && fg_on() && fg_zfg_4x_on() && (!g_present_link_env || want == 2);
     int fg_keep_120 = 0;
     if (fg_on() && !ui_idle) {
         fg_keep = fps30 && link_30hz() && fg_keeps_60hz();   // frame generation (nvn_framegen.inc)
-        fg_keep_120 = fps60 && !g_present_link_env && fg_keeps_120hz();
+        fg_keep_120 = (fps60 || fps30_4x) && !g_present_link_env && fg_keeps_120hz();
     }
     int idle_drop = 0;
     if (fps30 && link_30hz() && !fg_keep) want = 3;   // Power-saving mode: display link at 30 Hz (frame generation keeps the 60 Hz link where it can generate: its generated frames take the ticks between; fg_keeps_60hz)
@@ -46668,7 +46669,7 @@ static void *present_main(void *arg) {
             atomic_fetch_add_explicit(&g_pmain_wakes, 1, memory_order_relaxed);
         }
         pq_item it; uint64_t ticket;
-        if (g_fg_seq.has) { it = g_fg_pend_it; g_fg_pend_it.src = NULL; ticket = fg_flush(&g_fg_seq); int lm = g_fg_pend_link_mode ? g_fg_pend_link_mode : g_link_mode; g_fg_pend_link_mode = 0; fg_shift_note_mode(ticket, lm); }   // the link stopped between a generated frame and its real one (a rescue): the real one first, after its generated frame's tick
+        if (g_fg_seq.has) { fg_clear_multi_pending_locked(); it = g_fg_pend_it; g_fg_pend_it.src = NULL; ticket = fg_flush(&g_fg_seq); int lm = g_fg_pend_link_mode ? g_fg_pend_link_mode : g_link_mode; g_fg_pend_link_mode = 0; fg_shift_note_mode(ticket, lm); }   // the link stopped between a generated frame and its real one (a rescue): the real one first, after its generated frame's tick
         else { it = g_pq[g_pq_read % PQ]; g_pq[g_pq_read % PQ].src = NULL; ticket = ++g_pq_read; }
         g_pq_holding = 1;
         pthread_mutex_unlock(&g_pq_mu);
@@ -46719,7 +46720,7 @@ static int g_snap_n = 2;
 static int g_snap_fg_only;   // 1 when snapshots were enabled solely for fg_on() (neither DM_PRESENT_SNAP nor profile nor rep_on)
 static int g_snap_rep_only;  // 1 when snapshots were enabled solely for rep_on() (neither DM_PRESENT_SNAP nor profile nor fg_on)
 static inline int fg_stepped_aside(void) {
-    return dm_movie_playing() || atomic_load_explicit(&g_fg_hold, memory_order_relaxed) || dm_front_menu_now() || !fg_cap_wanted();
+    return dm_movie_playing() || atomic_load_explicit(&g_fg_hold, memory_order_relaxed) || dm_front_menu_now() || (fg_zfg_on() ? (fg_power_why() != FG_GEN) : !fg_cap_wanted());
 }
 int mtl_snap_on(void) {
     static int v = -1; if (v >= 0) return v;

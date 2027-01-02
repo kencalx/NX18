@@ -47,6 +47,7 @@ typedef struct {
     int stale;          // the capture's ring slot was taken by a later frame before this one's tick
     int reset;          // the game's upscaler asked for a history reset (DLSS reset, a new scaler)
     int fps60;          // the 60 fps cap with DM_FRAMEGEN_120=1 (60 -> 120 Hz on a 120 Hz link)
+    int mult4x;         // ZeroFG 4x Multi C.O.M.B.O. (30 -> 120 Hz on a 120 Hz link: period 4 ticks, 3 generated frames per real pair)
 } fg_in;
 typedef struct { int gen, why, reset_history; } fg_out;
 typedef struct {
@@ -64,9 +65,10 @@ static inline int fg_why(const fg_in *in) {
     if (in->thermal) return FG_THERMAL;
     if (in->battery) return FG_BATTERY;
     if (!in->fps30 && !in->fps60) return FG_FPS;
-    int want_link = (in->fps60 && !in->fps30) ? 2 : 1;
+    int want_link = (in->mult4x || (in->fps60 && !in->fps30)) ? 2 : 1;
     if (in->link_mode != want_link || in->rescue) return FG_LINK;
-    if (in->period != 2) return FG_PERIOD;
+    int want_period = in->mult4x ? 4 : 2;
+    if (in->period != want_period) return FG_PERIOD;
     if (!in->snap) return FG_NO_SNAP;
     if (!in->upscale) return FG_NO_UPSCALE;
     if (in->stale) return FG_STALE;

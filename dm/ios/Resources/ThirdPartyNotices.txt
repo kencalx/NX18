@@ -20,10 +20,11 @@ Contents
   15. ArtCNN C4F16 weights
   16. Qualcomm Snapdragon Game Super Resolution (SGSR v1 and v2)
   17. OmniScale (SameBoy)
-  18. AstralChain-Dynamic-FPS v1.1.1
-  19. Ryujinx shader translator 1.3.2
-  20. SPIRV-Cross
-  21. Switch Button Icons and Controls
+  18. ZeroFG 1.4.0
+  19. AstralChain-Dynamic-FPS v1.1.1
+  20. Ryujinx shader translator 1.3.2
+  21. SPIRV-Cross
+  22. Switch Button Icons and Controls
 
 ==============================================================================
 1. nxnative
@@ -837,7 +838,24 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-18. AstralChain-Dynamic-FPS v1.1.1
+18. ZeroFG 1.4.0
+By hy300leosquizz and the ZeroFG contributors. License: Apache-2.0.
+https://github.com/ZeroFGLabs/ZeroFG
+
+Color-only x2 and x4 Multi C.O.M.B.O. frame generation shaders for NX 18 host (dm/gfx/msl/zerofg.metal) and NX 18 Beam stream client (beam/ios/Sources/Console/BeamZeroFG.metal), cross-compiled from ZeroFG 1.4.0 rc3 SPIR-V and adapted for Apple Silicon 32-lane SIMD-groups.
+------------------------------------------------------------------------------
+
+ZeroFG — frame generation for mobile GPUs
+https://github.com/ZeroFGLabs/ZeroFG
+Copyright 2026 hy300leosquizz and the ZeroFG contributors
+Version: 1.4.0
+Used under: Apache-2.0
+Local changes: Cross-compiled prebuilt rc3 SPIR-V compute shaders to Metal 4.1 MSL via spirv-cross --msl --msl-version 30100, amalgamated into dm/gfx/msl/zerofg.metal and beam/ios/Sources/Console/BeamZeroFG.metal with per-stage C++ namespaces, and adapted zfg_fine_apple32 for Apple Silicon 32-lane SIMD-groups.
+
+The same license text as under 12. CMAA2 (Conservative Morphological Anti-Aliasing 2.3) above.
+
+==============================================================================
+19. AstralChain-Dynamic-FPS v1.1.1
 By yogesh1239. License: MIT.
 https://github.com/yogesh1239/AstralChain-Dynamic-FPS
 
@@ -863,7 +881,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-19. Ryujinx shader translator 1.3.2
+20. Ryujinx shader translator 1.3.2
 By Ryujinx Team and Contributors. License: MIT.
 https://github.com/Ryubing
 
@@ -881,7 +899,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-20. SPIRV-Cross
+21. SPIRV-Cross
 By The Khronos Group Inc. License: Apache-2.0.
 https://github.com/KhronosGroup/SPIRV-Cross
 
@@ -891,7 +909,7 @@ Converts the translated shaders to the Metal Shading Language on the Mac. The co
 The same license text as under 12. CMAA2 (Conservative Morphological Anti-Aliasing 2.3) above.
 
 ==============================================================================
-21. Switch Button Icons and Controls
+22. Switch Button Icons and Controls
 By Zacksly. License: CC BY 3.0.
 https://zacksly.itch.io
 

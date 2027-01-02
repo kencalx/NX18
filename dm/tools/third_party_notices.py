@@ -174,6 +174,10 @@ def components():
          'The pixel-art contour upscaler of the OmniScale present upscaling mode (dm/gfx/msl/present.metal), ported from SameBoy\'s OmniScale shader to the Metal Shading Language.',
          [notice('dm/gfx/msl/present.metal', 'SameBoy OmniScale (MIT/Expat', 'SameBoy OmniScale (MIT/Expat'),
           mit_text('Copyright (c) 2015-2024 Lior Halphon')]),
+        ('ZeroFG 1.4.0', 'hy300leosquizz and the ZeroFG contributors', 'Apache-2.0', 'https://github.com/ZeroFGLabs/ZeroFG',
+         'Color-only x2 and x4 Multi C.O.M.B.O. frame generation shaders for NX 18 host (dm/gfx/msl/zerofg.metal) and NX 18 Beam stream client '
+         '(beam/ios/Sources/Console/BeamZeroFG.metal), cross-compiled from ZeroFG 1.4.0 rc3 SPIR-V and adapted for Apple Silicon 32-lane SIMD-groups.',
+         [notice('dm/gfx/msl/zerofg.metal', 'ZeroFG — frame generation for mobile GPUs', 'Local changes:'), file('dm/third_party/zerofg/LICENSE')]),
         ('AstralChain-Dynamic-FPS v1.1.1', 'yogesh1239', 'MIT', 'https://github.com/yogesh1239/AstralChain-Dynamic-FPS',
          'In Astral Chain\'s app only: the integer timer and camera helpers of its 60 fps patches (dm/games/01007300020FA000/patches.py), adapted from this project.',
          [notice('dm/games/01007300020FA000/patches.py', 'MIT License', 'SOFTWARE.')]),
@@ -226,7 +230,7 @@ def main():
             return 1
         print(f'{OUT.relative_to(REPO)} is up to date')
         return 0
-    OUT.write_text(text, encoding='utf-8')
+    OUT.write_text(text, encoding='utf-8', newline='\n')
     print(f'wrote {OUT.relative_to(REPO)} ({len(text.splitlines())} lines)')
     return 0
 

@@ -265,7 +265,7 @@ class LauncherSettingsTests(unittest.TestCase):
                 self.assertEqual(fg['also'], {'DM_FRAMEGEN_MOTION': 'zero'}, 'Switch 1 games enable zero-motion fallback when no velocity buffer is found')
                 fgm = rows['DM_FRAMEGEN_MODE']
                 self.assertEqual(fgm['needs'], 'DM_FRAMEGEN=1')
-                self.assertEqual([o[0] for o in fgm['options']], ['eco', '60', '120'])
+                self.assertEqual([o[0] for o in fgm['options']], ['eco', '60', '120', 'zerofg', 'zerofg4x'])
         self.assertEqual(build(BOTW, 'nvn')['DM_FRAMEGEN_MODE']['default'], '120', 'Switch 1 60 fps target defaults to ProMotion (falls back to 60 on 60 Hz)')
         self.assertEqual(build(WONDER, 'nvn')['DM_FRAMEGEN_MODE']['default'], '60', 'Switch 1 game without DM_FPS_TARGET defaults to Standard')
         # zero motion where the game is Switch 1 or its upscaler is an NDSR network; Switch 2 DLSS (Fire Emblem Fortune\'s Weave) gets nothing more
@@ -280,8 +280,9 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual(oot['DM_FRAMEGEN_MODE']['needs'], 'DM_FRAMEGEN=1')
         self.assertEqual(oot['DM_FRAMEGEN_MODE']['preset'], {'battery': 'eco', 'quality': '60', 'performance': '120'})
         self.assertEqual(oot['DM_FRAMEGEN_MODE']['default'], '120')
-        self.assertIn({'when': ['DM_FRAMEGEN=1', 'DM_FRAMEGEN_MODE=eco/60'], 'why': 'Frame generation sets 30 fps'}, oot['DM_FPS_TARGET']['inactive'])
-        self.assertIn({'option': '30', 'when': ['DM_FRAMEGEN=1', 'DM_FRAMEGEN_MODE=eco/60']}, oot['DM_FPS_TARGET']['shows'])
+        self.assertIn({'option': 'zerofg4x', 'when': ['hz<120'], 'why': "This display can't show 120 Hz"}, oot['DM_FRAMEGEN_MODE']['inactive'])
+        self.assertIn({'when': ['DM_FRAMEGEN=1', 'DM_FRAMEGEN_MODE=eco/60/zerofg/zerofg4x'], 'why': 'Frame generation sets 30 fps'}, oot['DM_FPS_TARGET']['inactive'])
+        self.assertIn({'option': '30', 'when': ['DM_FRAMEGEN=1', 'DM_FRAMEGEN_MODE=eco/60/zerofg/zerofg4x']}, oot['DM_FPS_TARGET']['shows'])
         self.assertIn({'option': '60', 'when': ['DM_FRAMEGEN=1', 'DM_FRAMEGEN_MODE=120', 'hz>=120']}, oot['DM_FPS_TARGET']['shows'])
         # a profile that says it was tested drops the caution; its value is checked
         tested = lambda g, real=settings.game.header_one: real(g).replace('#define DM_GAME_FRAMEGEN_TESTED 0', '#define DM_GAME_FRAMEGEN_TESTED 1')
