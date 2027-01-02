@@ -887,6 +887,8 @@ impl GlowPostFxRenderer {
         self.frame_seq = 0;
         if let Some(res) = self.gl_res.as_mut() {
             res.has_prev_frame = false;
+            res.tex_w = 0;
+            res.tex_h = 0;
         }
     }
 
@@ -905,7 +907,6 @@ impl GlowPostFxRenderer {
     }
 
     /// Stage borrowed RGBA8 pixels from `egui::ColorImage` using a single vectorized bulk copy.
-    #[allow(dead_code)]
     pub fn stage_color_image(&mut self, image: &egui::ColorImage) {
         let w = image.size[0];
         let h = image.size[1];

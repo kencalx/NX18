@@ -235,12 +235,13 @@ final class NX18Profile: ObservableObject {
         let pulled = OSAllocatedUnfairLock(initialState: false)   // written by the read, which may finish after a timeout: a lock, not a captured var (Swift 6)
         DispatchQueue.global(qos: .userInitiated).async {
             let c = NX18ProfileSync.pull(local: local, folder: folder); pulled.withLock { $0 = c }
-            if local == NX18Profile.localRoot() {
+            let isLocalRoot = local.standardizedFileURL == NX18Profile.localRoot().standardizedFileURL
+            if isLocalRoot {
                 NX18ControlsSync.pull(local: NX18Controls.localRoot(), folder: folder)
                 NX18MiiEnv.pullFromFolder(folder)
             }   // the controls for all my games (remap-design §5): the same look, the Gate takes them (LauncherModel.takeControlsDefault)
             #if os(iOS)
-            if local == NX18Profile.localRoot(), let tid = NX18TouchLayout.titleID { NX18TouchLayoutSync.pull(local: NX18TouchLayout.localRoot(), folder: folder, titleID: tid) }   // this game's touch layout (TouchLayout.swift): the touch controls read it when the game view is made
+            if isLocalRoot, let tid = NX18TouchLayout.titleID { NX18TouchLayoutSync.pull(local: NX18TouchLayout.localRoot(), folder: folder, titleID: tid) }   // this game's touch layout (TouchLayout.swift): the touch controls read it when the game view is made
             #endif
             if once { NX18Profile.pullInFlight.withLock { $0 = false } }
             done.signal()

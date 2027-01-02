@@ -6,7 +6,7 @@ use std::io::Write;
 use crate::io_at::FileReadAt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 pub const HEAD_SIZE: usize = 32; // <8sQQQ
 pub const HEAD2_SIZE: usize = 48; // <8sQQQQQ
@@ -20,9 +20,9 @@ pub const MAGIC2: &[u8; 8] = b"DMROMFS2";
 pub const MAGIC_NX: &[u8; 8] = b"DMROMFSN";
 
 /// Castagnoli CRC-32C (reflected polynomial 0x82F63B78), software slicing-by-8 fallback.
-#[allow(dead_code)]
+#[cfg(test)]
 fn crc32c_sw(data: &[u8]) -> u32 {
-    static TABLES: OnceLock<[[u32; 256]; 8]> = OnceLock::new();
+    static TABLES: std::sync::OnceLock<[[u32; 256]; 8]> = std::sync::OnceLock::new();
     let t = TABLES.get_or_init(|| {
         let mut tbl = [[0u32; 256]; 8];
         for i in 0..256usize {

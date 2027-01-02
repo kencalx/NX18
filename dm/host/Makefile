@@ -75,14 +75,6 @@ $(LIBDEFLATE_LIB): $(LIBDEFLATE_OBJ)
 	rm -f $@; ar rcs $@ $^
 # Third party: Mattias Jansson's rpmalloc (v1.4.5, 64 KiB spans) for lock-free per-thread Unreal Engine small/medium allocation (hle_uemalloc.c, DM_RPMALLOC=1).
 RPMALLOC=../third_party/rpmalloc
-RPMALLOC_OBJ=gen/rpmalloc/rpmalloc.o
-RPMALLOC_LIB=gen/rpmalloc/librpmalloc.a
-CFLAGS_RPMALLOC=-O3 -g -mmacosx-version-min=$(MACOS_MIN) $(ARCH_CFLAGS) -fvisibility=hidden -DENABLE_OVERRIDE=0 -DENABLE_PRELOAD=0 -I$(RPMALLOC)
-$(RPMALLOC_OBJ): $(RPMALLOC)/rpmalloc.c $(RPMALLOC)/rpmalloc.h ../mac/min_os.mk
-	@mkdir -p $(dir $@)
-	clang $(CFLAGS_RPMALLOC) -c $< -o $@
-$(RPMALLOC_LIB): $(RPMALLOC_OBJ)
-	rm -f $@; ar rcs $@ $^
 # NO_DAV1D=1 (the iOS build: dm/ios/tools/gen_build.py and compile_check.py) leaves dav1d out of the host: every supported iPhone and iPad (iPhone 18 on, iPad with M3 on) decodes
 # AV1 in hardware, so hle_movie_av1.c (DM_NO_DAV1D) has VideoToolbox only. Every Mac build keeps it: an M1 or M2 Mac has no AV1 decoder
 ifeq ($(NO_DAV1D),1)
@@ -157,6 +149,14 @@ LTO_CFLAGS = -flto=thin
 LTO_LDFLAGS = -flto=thin -Wl,-cache_path_lto,gen/lto-cache
 endif
 LTO_SKIP = hle_bigstack.c
+RPMALLOC_OBJ = gen/rpmalloc/rpmalloc$(if $(filter thin,$(LTO_MODE)),-lto,).o
+RPMALLOC_LIB = gen/rpmalloc/librpmalloc$(if $(filter thin,$(LTO_MODE)),-lto,).a
+CFLAGS_RPMALLOC = -O3 -g -mmacosx-version-min=$(MACOS_MIN) $(ARCH_CFLAGS) $(LTO_CFLAGS) -fvisibility=hidden -DENABLE_OVERRIDE=0 -DENABLE_PRELOAD=0 -I$(RPMALLOC)
+$(RPMALLOC_OBJ): $(RPMALLOC)/rpmalloc.c $(RPMALLOC)/rpmalloc.h ../mac/min_os.mk
+	@mkdir -p $(dir $@)
+	clang $(CFLAGS_RPMALLOC) -c $< -o $@
+$(RPMALLOC_LIB): $(RPMALLOC_OBJ)
+	rm -f $@; ar rcs $@ $^
 ifeq ($(PGO_MODE),use)
 ORDER_FILE = gen/pgo/host.order
 ORDER_LDFLAGS = -Wl,-order_file,$(ORDER_FILE)

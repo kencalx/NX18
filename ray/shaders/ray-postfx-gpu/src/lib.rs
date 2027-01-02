@@ -2,8 +2,7 @@
 //!
 //! Compiled offline via `cargo-gpu` -> SPIR-V (`ray_postfx.spv`) -> `spirv-cross` into:
 //! - Desktop OpenGL 3.3 Core (`ray_postfx_gl330.{vert,frag}`) for Windows/Linux `ray-desktop`
-//! - OpenGL ES 3.00 (`ray_postfx_gles300.{vert,frag}`) for EGL/Wayland/Android
-//! - Metal MSL (`ray_postfx.metal`) for Apple platforms
+//! - OpenGL ES 3.00 (`ray_postfx_gles300.{vert,frag}`) for Linux Wayland/EGL `ray-desktop`
 //!
 //! Mode values (`params.p0.x`):
 //!   0 = Off (passthrough)

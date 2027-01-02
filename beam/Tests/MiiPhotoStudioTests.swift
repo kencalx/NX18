@@ -170,12 +170,35 @@ struct MiiPhotoStudioTests {
         let assetStore = NX18MiiCustomAssetStore(miisRoot: root, allowsImplicitICloudSync: false)
         let mii = NX18MiiCharInfo.defaultMii(index: 0)
 
+        let mtlURL = root.appending(path: "sword_cube.mtl")
+        try "newmtl blade\nKd 0.8 0.8 0.9\n".write(to: mtlURL, atomically: true, encoding: .utf8)
+        let cubeWithMtl = """
+        mtllib sword_cube.mtl
+        v 0 0 0
+        v 40 0 0
+        v 40 40 0
+        v 0 40 0
+        v 0 0 40
+        v 40 0 40
+        v 40 40 40
+        v 0 40 40
+        f 1 2 3 4
+        f 5 8 7 6
+        f 1 5 6 2
+        f 2 6 7 3
+        f 3 7 8 4
+        f 4 8 5 1
+        """
         let cubeURL = root.appending(path: "sword_cube.obj")
-        try writeSyntheticCubeOBJ(to: cubeURL, size: 40.0)
+        try cubeWithMtl.write(to: cubeURL, atomically: true, encoding: .utf8)
 
         var loadout = try assetStore.importProp(from: cubeURL, socket: .rightHand, for: mii.createIDHex)
         var attachment = try #require(loadout.props[.rightHand])
-        #expect(attachment.filename == "prop_rightHand.obj")
+        #expect(attachment.filename == "prop_rightHand/prop_rightHand.obj")
+
+        let assetDir = try #require(assetStore.assetDirectory(for: mii.createIDHex))
+        let socketDir = assetDir.appending(path: "prop_rightHand", directoryHint: .isDirectory)
+        #expect(fm.fileExists(atPath: socketDir.appending(path: "sword_cube.mtl").path))
 
         attachment.rotYQuarterTurns = 1
         attachment.scale = 1.25
@@ -198,7 +221,13 @@ struct MiiPhotoStudioTests {
         let waveProp = try #require(waveScene.rigRoot.childNode(withName: "prop_rightHand", recursively: true))
         #expect(Double(waveProp.worldPosition.y) > Double(classicProp.worldPosition.y) + 0.8)
 
-        // Unsupported extension & corrupt OBJ must throw cleanly without storing
+        // Unsupported extension (.txt and unsupported .usz) & corrupt OBJ must throw cleanly without storing
+        #expect(!NX18MiiCustomAssetStore.allowedPropExtensions.contains("usz"))
+        let badUszURL = root.appending(path: "unsupported.usz")
+        try Data([0x50, 0x4B, 0x03, 0x04]).write(to: badUszURL)
+        #expect(throws: Error.self) {
+            try assetStore.importProp(from: badUszURL, socket: .head, for: mii.createIDHex)
+        }
         let badExtURL = root.appending(path: "bad.txt")
         try "hello".write(to: badExtURL, atomically: true, encoding: .utf8)
         #expect(throws: Error.self) {
@@ -209,6 +238,63 @@ struct MiiPhotoStudioTests {
         #expect(throws: Error.self) {
             try assetStore.importProp(from: corruptOBJ, socket: .head, for: mii.createIDHex)
         }
+
+        // Replacing or removing the prop must cleanly remove the old socket subdirectory and its companion .mtl
+        let replacementURL = root.appending(path: "plain_cube.obj")
+        try writeSyntheticCubeOBJ(to: replacementURL, size: 10.0)
+        loadout = try assetStore.importProp(from: replacementURL, socket: .rightHand, for: mii.createIDHex)
+        #expect(!fm.fileExists(atPath: socketDir.appending(path: "sword_cube.mtl").path))
+        #expect(fm.fileExists(atPath: socketDir.appending(path: "prop_rightHand.obj").path))
+
+        loadout = try assetStore.removeProp(socket: .rightHand, for: mii.createIDHex)
+        #expect(loadout.props[.rightHand] == nil)
+        #expect(!fm.fileExists(atPath: socketDir.path))
+    }
+
+    @MainActor
+    @Test func resetOutfitSlotAtomicallyClearsTextureAndHexColor() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: "nx18-mii-reset-slot-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let assetStore = NX18MiiCustomAssetStore(miisRoot: root, allowsImplicitICloudSync: false)
+        let mii = NX18MiiCharInfo.random(gender: 0, seed: 0xDEAD_BEEF, nickname: "ResetMii")
+        let shirtPNG = root.appending(path: "shirt_src.png")
+        let bottomsPNG = root.appending(path: "bottoms_src.png")
+        try writeSyntheticPNG(to: shirtPNG, width: 64, height: 64, r: 0.9, g: 0.2, b: 0.2)
+        try writeSyntheticPNG(to: bottomsPNG, width: 64, height: 64, r: 0.2, g: 0.2, b: 0.9)
+
+        _ = try assetStore.importTexture(from: shirtPNG, slot: .shirt, for: mii.createIDHex)
+        var loadout = try assetStore.importTexture(from: bottomsPNG, slot: .bottoms, for: mii.createIDHex)
+        loadout.customShirtHex = "#FF3366"
+        loadout.customBottomsHex = "#224488"
+        loadout.shirtTextureMode = .fullWrap
+        try assetStore.saveLoadout(loadout, for: mii.createIDHex)
+
+        let assetDir = try #require(assetStore.assetDirectory(for: mii.createIDHex))
+        #expect(fm.fileExists(atPath: assetDir.appending(path: "shirt.png").path))
+        #expect(fm.fileExists(atPath: assetDir.appending(path: "bottoms.png").path))
+
+        // Resetting shirt must atomically clear BOTH shirt texture AND customShirtHex while keeping bottoms intact
+        let afterShirtReset = try assetStore.resetOutfitSlot(.shirt, for: mii.createIDHex)
+        #expect(afterShirtReset.shirtTextureFilename == nil)
+        #expect(afterShirtReset.customShirtHex == nil)
+        #expect(afterShirtReset.bottomsTextureFilename == "bottoms.png")
+        #expect(afterShirtReset.customBottomsHex == "#224488")
+        #expect(!fm.fileExists(atPath: assetDir.appending(path: "shirt.png").path))
+        #expect(fm.fileExists(atPath: assetDir.appending(path: "bottoms.png").path))
+
+        // Reloading from disk must reflect both cleared fields
+        let reloadedMid = assetStore.loadLoadout(for: mii.createIDHex)
+        #expect(reloadedMid.shirtTextureFilename == nil)
+        #expect(reloadedMid.customShirtHex == nil)
+        #expect(reloadedMid.customBottomsHex == "#224488")
+
+        // Resetting bottoms clears the remaining slot and removes the now-empty asset directory
+        let afterBottomsReset = try assetStore.resetOutfitSlot(.bottoms, for: mii.createIDHex)
+        #expect(afterBottomsReset.isEmpty)
+        #expect(!fm.fileExists(atPath: assetDir.path))
     }
 
     @MainActor

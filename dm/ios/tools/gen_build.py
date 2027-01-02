@@ -27,6 +27,7 @@ srcs, incs, defs, fws = [], [], [], []
 tp_units = []   # (abs_src_path, per_file_flags) for third_party/libvpx, third_party/zstd, third_party/libdeflate, and third_party/rpmalloc
 pgo_gen, pgo_use = False, None   # the Makefile's PGO choice (NX18_PGO): the training build's instrumentation, or the profile its host objects use
 for toks in lines:
+    is_tp = any(a.startswith(('gen/vpx/', 'gen/zstd/', 'gen/libdeflate/', 'gen/rpmalloc/')) for a in toks)
     unit_src = None
     unit_flags = []
     i = 0
@@ -40,11 +41,12 @@ for toks in lines:
             if d not in incs: incs.append(d)
             unit_flags.append('-I' + d)
         elif t.startswith('-D'):
-            defs.append(t)
+            if not is_tp:
+                defs.append(t)
             unit_flags.append(t)
         elif t in ('-o', '-MF', '-MT', '-MQ', '-arch'):
             i += 2; continue
-        elif t in ('-c', '-MMD', '-MD', '-MP') or t.startswith(('-mmacosx-version-min=', '-mcpu=', '-mtune=', '-fprofile-instr-')):
+        elif t in ('-c', '-MMD', '-MD', '-MP') or t.startswith(('-mmacosx-version-min=', '-mcpu=', '-mtune=', '-fprofile-instr-', '-flto')):
             i += 1; continue
         elif t.endswith(('.c', '.m', '.S')):
             norm = os.path.normpath(os.path.join(host, t))
@@ -54,10 +56,11 @@ for toks in lines:
             if t.startswith(('-O', '-std=', '-f', '-W', '-m')):
                 unit_flags.append(t)
         i += 1
-    if unit_src is not None and any(a.startswith(('gen/vpx/', 'gen/zstd/', 'gen/libdeflate/', 'gen/rpmalloc/')) for a in toks):
+    if unit_src is not None and is_tp:
         rel = os.path.relpath(unit_src, dm_dir)
         if rel.startswith(('third_party/libvpx/', 'third_party/zstd/', 'third_party/libdeflate/', 'third_party/rpmalloc/')):
             tp_units.append((unit_src, unit_flags))
+use_lto = (not pgo_gen) and (os.environ.get('NX18_LTO', '1') not in ('0', '', 'false', 'False'))
 assert srcs, 'no source files in the compile command'
 dup = sorted({s for s in srcs if srcs.count(s) > 1})
 if dup: sys.exit('duplicate source files in the compile command (explicit Makefile entries overlapping a wildcard?): ' + ' '.join(dup))
@@ -87,7 +90,7 @@ def _build_tp_lib(sdk, device):
             for p in sorted(root_dir.rglob('*')):
                 if p.is_file() and p.suffix in ('.c', '.h', '.S', '.s'):
                     tp_files.append(p)
-    extra = [device, cpu, minos, sdk, sdk_ver, clang_ver]
+    extra = [device, cpu, minos, sdk, sdk_ver, clang_ver, f'lto={int(use_lto)}']
     for s, fl in sorted(tp_units):
         extra.append(os.path.relpath(s, dm_dir))
         extra.append('\x1f'.join(fl))
@@ -108,7 +111,7 @@ def _build_tp_lib(sdk, device):
                     obj = tmp / f'{idx:04d}.o'
                     has_o = any(f.startswith('-O') for f in fl)
                     cmd_c = [clang_path, '-isysroot', sdk, '-target', f'arm64-apple-ios{minos}', f'-mcpu={cpu}',
-                             '-flto=thin', *([] if has_o else ['-O2']), *warn_flags, *fl, '-c', src_p, '-o', str(obj)]
+                             *(('-flto=thin',) if use_lto else ()), *([] if has_o else ['-O2']), *warn_flags, *fl, '-c', src_p, '-o', str(obj)]
                     subprocess.run(cmd_c, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                     return str(obj)
                 with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 8) as pool:
@@ -176,7 +179,7 @@ elif pgo_use:
         if ord_file:
             pgo_ld = f'-Wl,-order_file,"{ord_file}"'
     else: print(f'gen_build: PGO: this toolchain cannot read {pgo_use}: the app is built without it', file=sys.stderr)
-print('DM_LLVM_LTO = ' + ('NO' if pgo_gen else 'YES_THIN'))
+print('DM_LLVM_LTO = ' + ('YES_THIN' if use_lto else 'NO'))
 print('HEADER_SEARCH_PATHS = $(inherited) ' + ' '.join(f'"{d}"' for d in incs + dirs))
 defs = list(dict.fromkeys(defs))
 extra_ld = []
@@ -195,7 +198,7 @@ mac_only = [f for f in fws if not os.path.isdir(f'{sdk}/System/Library/Framework
 if mac_only: print('gen_build: not in the iOS SDK, left out of the link: ' + ' '.join(mac_only), file=sys.stderr)
 if tp_lib is not None:
     extra_ld.append(f'"{tp_lib}"')
-if not pgo_gen and shared_cache.enabled():
+if use_lto and shared_cache.enabled():
     lto_dir = shared_cache.root() / f'ios-lto-{device}'
     lto_dir.mkdir(parents=True, exist_ok=True)
     extra_ld.append(f'-Wl,-cache_path_lto,"{lto_dir}"')

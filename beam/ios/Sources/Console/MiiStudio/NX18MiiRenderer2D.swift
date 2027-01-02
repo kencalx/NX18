@@ -10,7 +10,8 @@ public enum NX18MiiRenderer2D {
     public static func renderCGImage(
         for rawMii: NX18MiiCharInfo,
         size: Int = 256,
-        includeBackground: Bool = true
+        includeBackground: Bool = true,
+        includeShirt: Bool = true
     ) -> CGImage? {
         let mii = rawMii.sanitized()
         let s = max(32, size)
@@ -69,27 +70,29 @@ public enum NX18MiiRenderer2D {
         }
 
         // 2. Favorite-color shirt & neck
-        let shoulderW = 92.0 + (CGFloat(mii.build) - 64.0) * 0.28
-        ctx.saveGState()
-        ctx.setFillColor(fav.cgColor)
-        let torso = CGMutablePath()
-        torso.move(to: CGPoint(x: 128 - shoulderW, y: 262))
-        torso.addQuadCurve(to: CGPoint(x: 128 + shoulderW, y: 262), control: CGPoint(x: 128, y: 184))
-        torso.closeSubpath()
-        ctx.addPath(torso)
-        ctx.fillPath()
-        ctx.setStrokeColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.18))
-        ctx.setLineWidth(2.5)
-        ctx.addPath(torso)
-        ctx.strokePath()
-        ctx.restoreGState()
+        if includeShirt {
+            let shoulderW = 92.0 + (CGFloat(mii.build) - 64.0) * 0.28
+            ctx.saveGState()
+            ctx.setFillColor(fav.cgColor)
+            let torso = CGMutablePath()
+            torso.move(to: CGPoint(x: 128 - shoulderW, y: 262))
+            torso.addQuadCurve(to: CGPoint(x: 128 + shoulderW, y: 262), control: CGPoint(x: 128, y: 184))
+            torso.closeSubpath()
+            ctx.addPath(torso)
+            ctx.fillPath()
+            ctx.setStrokeColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.18))
+            ctx.setLineWidth(2.5)
+            ctx.addPath(torso)
+            ctx.strokePath()
+            ctx.restoreGState()
 
-        // Neck + subtle chin shadow
-        let neckRect = CGRect(x: 109, y: 186, width: 38, height: 34)
-        ctx.setFillColor(skin.cgColor)
-        ctx.fill(neckRect)
-        ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.14))
-        ctx.fillEllipse(in: CGRect(x: 106, y: 186, width: 44, height: 14))
+            // Neck + subtle chin shadow
+            let neckRect = CGRect(x: 109, y: 186, width: 38, height: 34)
+            ctx.setFillColor(skin.cgColor)
+            ctx.fill(neckRect)
+            ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.14))
+            ctx.fillEllipse(in: CGRect(x: 106, y: 186, width: 44, height: 14))
+        }
 
         // 3. Back hair layer (for longer hairstyles)
         drawBackHair(ctx: ctx, mii: mii, hairColor: hair)
@@ -226,7 +229,7 @@ public enum NX18MiiRenderer2D {
 
     private static func drawBackHair(ctx: CGContext, mii: NX18MiiCharInfo, hairColor: NX18MiiRGB) {
         let h = Int(mii.hairType)
-        guard h > 0 else { return } // 0 = bald
+        guard h > 0 && h != 30 && h != 52 else { return } // bald / very short buzz styles
         let isLong = (h % 7 == 0) || (h >= 12 && h <= 24) || (h >= 54 && h <= 78) || (h >= 100 && h <= 120)
         let isBob = (h % 5 == 2) || (h >= 25 && h <= 36 && mii.gender == 1)
         guard isLong || isBob else { return }

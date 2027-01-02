@@ -282,7 +282,7 @@ public enum NX18MiiBackdropPreset: String, CaseIterable, Identifiable, Sendable 
 
     public var symbol: String {
         switch self {
-        case .transparent: "checkerboard.rectangle"
+        case .transparent: "rectangle.checkered"
         case .favoriteGradient: "paintpalette"
         case .switchDarkSlate: "moon.fill"
         case .cleanLight: "sun.max"
@@ -385,7 +385,7 @@ public enum NX18MiiRigBuilder {
             torsoMat.diffuse.wrapS = .repeat
             torsoMat.diffuse.wrapT = .clamp
         } else {
-            torsoMat.diffuse.contents = platformColor(rgb: shirtRGB)
+            torsoMat.diffuse.contents = shirtRGB.platformColor
         }
         torsoMat.lightingModel = .lambert
         torsoMat.isDoubleSided = true
@@ -396,7 +396,7 @@ public enum NX18MiiRigBuilder {
             sleeveMat.diffuse.wrapS = .repeat
             sleeveMat.diffuse.wrapT = .repeat
         } else {
-            sleeveMat.diffuse.contents = platformColor(rgb: shirtRGB)
+            sleeveMat.diffuse.contents = shirtRGB.platformColor
         }
         sleeveMat.lightingModel = .lambert
 
@@ -406,7 +406,7 @@ public enum NX18MiiRigBuilder {
             bottomsMat.diffuse.wrapS = .repeat
             bottomsMat.diffuse.wrapT = .repeat
         } else {
-            bottomsMat.diffuse.contents = platformColor(rgb: bottomsRGB)
+            bottomsMat.diffuse.contents = bottomsRGB.platformColor
         }
         bottomsMat.lightingModel = .lambert
 
@@ -484,7 +484,12 @@ public enum NX18MiiRigBuilder {
         if let model3D, let realHead = model3D.buildHeadNode(for: mii, expression: expression, customHatTexture: hatImg) {
             headPivot.addChildNode(realHead)
         } else {
-            headPivot.addChildNode(buildFallback3DHeadNode(for: mii, skinMat: skinMat))
+            headPivot.addChildNode(buildFallback3DHeadNode(
+                for: mii,
+                skinMat: skinMat,
+                expression: expression,
+                customHatTexture: hatImg
+            ))
         }
 
         // Helper for gap-free capsule-hemisphere articulated limbs
@@ -797,15 +802,64 @@ public enum NX18MiiRigBuilder {
 
     // MARK: - Zero-Firmware Stylized 3D Fallback Head
 
+    private static func applyFallbackExpression(_ expression: NX18MiiExpressionPreset, to baseMii: NX18MiiCharInfo) -> NX18MiiCharInfo {
+        var mii = baseMii
+        switch expression {
+        case .miiDefault:
+            break
+        case .happy:
+            mii.mouthType = 4
+            mii.eyebrowY = UInt8(max(3, Int(mii.eyebrowY) - 1))
+        case .bigLaugh:
+            mii.eyeType = 4
+            mii.mouthType = 0
+            mii.eyebrowY = UInt8(max(3, Int(mii.eyebrowY) - 2))
+        case .wink:
+            mii.mouthType = 4
+            mii.eyeRotate = UInt8(min(7, Int(mii.eyeRotate) + 1))
+        case .surprised:
+            mii.eyeScale = UInt8(min(7, Int(mii.eyeScale) + 1))
+            mii.eyebrowY = UInt8(max(3, Int(mii.eyebrowY) - 2))
+            mii.mouthType = 6
+        case .coolSmirk:
+            mii.eyeType = 31
+            mii.mouthType = 2
+        case .determined:
+            mii.eyebrowRotate = UInt8(min(11, Int(mii.eyebrowRotate) + 2))
+            mii.eyebrowY = UInt8(min(18, Int(mii.eyebrowY) + 1))
+            mii.mouthType = 2
+        case .sleepy:
+            mii.eyeType = 31
+            mii.eyebrowY = UInt8(min(18, Int(mii.eyebrowY) + 1))
+            mii.mouthType = 2
+        }
+        return mii
+    }
+
     @MainActor
-    private static func buildFallback3DHeadNode(for mii: NX18MiiCharInfo, skinMat: SCNMaterial) -> SCNNode {
+    private static func buildFallback3DHeadNode(
+        for mii: NX18MiiCharInfo,
+        skinMat: SCNMaterial,
+        expression: NX18MiiExpressionPreset = .miiDefault,
+        customHatTexture: CGImage? = nil
+    ) -> SCNNode {
         let mount = SCNNode()
         mount.name = "mii_head_mount_fallback"
 
         let headGeo = SCNSphere(radius: 0.78)
-        if let face2D = NX18MiiRenderer2D.renderCGImage(for: mii, size: 256, includeBackground: false) {
+        let exprMii = applyFallbackExpression(expression, to: mii)
+        if let face2D = NX18MiiRenderer2D.renderCGImage(
+            for: exprMii,
+            size: 256,
+            includeBackground: false,
+            includeShirt: false
+        ) {
             let mat = SCNMaterial()
-            mat.diffuse.contents = composeFallbackHeadSphereTexture(face2D: face2D, mii: mii) ?? platformColor(rgb: NX18MiiPalette.skin(mii.facelineColor))
+            mat.diffuse.contents = composeFallbackHeadSphereTexture(
+                face2D: face2D,
+                mii: exprMii,
+                customHatTexture: customHatTexture
+            ) ?? NX18MiiPalette.skin(mii.facelineColor).platformColor
             mat.lightingModel = .lambert
             headGeo.materials = [mat]
         } else {
@@ -822,7 +876,11 @@ public enum NX18MiiRigBuilder {
         return mount
     }
 
-    private static func composeFallbackHeadSphereTexture(face2D: CGImage, mii: NX18MiiCharInfo) -> CGImage? {
+    private static func composeFallbackHeadSphereTexture(
+        face2D: CGImage,
+        mii: NX18MiiCharInfo,
+        customHatTexture: CGImage? = nil
+    ) -> CGImage? {
         let w = 512, h = 256
         let cs = CGColorSpace(name: CGColorSpace.sRGB)!
         guard let ctx = CGContext(
@@ -831,12 +889,21 @@ public enum NX18MiiRigBuilder {
         ) else { return nil }
         let skin = NX18MiiPalette.skin(mii.facelineColor)
         let hair = NX18MiiPalette.common(mii.hairColor)
+        let fav = NX18MiiPalette.favorite(mii.favoriteColor)
         ctx.setFillColor(skin.cgColor)
         ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-        // Back & crown hair cap on sphere equirectangular map
-        if mii.hairType != 0 && mii.hairType != 30 {
+        // Back & crown hair / cap region on sphere equirectangular map
+        let crownRect = CGRect(x: 0, y: 150, width: w, height: 106)
+        if mii.hairType >= 120 {
+            if let customHatTexture {
+                ctx.draw(customHatTexture, in: crownRect)
+            } else {
+                ctx.setFillColor(fav.cgColor)
+                ctx.fill(crownRect)
+            }
+        } else if mii.hairType != 0 && mii.hairType != 30 && mii.hairType != 52 {
             ctx.setFillColor(hair.cgColor)
-            ctx.fill(CGRect(x: 0, y: 150, width: w, height: 106))
+            ctx.fill(crownRect)
         }
         // Front face patch centered at u = 0.25..0.75 (SCNSphere front +Z is u = 0.25 in SceneKit default orientation)
         ctx.draw(face2D, in: CGRect(x: 140, y: 18, width: 232, height: 220))
@@ -860,19 +927,19 @@ public enum NX18MiiRigBuilder {
             scene.background.contents = UIColor.clear
             #endif
         case .switchDarkSlate:
-            scene.background.contents = platformColor(rgb: NX18MiiRGB(0x38, 0x3A, 0x3E))
+            scene.background.contents = NX18MiiRGB(0x38, 0x3A, 0x3E).platformColor
         case .cleanLight:
-            scene.background.contents = platformColor(rgb: NX18MiiRGB(0xF0, 0xF3, 0xF8))
+            scene.background.contents = NX18MiiRGB(0xF0, 0xF3, 0xF8).platformColor
         case .favoriteGradient:
             scene.background.contents = makeGradientBackdrop(favoriteColor: favoriteColor, size: size)
-                ?? platformColor(rgb: favoriteColor)
+                ?? favoriteColor.platformColor
         case .customImage:
             if let customImage,
                let fitted = makeAspectFillBackdrop(customImage, size: size) {
                 scene.background.contents = fitted
             } else {
                 scene.background.contents = makeGradientBackdrop(favoriteColor: favoriteColor, size: size)
-                    ?? platformColor(rgb: favoriteColor)
+                    ?? favoriteColor.platformColor
             }
         }
     }
@@ -927,17 +994,9 @@ public enum NX18MiiRigBuilder {
 
     private static func makeLambertMaterial(rgb: NX18MiiRGB) -> SCNMaterial {
         let m = SCNMaterial()
-        m.diffuse.contents = platformColor(rgb: rgb)
+        m.diffuse.contents = rgb.platformColor
         m.lightingModel = .lambert
         return m
-    }
-
-    private static func platformColor(rgb: NX18MiiRGB) -> Any {
-        #if os(macOS)
-        return NSColor(srgbRed: rgb.r, green: rgb.g, blue: rgb.b, alpha: 1.0)
-        #else
-        return UIColor(red: rgb.r, green: rgb.g, blue: rgb.b, alpha: 1.0)
-        #endif
     }
 }
 

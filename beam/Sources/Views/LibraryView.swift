@@ -25,7 +25,7 @@ enum LibraryFilter: String, CaseIterable, Identifiable, Equatable, Sendable {
         switch self {
         case .all: return "square.grid.2x2"
         case .virtualCarts: return "opticaldiscdrive"
-        case .needsNX: return "arrow.triangle.2.circlepath.circle"
+        case .needsNX: return "arrow.trianglehead.2.clockwise.rotate.90.circle"
         case .mac: return "macbook"
         case .ios: return "iphone"
         case .switch2: return "2.circle"
@@ -98,9 +98,9 @@ struct LibraryView: View {
             } else if settings.welcomed {
                 NavigationSplitView {
                     List(selection: $selection) {
-                        Section(filter == .all && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        Section(effectiveFilter == .all && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                 ? "Games"
-                                : "\(filter.title) (\(filteredGames.count))") {
+                                : "\(effectiveFilter.title) (\(filteredGames.count))") {
                             ForEach(filteredGames) { g in
                                 GameRow(
                                     game: g,
@@ -524,7 +524,7 @@ private struct GameRow: View {
                     else if let job = library.jobs[game.id], job.isActive { Text(job.libraryRowStatus) }
                     else if let vcStatus = vcJob?.libraryRowStatus { Text(vcStatus).foregroundStyle(NX18Palette.cyan) }
                     else if let e = library.expiryBadge(game.id, now: library.statusClock) { Label(e.text, systemImage: e.expired ? "exclamationmark.circle.fill" : "clock").foregroundStyle(NX18Palette.coral) }
-                    else if library.rebuilds[game.id] != nil { Label("Update available: rebuild", systemImage: "arrow.triangle.2.circlepath").labelStyle(.titleAndIcon) }
+                    else if library.rebuilds[game.id] != nil { Label("Update available: rebuild", systemImage: "arrow.trianglehead.2.clockwise.rotate.90").labelStyle(.titleAndIcon) }
                     else if let i = game.identity { Text(i.isSwitch2 ? "Switch 2" : "Switch") }
                     else { Text("Not read yet") }
                 }
@@ -605,7 +605,7 @@ private struct RebuildBar: View {
                     .padding(.horizontal, 14).padding(.vertical, 10)
                 } else {
                     Button { library.rebuildUpdated() } label: {
-                        Label(n == 1 ? "Rebuild 1 Updated Game" : "Rebuild \(n) Updated Games", systemImage: "arrow.triangle.2.circlepath").frame(maxWidth: .infinity)
+                        Label(n == 1 ? "Rebuild 1 Updated Game" : "Rebuild \(n) Updated Games", systemImage: "arrow.trianglehead.2.clockwise.rotate.90").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.glass)
                     .help("NX 18 changed since these games were built. Beam rebuilds them three at a time and keeps this Mac awake until they are done.")

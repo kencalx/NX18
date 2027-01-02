@@ -47,11 +47,57 @@ public enum NX18MiiPhotoStudioTab: String, CaseIterable, Identifiable, Sendable 
 @MainActor
 private final class NX18MiiViewportController {
     weak var scnView: SCNView?
-    var lastSceneSignature: String = ""
+    var lastSceneRevision: Int = -1
     var lastResetToken: Int = -1
     var canonicalCameraTransform: SCNMatrix4?
     var canonicalCameraFOV: CGFloat = 34
     var canonicalLookTarget: SCNVector3 = SCNVector3(Float(0), Float(2.0), Float(0))
+
+    func configureView(_ view: SCNView) {
+        view.backgroundColor = .clear
+        #if !os(macOS)
+        view.isOpaque = false
+        #endif
+        view.allowsCameraControl = true
+        view.defaultCameraController.interactionMode = .orbitTurntable
+        view.defaultCameraController.inertiaEnabled = true
+        view.antialiasingMode = .multisampling4X
+        view.autoenablesDefaultLighting = false
+        scnView = view
+    }
+
+    func applySceneIfNeeded(
+        to view: SCNView,
+        scene: SCNScene,
+        cameraNode: SCNNode,
+        lookTarget: SCNVector3,
+        sceneRevision: Int,
+        cameraResetToken: Int,
+        forceInitialReset: Bool = false
+    ) {
+        scnView = view
+        let shouldReset = forceInitialReset || (lastResetToken != cameraResetToken)
+        guard forceInitialReset || lastSceneRevision != sceneRevision || shouldReset else { return }
+
+        let savedTransform: SCNMatrix4? = shouldReset ? nil : view.pointOfView?.presentation.worldTransform
+        let savedFOV: CGFloat? = shouldReset ? nil : view.pointOfView?.camera?.fieldOfView
+
+        canonicalCameraTransform = cameraNode.transform
+        canonicalCameraFOV = cameraNode.camera?.fieldOfView ?? 34
+        canonicalLookTarget = lookTarget
+        lastSceneRevision = sceneRevision
+        lastResetToken = cameraResetToken
+
+        view.scene = scene
+        if let savedTransform {
+            cameraNode.transform = savedTransform
+            if let savedFOV, savedFOV > 5, savedFOV < 120 {
+                cameraNode.camera?.fieldOfView = savedFOV
+            }
+        }
+        view.pointOfView = cameraNode
+        view.defaultCameraController.target = lookTarget
+    }
 
     func currentCameraOverride() -> (transform: SCNMatrix4, fov: CGFloat)? {
         guard let pov = scnView?.pointOfView else { return nil }
@@ -77,50 +123,25 @@ private struct NX18MiiInteractiveSCNView: NSViewRepresentable {
     let scene: SCNScene
     let cameraNode: SCNNode
     let lookTarget: SCNVector3
-    let sceneSignature: String
+    let sceneRevision: Int
     let cameraResetToken: Int
     let controller: NX18MiiViewportController
 
     func makeNSView(context: Context) -> SCNView {
         let view = SCNView(frame: .zero, options: nil)
-        view.backgroundColor = .clear
-        view.allowsCameraControl = true
-        view.defaultCameraController.interactionMode = .orbitTurntable
-        view.defaultCameraController.inertiaEnabled = true
-        view.antialiasingMode = .multisampling4X
-        view.autoenablesDefaultLighting = false
-        controller.scnView = view
-        applyScene(to: view, forceCameraReset: true)
+        controller.configureView(view)
+        controller.applySceneIfNeeded(
+            to: view, scene: scene, cameraNode: cameraNode, lookTarget: lookTarget,
+            sceneRevision: sceneRevision, cameraResetToken: cameraResetToken, forceInitialReset: true
+        )
         return view
     }
 
     func updateNSView(_ view: SCNView, context: Context) {
-        controller.scnView = view
-        let shouldReset = (controller.lastResetToken != cameraResetToken)
-        if controller.lastSceneSignature != sceneSignature || shouldReset {
-            applyScene(to: view, forceCameraReset: shouldReset)
-        }
-    }
-
-    private func applyScene(to view: SCNView, forceCameraReset: Bool) {
-        let savedTransform: SCNMatrix4? = forceCameraReset ? nil : view.pointOfView?.presentation.worldTransform
-        let savedFOV: CGFloat? = forceCameraReset ? nil : view.pointOfView?.camera?.fieldOfView
-
-        controller.canonicalCameraTransform = cameraNode.transform
-        controller.canonicalCameraFOV = cameraNode.camera?.fieldOfView ?? 34
-        controller.canonicalLookTarget = lookTarget
-        controller.lastSceneSignature = sceneSignature
-        controller.lastResetToken = cameraResetToken
-
-        view.scene = scene
-        if let savedTransform {
-            cameraNode.transform = savedTransform
-            if let savedFOV, savedFOV > 5, savedFOV < 120 {
-                cameraNode.camera?.fieldOfView = savedFOV
-            }
-        }
-        view.pointOfView = cameraNode
-        view.defaultCameraController.target = lookTarget
+        controller.applySceneIfNeeded(
+            to: view, scene: scene, cameraNode: cameraNode, lookTarget: lookTarget,
+            sceneRevision: sceneRevision, cameraResetToken: cameraResetToken
+        )
     }
 }
 #else
@@ -128,51 +149,25 @@ private struct NX18MiiInteractiveSCNView: UIViewRepresentable {
     let scene: SCNScene
     let cameraNode: SCNNode
     let lookTarget: SCNVector3
-    let sceneSignature: String
+    let sceneRevision: Int
     let cameraResetToken: Int
     let controller: NX18MiiViewportController
 
     func makeUIView(context: Context) -> SCNView {
         let view = SCNView(frame: .zero, options: nil)
-        view.backgroundColor = .clear
-        view.isOpaque = false
-        view.allowsCameraControl = true
-        view.defaultCameraController.interactionMode = .orbitTurntable
-        view.defaultCameraController.inertiaEnabled = true
-        view.antialiasingMode = .multisampling4X
-        view.autoenablesDefaultLighting = false
-        controller.scnView = view
-        applyScene(to: view, forceCameraReset: true)
+        controller.configureView(view)
+        controller.applySceneIfNeeded(
+            to: view, scene: scene, cameraNode: cameraNode, lookTarget: lookTarget,
+            sceneRevision: sceneRevision, cameraResetToken: cameraResetToken, forceInitialReset: true
+        )
         return view
     }
 
     func updateUIView(_ view: SCNView, context: Context) {
-        controller.scnView = view
-        let shouldReset = (controller.lastResetToken != cameraResetToken)
-        if controller.lastSceneSignature != sceneSignature || shouldReset {
-            applyScene(to: view, forceCameraReset: shouldReset)
-        }
-    }
-
-    private func applyScene(to view: SCNView, forceCameraReset: Bool) {
-        let savedTransform: SCNMatrix4? = forceCameraReset ? nil : view.pointOfView?.presentation.worldTransform
-        let savedFOV: CGFloat? = forceCameraReset ? nil : view.pointOfView?.camera?.fieldOfView
-
-        controller.canonicalCameraTransform = cameraNode.transform
-        controller.canonicalCameraFOV = cameraNode.camera?.fieldOfView ?? 34
-        controller.canonicalLookTarget = lookTarget
-        controller.lastSceneSignature = sceneSignature
-        controller.lastResetToken = cameraResetToken
-
-        view.scene = scene
-        if let savedTransform {
-            cameraNode.transform = savedTransform
-            if let savedFOV, savedFOV > 5, savedFOV < 120 {
-                cameraNode.camera?.fieldOfView = savedFOV
-            }
-        }
-        view.pointOfView = cameraNode
-        view.defaultCameraController.target = lookTarget
+        controller.applySceneIfNeeded(
+            to: view, scene: scene, cameraNode: cameraNode, lookTarget: lookTarget,
+            sceneRevision: sceneRevision, cameraResetToken: cameraResetToken
+        )
     }
 }
 
@@ -227,9 +222,12 @@ public struct NX18MiiPhotoStudioSheet: View {
     @State private var exportResolution: NX18MiiExportResolution = .px1024
 
     @State private var sceneResult: NX18MiiRigBuilder.StudioSceneResult?
-    @State private var sceneSignature: String = ""
+    @State private var sceneRevision: Int = 0
     @State private var cameraResetToken: Int = 0
     @State private var viewportController = NX18MiiViewportController()
+    @State private var colorPersistTask: Task<Void, Never>?
+    @State private var pendingPersistMiiID: String?
+    @State private var pendingPersistLoadout: NX18MiiCustomLoadout?
 
     @State private var statusMessage: String?
     @State private var statusIsError = false
@@ -292,7 +290,10 @@ public struct NX18MiiPhotoStudioSheet: View {
             pendingPropSocket = nil
         }
         #else
-        .sheet(isPresented: Binding(get: { shareFileURL != nil }, set: { if !$0 { shareFileURL = nil } })) {
+        .sheet(
+            isPresented: Binding(get: { shareFileURL != nil }, set: { if !$0 { cleanupShareFile() } }),
+            onDismiss: { cleanupShareFile() }
+        ) {
             if let url = shareFileURL {
                 NX18MiiShareSheet(items: [url])
             }
@@ -302,6 +303,12 @@ public struct NX18MiiPhotoStudioSheet: View {
             model3D = NX18MiiModel3D.cachedDefaultModel() ?? (store.hasMiiModelAssets ? NX18MiiModel3D.load(from: store.modelRoot) : nil)
             loadout = NX18MiiCustomAssetStore.shared.loadLoadout(for: activeMii.createIDHex)
             rebuildStudioScene(resetCamera: true)
+        }
+        .onDisappear {
+            flushPendingColorPersist()
+            #if !os(macOS)
+            cleanupShareFile()
+            #endif
         }
         .onChange(of: pose) { _, _ in rebuildStudioScene(resetCamera: false) }
         .onChange(of: expression) { _, _ in rebuildStudioScene(resetCamera: false) }
@@ -313,6 +320,7 @@ public struct NX18MiiPhotoStudioSheet: View {
             rebuildStudioScene(resetCamera: false)
         }
         .onChange(of: activeMii) { _, newMii in
+            flushPendingColorPersist()
             loadout = NX18MiiCustomAssetStore.shared.loadLoadout(for: newMii.createIDHex)
             rebuildStudioScene(resetCamera: true)
         }
@@ -320,7 +328,7 @@ public struct NX18MiiPhotoStudioSheet: View {
 
     private static var propImportTypes: [UTType] {
         var types: [UTType] = [.threeDContent, .sceneKitScene]
-        for ext in ["usdz", "usz", "obj", "dae", "scn"] {
+        for ext in ["usdz", "obj", "dae", "scn"] {
             if let t = UTType(filenameExtension: ext) {
                 types.append(t)
             }
@@ -429,7 +437,7 @@ public struct NX18MiiPhotoStudioSheet: View {
                     scene: built.scene,
                     cameraNode: built.cameraNode,
                     lookTarget: built.lookTarget,
-                    sceneSignature: sceneSignature,
+                    sceneRevision: sceneRevision,
                     cameraResetToken: cameraResetToken,
                     controller: viewportController
                 )
@@ -667,12 +675,9 @@ public struct NX18MiiPhotoStudioSheet: View {
                 ColorPicker(
                     "Shirt Base Color",
                     selection: colorBinding(
-                        hex: loadout.customShirtHex,
-                        fallback: NX18MiiPalette.favorite(activeMii.favoriteColor)
-                    ) { newHex in
-                        loadout.customShirtHex = newHex
-                        persistLoadout()
-                    },
+                        for: \.customShirtHex,
+                        fallback: { NX18MiiPalette.favorite(activeMii.favoriteColor) }
+                    ),
                     supportsOpacity: false
                 )
                 .font(.caption)
@@ -717,12 +722,9 @@ public struct NX18MiiPhotoStudioSheet: View {
                 ColorPicker(
                     "Bottoms Color",
                     selection: colorBinding(
-                        hex: loadout.customBottomsHex,
-                        fallback: NX18MiiRGB(0x42, 0x45, 0x4A)
-                    ) { newHex in
-                        loadout.customBottomsHex = newHex
-                        persistLoadout()
-                    },
+                        for: \.customBottomsHex,
+                        fallback: { NX18MiiRGB(0x42, 0x45, 0x4A) }
+                    ),
                     supportsOpacity: false
                 )
                 .font(.caption)
@@ -899,7 +901,7 @@ public struct NX18MiiPhotoStudioSheet: View {
             Button {
                 copyCurrentRenderToClipboard()
             } label: {
-                Label("Copy", systemImage: "doc.on.doc")
+                Label("Copy", systemImage: "document.on.document")
             }
             .buttonStyle(.bordered)
             .disabled(isExporting)
@@ -953,13 +955,54 @@ public struct NX18MiiPhotoStudioSheet: View {
             backdropResolution: 512
         )
         sceneResult = built
-        sceneSignature = "\(activeMii.createIDHex)|\(pose.rawValue)|\(expression.rawValue)|\(framing.rawValue)|\(backdrop.rawValue)|\(loadout.updatedAt)|\(loadout.shirtTextureMode.rawValue)|\(loadout.customShirtHex ?? "")|\(loadout.customBottomsHex ?? "")|\(loadout.props.count)|\(model3D != nil)"
+        sceneRevision += 1
         if resetCamera {
             cameraResetToken += 1
         }
     }
 
+    private func cancelPendingColorPersist() {
+        colorPersistTask?.cancel()
+        colorPersistTask = nil
+        pendingPersistMiiID = nil
+        pendingPersistLoadout = nil
+    }
+
+    private func flushPendingColorPersist() {
+        colorPersistTask?.cancel()
+        colorPersistTask = nil
+        guard let targetID = pendingPersistMiiID, let pending = pendingPersistLoadout else { return }
+        pendingPersistMiiID = nil
+        pendingPersistLoadout = nil
+        try? NX18MiiCustomAssetStore.shared.saveLoadout(pending, for: targetID)
+    }
+
+    private func scheduleDebouncedLoadoutPersist() {
+        colorPersistTask?.cancel()
+        let targetID = activeMii.createIDHex
+        let snapshot = loadout
+        pendingPersistMiiID = targetID
+        pendingPersistLoadout = snapshot
+        colorPersistTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            pendingPersistMiiID = nil
+            pendingPersistLoadout = nil
+            colorPersistTask = nil
+            do {
+                try NX18MiiCustomAssetStore.shared.saveLoadout(snapshot, for: targetID)
+                if activeMii.createIDHex == targetID {
+                    loadout.updatedAt = NX18MiiCustomAssetStore.shared.loadLoadout(for: targetID).updatedAt
+                }
+            } catch {
+                statusIsError = true
+                statusMessage = error.localizedDescription
+            }
+        }
+    }
+
     private func persistLoadout() {
+        cancelPendingColorPersist()
         do {
             try NX18MiiCustomAssetStore.shared.saveLoadout(loadout, for: activeMii.createIDHex)
             loadout = NX18MiiCustomAssetStore.shared.loadLoadout(for: activeMii.createIDHex)
@@ -994,6 +1037,7 @@ public struct NX18MiiPhotoStudioSheet: View {
 
     private func handleTextureImport(_ result: Result<[URL], Error>, slot: NX18MiiTextureSlot) {
         guard case .success(let urls) = result, let url = urls.first else { return }
+        flushPendingColorPersist()
         do {
             loadout = try NX18MiiCustomAssetStore.shared.importTexture(from: url, slot: slot, for: activeMii.createIDHex)
             if slot == .backdrop {
@@ -1009,6 +1053,7 @@ public struct NX18MiiPhotoStudioSheet: View {
     }
 
     private func clearTexture(slot: NX18MiiTextureSlot) {
+        flushPendingColorPersist()
         do {
             loadout = try NX18MiiCustomAssetStore.shared.clearTexture(slot: slot, for: activeMii.createIDHex)
             rebuildStudioScene(resetCamera: false)
@@ -1021,17 +1066,34 @@ public struct NX18MiiPhotoStudioSheet: View {
     }
 
     private func resetShirt() {
-        loadout.customShirtHex = nil
-        clearTexture(slot: .shirt)
+        cancelPendingColorPersist()
+        do {
+            loadout = try NX18MiiCustomAssetStore.shared.resetOutfitSlot(.shirt, for: activeMii.createIDHex)
+            rebuildStudioScene(resetCamera: false)
+            statusIsError = false
+            statusMessage = "Reset shirt to default favorite color."
+        } catch {
+            statusIsError = true
+            statusMessage = error.localizedDescription
+        }
     }
 
     private func resetBottoms() {
-        loadout.customBottomsHex = nil
-        clearTexture(slot: .bottoms)
+        cancelPendingColorPersist()
+        do {
+            loadout = try NX18MiiCustomAssetStore.shared.resetOutfitSlot(.bottoms, for: activeMii.createIDHex)
+            rebuildStudioScene(resetCamera: false)
+            statusIsError = false
+            statusMessage = "Reset bottoms to default style."
+        } catch {
+            statusIsError = true
+            statusMessage = error.localizedDescription
+        }
     }
 
     private func handlePropImport(_ result: Result<[URL], Error>, socket: NX18MiiPropSocket) {
         guard case .success(let urls) = result, let url = urls.first else { return }
+        flushPendingColorPersist()
         do {
             loadout = try NX18MiiCustomAssetStore.shared.importProp(from: url, socket: socket, for: activeMii.createIDHex)
             rebuildStudioScene(resetCamera: false)
@@ -1044,6 +1106,7 @@ public struct NX18MiiPhotoStudioSheet: View {
     }
 
     private func updateProp(_ attachment: NX18MiiPropAttachment, socket: NX18MiiPropSocket) {
+        flushPendingColorPersist()
         do {
             loadout = try NX18MiiCustomAssetStore.shared.updateProp(attachment, socket: socket, for: activeMii.createIDHex)
             rebuildStudioScene(resetCamera: false)
@@ -1054,6 +1117,7 @@ public struct NX18MiiPhotoStudioSheet: View {
     }
 
     private func removeProp(socket: NX18MiiPropSocket) {
+        flushPendingColorPersist()
         do {
             loadout = try NX18MiiCustomAssetStore.shared.removeProp(socket: socket, for: activeMii.createIDHex)
             rebuildStudioScene(resetCamera: false)
@@ -1064,6 +1128,19 @@ public struct NX18MiiPhotoStudioSheet: View {
             statusMessage = error.localizedDescription
         }
     }
+
+    #if !os(macOS)
+    private func cleanupShareFile() {
+        guard let url = shareFileURL else { return }
+        shareFileURL = nil
+        let parent = url.deletingLastPathComponent()
+        if parent.lastPathComponent.hasPrefix("nx18-mii-share-") {
+            try? FileManager.default.removeItem(at: parent)
+        } else {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+    #endif
 
     private func renderExportCGImage(resolution: NX18MiiExportResolution, backdropOverride: NX18MiiBackdropPreset? = nil) -> CGImage? {
         let cam = viewportController.currentCameraOverride()
@@ -1083,120 +1160,150 @@ public struct NX18MiiPhotoStudioSheet: View {
     }
 
     private func exportCurrentRender() {
+        guard !isExporting else { return }
         isExporting = true
-        defer { isExporting = false }
-
         let activeFormat: NX18MiiExportFormat = (backdrop == .transparent) ? .png : exportFormat
-        guard let cg = renderExportCGImage(resolution: exportResolution),
-              let data = NX18MiiPhotoExporter.encode(cg, format: activeFormat) else {
-            statusIsError = true
-            statusMessage = "Could not render Mii snapshot."
-            return
-        }
-
+        let targetResolution = exportResolution
         let safeName = activeMii.nickname
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "/", with: "-")
         let baseName = safeName.isEmpty ? "Mii" : safeName
         let filename = "\(baseName)_\(pose.rawValue).\(activeFormat.fileExtension)"
 
-        #if os(macOS)
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = filename
-        panel.allowedContentTypes = [activeFormat == .png ? .png : .jpeg]
-        panel.canCreateDirectories = true
-        if panel.runModal() == .OK, let dst = panel.url {
+        Task { @MainActor in
+            defer { isExporting = false }
+            await Task.yield()
+            guard let cg = renderExportCGImage(resolution: targetResolution) else {
+                statusIsError = true
+                statusMessage = "Could not render Mii snapshot."
+                return
+            }
+            let data = await Task.detached(priority: .userInitiated) {
+                NX18MiiPhotoExporter.encode(cg, format: activeFormat)
+            }.value
+            guard let data else {
+                statusIsError = true
+                statusMessage = "Could not encode Mii snapshot."
+                return
+            }
+
+            #if os(macOS)
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = filename
+            panel.allowedContentTypes = [activeFormat == .png ? .png : .jpeg]
+            panel.canCreateDirectories = true
+            if panel.runModal() == .OK, let dst = panel.url {
+                do {
+                    try data.write(to: dst, options: .atomic)
+                    statusIsError = false
+                    statusMessage = "Saved \(targetResolution.rawValue)×\(targetResolution.rawValue) \(activeFormat.rawValue) to \(dst.lastPathComponent)."
+                } catch {
+                    statusIsError = true
+                    statusMessage = error.localizedDescription
+                }
+            }
+            #else
+            cleanupShareFile()
+            let shareDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("nx18-mii-share-\(UUID().uuidString)", isDirectory: true)
+            let tmpURL = shareDir.appendingPathComponent(filename)
             do {
-                try data.write(to: dst, options: .atomic)
+                try FileManager.default.createDirectory(at: shareDir, withIntermediateDirectories: true)
+                try data.write(to: tmpURL, options: .atomic)
+                shareFileURL = tmpURL
                 statusIsError = false
-                statusMessage = "Saved \(exportResolution.rawValue)×\(exportResolution.rawValue) \(activeFormat.rawValue) to \(dst.lastPathComponent)."
+                statusMessage = "Prepared \(targetResolution.rawValue)×\(targetResolution.rawValue) \(activeFormat.rawValue) for sharing."
             } catch {
+                try? FileManager.default.removeItem(at: shareDir)
                 statusIsError = true
                 statusMessage = error.localizedDescription
             }
+            #endif
         }
-        #else
-        let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
-        do {
-            try data.write(to: tmpURL, options: .atomic)
-            shareFileURL = tmpURL
-            statusIsError = false
-            statusMessage = "Prepared \(exportResolution.rawValue)×\(exportResolution.rawValue) \(activeFormat.rawValue) for sharing."
-        } catch {
-            statusIsError = true
-            statusMessage = error.localizedDescription
-        }
-        #endif
     }
 
     private func copyCurrentRenderToClipboard() {
+        guard !isExporting else { return }
         isExporting = true
-        defer { isExporting = false }
+        let targetResolution = exportResolution
 
-        guard let cg = renderExportCGImage(resolution: exportResolution),
-              let pngData = NX18MiiPhotoExporter.encode(cg, format: .png) else {
-            statusIsError = true
-            statusMessage = "Could not render Mii image for clipboard."
-            return
+        Task { @MainActor in
+            defer { isExporting = false }
+            await Task.yield()
+            guard let cg = renderExportCGImage(resolution: targetResolution) else {
+                statusIsError = true
+                statusMessage = "Could not render Mii image for clipboard."
+                return
+            }
+            let pngData = await Task.detached(priority: .userInitiated) {
+                NX18MiiPhotoExporter.encode(cg, format: .png)
+            }.value
+            guard let pngData else {
+                statusIsError = true
+                statusMessage = "Could not encode Mii PNG for clipboard."
+                return
+            }
+            #if os(macOS)
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setData(pngData, forType: .png)
+            pb.writeObjects([NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))])
+            #else
+            UIPasteboard.general.setData(pngData, forPasteboardType: UTType.png.identifier)
+            #endif
+            statusIsError = false
+            statusMessage = "Copied \(targetResolution.rawValue)×\(targetResolution.rawValue) PNG to clipboard."
         }
-        #if os(macOS)
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setData(pngData, forType: .png)
-        pb.writeObjects([NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))])
-        #else
-        UIPasteboard.general.image = UIImage(cgImage: cg)
-        #endif
-        statusIsError = false
-        statusMessage = "Copied \(exportResolution.rawValue)×\(exportResolution.rawValue) PNG to clipboard."
     }
 
     private func applyCurrentViewAsAvatar() {
+        guard !isExporting else { return }
         isExporting = true
-        defer { isExporting = false }
-
         let avatarBackdrop: NX18MiiBackdropPreset = (backdrop == .transparent) ? .favoriteGradient : backdrop
-        guard let cg = renderExportCGImage(resolution: .px512, backdropOverride: avatarBackdrop) else {
-            statusIsError = true
-            statusMessage = "Could not render Mii avatar."
-            return
+        let nickname = activeMii.nickname
+
+        Task { @MainActor in
+            defer { isExporting = false }
+            await Task.yield()
+            guard let cg = renderExportCGImage(resolution: .px512, backdropOverride: avatarBackdrop) else {
+                statusIsError = true
+                statusMessage = "Could not render Mii avatar."
+                return
+            }
+            let jpeg = await Task.detached(priority: .userInitiated) {
+                NX18ProfilePicture.jpeg(from: cg)
+            }.value
+            guard let jpeg else {
+                statusIsError = true
+                statusMessage = "Could not encode 256×256 profile JPEG."
+                return
+            }
+            #if os(macOS)
+            let ok = ProfileModel.shared.setPicture(jpeg: jpeg)
+            #else
+            NX18Profile.shared.setPicture(jpeg: jpeg)
+            let ok = true
+            #endif
+            statusIsError = !ok
+            statusMessage = ok ? "Applied posed \(nickname) as your NX 18 Profile avatar." : "Failed to update profile avatar."
         }
-        // Downscale to compliant 256×256 baseline JPEG (<= 128 KiB)
-        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
-        guard let ctx = CGContext(
-            data: nil, width: 256, height: 256, bitsPerComponent: 8, bytesPerRow: 0,
-            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return }
-        ctx.interpolationQuality = .high
-        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 256, height: 256))
-        guard let scaled = ctx.makeImage(),
-              let jpeg = NX18ProfilePicture.jpeg(from: scaled) else {
-            statusIsError = true
-            statusMessage = "Could not encode 256×256 profile JPEG."
-            return
-        }
-        #if os(macOS)
-        let ok = ProfileModel.shared.setPicture(jpeg: jpeg)
-        #else
-        NX18Profile.shared.setPicture(jpeg: jpeg)
-        let ok = true
-        #endif
-        statusIsError = !ok
-        statusMessage = ok ? "Applied posed \(activeMii.nickname) as your NX 18 Profile avatar." : "Failed to update profile avatar."
     }
 
     private func colorBinding(
-        hex: String?,
-        fallback: NX18MiiRGB,
-        onCommit: @escaping (String) -> Void
+        for keyPath: WritableKeyPath<NX18MiiCustomLoadout, String?>,
+        fallback: @escaping () -> NX18MiiRGB
     ) -> Binding<Color> {
-        let initial = NX18MiiCustomLoadout.parseHexColor(hex) ?? fallback
-        return Binding<Color>(
-            get: { initial.swiftUIColor },
+        Binding<Color>(
+            get: {
+                (NX18MiiCustomLoadout.parseHexColor(loadout[keyPath: keyPath]) ?? fallback()).swiftUIColor
+            },
             set: { newColor in
-                if let rgb = Self.extractRGB(from: newColor) {
-                    onCommit(NX18MiiCustomLoadout.formatHexColor(rgb))
-                }
+                guard let rgb = Self.extractRGB(from: newColor) else { return }
+                let hex = NX18MiiCustomLoadout.formatHexColor(rgb)
+                guard loadout[keyPath: keyPath] != hex else { return }
+                loadout[keyPath: keyPath] = hex
+                rebuildStudioScene(resetCamera: false)
+                scheduleDebouncedLoadoutPersist()
             }
         )
     }

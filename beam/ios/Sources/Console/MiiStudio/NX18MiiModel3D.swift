@@ -135,16 +135,6 @@ public enum NX18MiiTegraTexture {
         return Data(dst)
     }
 
-    /// Backwards-compatible pixel-space GOB deswizzler for uncompressed formats.
-    public static func deswizzleGOB(
-        src: Data,
-        width: Int,
-        height: Int,
-        bytesPerPixel: Int
-    ) -> Data {
-        deswizzleGOBBlocks(src: src, blocksX: width, blocksY: height, bytesPerBlock: bytesPerPixel)
-    }
-
     private static func decodeBC4Block(_ bytes: [UInt8], offset: Int, out: inout [UInt8]) {
         let r0 = Int(bytes[offset])
         let r1 = Int(bytes[offset + 1])
@@ -384,10 +374,19 @@ public enum NX18MiiTegraTexture {
             intent: .defaultIntent
         )
     }
+}
 
-    public static func decodeToCGImage(raw: Data, width: Int, height: Int, format: UInt8) -> CGImage? {
-        guard let decoded = decodeRawRGBA(raw: raw, width: width, height: height, format: format) else { return nil }
-        return makeCGImage(from: decoded.rgba, width: decoded.width, height: decoded.height, premultiplied: false)
+extension NX18MiiRGB {
+    var platformColor: Any {
+        Self.platformColor(r: r, g: g, b: b)
+    }
+
+    static func platformColor(r: Double, g: Double, b: Double) -> Any {
+        #if os(macOS)
+        return NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0)
+        #else
+        return UIColor(red: r, green: g, blue: b, alpha: 1.0)
+        #endif
     }
 }
 
@@ -478,14 +477,20 @@ public final class NX18MiiModel3D: @unchecked Sendable {
     public static func cachedDefaultModel() -> NX18MiiModel3D? {
         let dir = NX18MiiPaths.localModelRoot()
         let shapeURL = dir.appendingPathComponent("ShapeHigh.dat")
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: shapeURL.path),
-              let sz = (attrs[.size] as? NSNumber)?.intValue,
-              sz > 0x14E0B else {
+        let texURL = dir.appendingPathComponent("NXTextureMidSRGB.dat")
+        let texMinSize = 0x64 + 0x1c * 327
+        guard let shapeAttrs = try? FileManager.default.attributesOfItem(atPath: shapeURL.path),
+              let shapeSz = (shapeAttrs[.size] as? NSNumber)?.intValue,
+              shapeSz > 0x14E0B,
+              let texAttrs = try? FileManager.default.attributesOfItem(atPath: texURL.path),
+              let texSz = (texAttrs[.size] as? NSNumber)?.intValue,
+              texSz > texMinSize else {
             invalidateCachedDefaultModel()
             return nil
         }
-        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let stamp = "\(shapeURL.path)|\(sz)|\(mtime)"
+        let shapeMtime = (shapeAttrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let texMtime = (texAttrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let stamp = "\(shapeURL.path)|\(shapeSz)|\(shapeMtime)|\(texSz)|\(texMtime)"
 
         sharedModelLock.lock()
         if cachedModelStamp == stamp, let existing = cachedModelInstance {
@@ -520,12 +525,16 @@ public final class NX18MiiModel3D: @unchecked Sendable {
 
     private func readU32(_ data: Data, at off: Int) -> UInt32? {
         guard off >= 0, off + 4 <= data.count else { return nil }
-        return data.subdata(in: off..<(off + 4)).withUnsafeBytes { $0.load(as: UInt32.self) }
+        return data.withUnsafeBytes {
+            UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: off, as: UInt32.self))
+        }
     }
 
     private func readU16(_ data: Data, at off: Int) -> UInt16? {
         guard off >= 0, off + 2 <= data.count else { return nil }
-        return data.subdata(in: off..<(off + 2)).withUnsafeBytes { $0.load(as: UInt16.self) }
+        return data.withUnsafeBytes {
+            UInt16(littleEndian: $0.loadUnaligned(fromByteOffset: off, as: UInt16.self))
+        }
     }
 
     private func readF32(_ data: Data, at off: Int) -> Float? {
@@ -620,23 +629,54 @@ public final class NX18MiiModel3D: @unchecked Sendable {
 
         var positions = [SCNVector3]()
         positions.reserveCapacity(vcount)
-        for i in 0..<vcount {
-            let o = ent.posOffset + i * 8
-            guard let bx = readU16(raw, at: o),
-                  let by = readU16(raw, at: o + 2),
-                  let bz = readU16(raw, at: o + 4) else { return nil }
-            let fx = Float(Float16(bitPattern: bx))
-            let fy = Float(Float16(bitPattern: by))
-            let fz = Float(Float16(bitPattern: bz))
-            positions.append(SCNVector3(CGFloat(mirrorX ? -fx : fx), CGFloat(fy), CGFloat(fz)))
-        }
-
         var indices = [UInt16]()
         indices.reserveCapacity(icount)
-        for i in 0..<icount {
-            guard let idx = readU16(raw, at: ent.idxOffset + i * 2) else { return nil }
-            indices.append(min(idx, UInt16(vcount - 1)))
+        var normals: [SCNVector3]?
+        var uvs: [CGPoint]?
+
+        raw.withUnsafeBytes { buf in
+            for i in 0..<vcount {
+                let o = ent.posOffset + i * 8
+                let bx = UInt16(littleEndian: buf.loadUnaligned(fromByteOffset: o, as: UInt16.self))
+                let by = UInt16(littleEndian: buf.loadUnaligned(fromByteOffset: o + 2, as: UInt16.self))
+                let bz = UInt16(littleEndian: buf.loadUnaligned(fromByteOffset: o + 4, as: UInt16.self))
+                let fx = Float(Float16(bitPattern: bx))
+                let fy = Float(Float16(bitPattern: by))
+                let fz = Float(Float16(bitPattern: bz))
+                positions.append(SCNVector3(CGFloat(mirrorX ? -fx : fx), CGFloat(fy), CGFloat(fz)))
+            }
+
+            let maxVertIdx = UInt16(vcount - 1)
+            for i in 0..<icount {
+                let idx = UInt16(littleEndian: buf.loadUnaligned(fromByteOffset: ent.idxOffset + i * 2, as: UInt16.self))
+                indices.append(min(idx, maxVertIdx))
+            }
+
+            // Smooth SNORM_10_10_10_2 vertex normals (4 bytes/vertex)
+            if ent.normSize == vcount * 4 && ent.normOffset + ent.normSize <= buf.count {
+                var parsedNormals = [SCNVector3]()
+                parsedNormals.reserveCapacity(vcount)
+                for i in 0..<vcount {
+                    let word = UInt32(littleEndian: buf.loadUnaligned(fromByteOffset: ent.normOffset + i * 4, as: UInt32.self))
+                    parsedNormals.append(Self.decodeSNORM10_10_10_2(word, mirrorX: mirrorX))
+                }
+                normals = parsedNormals
+            }
+
+            // Optional UV attribute (Float16×2 = 4 bytes/vertex)
+            if ent.uvSize == vcount * 4 && ent.uvOffset + ent.uvSize <= buf.count {
+                var parsedUVs = [CGPoint]()
+                parsedUVs.reserveCapacity(vcount)
+                for i in 0..<vcount {
+                    let o = ent.uvOffset + i * 4
+                    let bu = UInt16(littleEndian: buf.loadUnaligned(fromByteOffset: o, as: UInt16.self))
+                    let bv = UInt16(littleEndian: buf.loadUnaligned(fromByteOffset: o + 2, as: UInt16.self))
+                    parsedUVs.append(CGPoint(x: Double(Float16(bitPattern: bu)), y: Double(Float16(bitPattern: bv))))
+                }
+                uvs = parsedUVs
+            }
         }
+
         if mirrorX {
             var t = 0
             while t + 2 < indices.count {
@@ -646,28 +686,10 @@ public final class NX18MiiModel3D: @unchecked Sendable {
         }
 
         var sources = [SCNGeometrySource(vertices: positions)]
-
-        // Smooth SNORM_10_10_10_2 vertex normals (4 bytes/vertex)
-        if ent.normSize == vcount * 4 && ent.normOffset + ent.normSize <= raw.count {
-            var normals = [SCNVector3]()
-            normals.reserveCapacity(vcount)
-            for i in 0..<vcount {
-                let word = readU32(raw, at: ent.normOffset + i * 4) ?? 0x5FF00000
-                normals.append(Self.decodeSNORM10_10_10_2(word, mirrorX: mirrorX))
-            }
+        if let normals {
             sources.append(SCNGeometrySource(normals: normals))
         }
-
-        // Optional UV attribute (Float16×2 = 4 bytes/vertex)
-        if ent.uvSize == vcount * 4 && ent.uvOffset + ent.uvSize <= raw.count {
-            var uvs = [CGPoint]()
-            uvs.reserveCapacity(vcount)
-            for i in 0..<vcount {
-                let o = ent.uvOffset + i * 4
-                let bu = readU16(raw, at: o) ?? 0
-                let bv = readU16(raw, at: o + 2) ?? 0
-                uvs.append(CGPoint(x: Double(Float16(bitPattern: bu)), y: Double(Float16(bitPattern: bv))))
-            }
+        if let uvs {
             sources.append(SCNGeometrySource(textureCoordinates: uvs))
         }
 
@@ -1027,7 +1049,7 @@ public final class NX18MiiModel3D: @unchecked Sendable {
 
         // Solid skin material (used for Forehead & 3D Nose)
         let skinSolidMat = SCNMaterial()
-        skinSolidMat.diffuse.contents = platformColor(r: skin.r, g: skin.g, b: skin.b)
+        skinSolidMat.diffuse.contents = skin.platformColor
         skinSolidMat.lightingModel = .lambert
         skinSolidMat.isDoubleSided = true
 
@@ -1040,7 +1062,7 @@ public final class NX18MiiModel3D: @unchecked Sendable {
             faceMat.diffuse.wrapS = .mirror
             faceMat.diffuse.wrapT = .clamp
         } else {
-            faceMat.diffuse.contents = platformColor(r: skin.r, g: skin.g, b: skin.b)
+            faceMat.diffuse.contents = skin.platformColor
         }
         faceMat.lightingModel = .lambert
         faceMat.isDoubleSided = true
@@ -1083,7 +1105,7 @@ public final class NX18MiiModel3D: @unchecked Sendable {
         // 4. HairNormal (556..687) + optional HatNormal (28..159)
         if let hairGeo = decodeGeometry(entryIndex: 556 + hIdx, mirrorX: flip) {
             let hairMat = SCNMaterial()
-            hairMat.diffuse.contents = platformColor(r: hair.r, g: hair.g, b: hair.b)
+            hairMat.diffuse.contents = hair.platformColor
             hairMat.lightingModel = .lambert
             hairMat.isDoubleSided = true
             hairGeo.materials = [hairMat]
@@ -1102,7 +1124,7 @@ public final class NX18MiiModel3D: @unchecked Sendable {
                       let hatImg = Self.tintMaskBC4(rawHat, rgb: fav, opacity: 1.0) {
                 hatMat.diffuse.contents = hatImg
             } else {
-                hatMat.diffuse.contents = platformColor(r: fav.r, g: fav.g, b: fav.b)
+                hatMat.diffuse.contents = fav.platformColor
             }
             hatMat.lightingModel = .lambert
             hatMat.isDoubleSided = true
@@ -1154,7 +1176,7 @@ public final class NX18MiiModel3D: @unchecked Sendable {
             let bIdx = Int(mii.beardType)
             if let beardGeo = decodeGeometry(entryIndex: bIdx) {
                 let beardMat = SCNMaterial()
-                beardMat.diffuse.contents = platformColor(r: beard.r, g: beard.g, b: beard.b)
+                beardMat.diffuse.contents = beard.platformColor
                 beardMat.lightingModel = .lambert
                 beardMat.isDoubleSided = true
                 beardGeo.materials = [beardMat]
@@ -1174,7 +1196,7 @@ public final class NX18MiiModel3D: @unchecked Sendable {
                 glassMat.diffuse.wrapS = .mirror
                 glassMat.diffuse.wrapT = .clamp
             } else {
-                glassMat.diffuse.contents = platformColor(r: glass.r, g: glass.g, b: glass.b)
+                glassMat.diffuse.contents = glass.platformColor
             }
             glassMat.lightingModel = .lambert
             glassMat.isDoubleSided = true
@@ -1219,7 +1241,7 @@ public final class NX18MiiModel3D: @unchecked Sendable {
         let fav = NX18MiiPalette.favorite(mii.favoriteColor)
         let skin = NX18MiiPalette.skin(mii.facelineColor)
 
-        scene.background.contents = platformColor(
+        scene.background.contents = NX18MiiRGB.platformColor(
             r: min(1.0, fav.r * 0.24 + 0.11),
             g: min(1.0, fav.g * 0.24 + 0.12),
             b: min(1.0, fav.b * 0.24 + 0.16)
@@ -1230,7 +1252,7 @@ public final class NX18MiiModel3D: @unchecked Sendable {
         scene.rootNode.addChildNode(headMount)
 
         let skinSolidMat = SCNMaterial()
-        skinSolidMat.diffuse.contents = platformColor(r: skin.r, g: skin.g, b: skin.b)
+        skinSolidMat.diffuse.contents = skin.platformColor
         skinSolidMat.lightingModel = .lambert
         skinSolidMat.isDoubleSided = true
 
@@ -1243,7 +1265,7 @@ public final class NX18MiiModel3D: @unchecked Sendable {
 
         let torso = SCNCapsule(capRadius: 0.62, height: 1.55)
         let torsoMat = SCNMaterial()
-        torsoMat.diffuse.contents = platformColor(r: fav.r, g: fav.g, b: fav.b)
+        torsoMat.diffuse.contents = fav.platformColor
         torsoMat.lightingModel = .lambert
         torso.materials = [torsoMat]
         let torsoNode = SCNNode(geometry: torso)
@@ -1291,18 +1313,6 @@ public final class NX18MiiModel3D: @unchecked Sendable {
         return img.cgImage(forProposedRect: &rect, context: nil, hints: nil)
         #else
         return img.cgImage
-        #endif
-    }
-
-    private func platformColor(r: Double, g: Double, b: Double) -> Any {
-        platformColor(r: r, g: g, blue: b)
-    }
-
-    private func platformColor(r: Double, g: Double, blue: Double) -> Any {
-        #if os(macOS)
-        return NSColor(srgbRed: r, green: g, blue: blue, alpha: 1.0)
-        #else
-        return UIColor(red: r, green: g, blue: blue, alpha: 1.0)
         #endif
     }
 }

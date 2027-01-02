@@ -164,6 +164,60 @@ pub fn configure_udp_socket(sock: &UdpSocket) {
     }
 }
 
+fn hello_caps() -> [u8; 1] {
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        [stream_proto::HELLO_CAP_RS_FEC | stream_proto::HELLO_CAP_ECN]
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        [stream_proto::HELLO_CAP_RS_FEC]
+    }
+}
+
+/// Binds a UDP socket compatible with `quinn_udp::UdpSocketState::new`.
+/// On Windows, `quinn-udp 0.5.16` queries `IPV6_V6ONLY` unconditionally (failing with
+/// `WSAENOPROTOOPT` on pure `AF_INET` sockets), so we bind a dual-stack `[::]:0` socket
+/// (`set_only_v6(false)`) and fall back cleanly to `0.0.0.0:0` if IPv6 is unavailable.
+fn bind_stream_udp_socket() -> std::io::Result<UdpSocket> {
+    #[cfg(windows)]
+    {
+        if let Ok(s) = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        ) {
+            if s.set_only_v6(false).is_ok() {
+                let addr: std::net::SocketAddr = "[::]:0".parse().unwrap();
+                if s.bind(&socket2::SockAddr::from(addr)).is_ok() {
+                    return Ok(UdpSocket::from(s));
+                }
+            }
+        }
+    }
+    UdpSocket::bind("0.0.0.0:0")
+}
+
+/// Normalizes a peer address for `sock.connect`: if `sock` is bound to an IPv6 dual-stack
+/// socket and `remote` is IPv4, converts `remote` to an IPv4-mapped IPv6 address.
+fn normalize_peer_for_socket(
+    sock: &UdpSocket,
+    remote: std::net::SocketAddr,
+) -> std::net::SocketAddr {
+    let is_v6_sock = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+    if is_v6_sock {
+        if let std::net::SocketAddr::V4(v4) = remote {
+            return std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                v4.ip().to_ipv6_mapped(),
+                v4.port(),
+                0,
+                0,
+            ));
+        }
+    }
+    remote
+}
+
 fn try_direct_udp_punch(
     t_host: &str,
     t_port: u16,
@@ -172,9 +226,17 @@ fn try_direct_udp_punch(
     assigned_player: u8,
     c2h_seq: &AtomicU64,
 ) -> Option<(UdpSocket, u64)> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    let mut sock = bind_stream_udp_socket().ok()?;
     configure_udp_socket(&sock);
-    let client_ep = crate::stun::probe_socket(&sock, Duration::from_millis(300))?;
+    let client_ep = match crate::stun::probe_socket(&sock, Duration::from_millis(300)) {
+        Some(ep) => ep,
+        None if sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false) => {
+            sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+            configure_udp_socket(&sock);
+            crate::stun::probe_socket(&sock, Duration::from_millis(300))?
+        }
+        None => return None,
+    };
     let proxy_addr = format!("{t_host}:{t_port}").to_socket_addrs().ok()?.next()?;
     let mut http = TcpStream::connect_timeout(&proxy_addr, Duration::from_millis(800)).ok()?;
     let _ = http.set_read_timeout(Some(Duration::from_millis(900)));
@@ -200,9 +262,18 @@ fn try_direct_udp_punch(
         return None;
     }
     let remote: std::net::SocketAddr = format!("{host_ip}:{host_port}").parse().ok()?;
-    sock.connect(remote).ok()?;
+    let target = normalize_peer_for_socket(&sock, remote);
+    if sock.connect(target).is_err() {
+        if remote.is_ipv4() && sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false) {
+            sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+            configure_udp_socket(&sock);
+            sock.connect(remote).ok()?;
+        } else {
+            return None;
+        }
+    }
     let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
-    let caps = [stream_proto::HELLO_CAP_RS_FEC | stream_proto::HELLO_CAP_ECN];
+    let caps = hello_caps();
     let deadline = Instant::now() + Duration::from_millis(750);
     let mut probes = 0u32;
     let aead = StreamAead::new(key);
@@ -316,10 +387,7 @@ impl StreamWorker {
                         }
                     })
                 };
-                send_fn(
-                    stream_proto::PKT_HELLO,
-                    &[stream_proto::HELLO_CAP_RS_FEC | stream_proto::HELLO_CAP_ECN],
-                );
+                send_fn(stream_proto::PKT_HELLO, &hello_caps());
                 let io_thread = {
                     let stop = Arc::clone(&stop);
                     let shared = Arc::clone(&shared);
@@ -384,10 +452,7 @@ impl StreamWorker {
             };
 
             // Initial HELLO
-            send_fn(
-                stream_proto::PKT_HELLO,
-                &[stream_proto::HELLO_CAP_RS_FEC | stream_proto::HELLO_CAP_ECN],
-            );
+            send_fn(stream_proto::PKT_HELLO, &hello_caps());
 
             let io_thread = {
                 let stop = Arc::clone(&stop);
@@ -432,13 +497,22 @@ impl StreamWorker {
             })
         } else {
             let addr_str = format!("{}:{}", cfg.host, cfg.udp_port);
-            let sock = UdpSocket::bind("0.0.0.0:0").context("bind UDP stream socket")?;
+            let mut sock = bind_stream_udp_socket().context("bind UDP stream socket")?;
             configure_udp_socket(&sock);
             let remote = addr_str
                 .to_socket_addrs()?
                 .next()
                 .ok_or_else(|| anyhow!("Could not resolve stream endpoint {addr_str}"))?;
-            sock.connect(remote).context("connect UDP stream socket")?;
+            let target = normalize_peer_for_socket(&sock, remote);
+            if let Err(err) = sock.connect(target) {
+                if remote.is_ipv4() && sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false) {
+                    sock = UdpSocket::bind("0.0.0.0:0").context("bind IPv4 fallback UDP socket")?;
+                    configure_udp_socket(&sock);
+                    sock.connect(remote).context("connect UDP stream socket")?;
+                } else {
+                    return Err(err).context("connect UDP stream socket");
+                }
+            }
             sock.set_read_timeout(Some(Duration::from_millis(12)))?;
             let sock_send = sock.try_clone()?;
 
@@ -461,10 +535,7 @@ impl StreamWorker {
                 })
             };
 
-            send_fn(
-                stream_proto::PKT_HELLO,
-                &[stream_proto::HELLO_CAP_RS_FEC | stream_proto::HELLO_CAP_ECN],
-            );
+            send_fn(stream_proto::PKT_HELLO, &hello_caps());
 
             let io_thread = {
                 let stop = Arc::clone(&stop);
@@ -624,6 +695,8 @@ struct RxProcessor {
     watchdog_decoded_snap: u64,
     current_loss_ppm: u32,
     rtt_us: u32,
+    ecn_rx_count: u64,
+    last_reported_ecn_rx: u64,
     ecn_ce_count: u64,
     last_reported_ecn_ce: u64,
 }
@@ -649,14 +722,19 @@ impl RxProcessor {
             watchdog_decoded_snap: 0,
             current_loss_ppm: 0,
             rtt_us: 0,
+            ecn_rx_count: 0,
+            last_reported_ecn_rx: 0,
             ecn_ce_count: 0,
             last_reported_ecn_ce: 0,
         }
     }
 
-    #[cfg(not(target_vendor = "apple"))]
-    fn record_ecn_ce(&mut self, count: u64) {
-        self.ecn_ce_count = self.ecn_ce_count.saturating_add(count);
+    #[cfg(any(not(target_vendor = "apple"), test))]
+    fn record_ecn_segment(&mut self, is_ce: bool) {
+        self.ecn_rx_count = self.ecn_rx_count.saturating_add(1);
+        if is_ce {
+            self.ecn_ce_count = self.ecn_ce_count.saturating_add(1);
+        }
     }
 
     fn handle_datagram_in_place(
@@ -795,10 +873,7 @@ impl RxProcessor {
         let now = Instant::now();
         let no_frames = self.frames_assembled == 0;
         if no_frames && now.duration_since(self.last_hello) >= Duration::from_millis(250) {
-            send_fn(
-                stream_proto::PKT_HELLO,
-                &[stream_proto::HELLO_CAP_RS_FEC | stream_proto::HELLO_CAP_ECN],
-            );
+            send_fn(stream_proto::PKT_HELLO, &hello_caps());
             self.last_hello = now;
         }
         if (no_frames || self.assembler.is_awaiting_keyframe())
@@ -841,15 +916,16 @@ impl RxProcessor {
             self.last_loss_eval = now;
         }
         let need_idr = shared.need_idr.load(Ordering::Relaxed);
-        let ce_delta = self.ecn_ce_count.saturating_sub(self.last_reported_ecn_ce);
-        if need_idr || ce_delta > 0 || now.duration_since(self.last_fb) >= fb_interval {
+        if need_idr || now.duration_since(self.last_fb) >= fb_interval {
             let req_idr = shared.need_idr.swap(false, Ordering::Relaxed);
+            let ce_delta = self.ecn_ce_count.saturating_sub(self.last_reported_ecn_ce);
+            let rx_delta = self.ecn_rx_count.saturating_sub(self.last_reported_ecn_rx);
+            self.last_reported_ecn_ce = self.ecn_ce_count;
+            self.last_reported_ecn_rx = self.ecn_rx_count;
             let mut flags = stream_proto::FB_SUPPORTS_RS_FEC
                 | if req_idr { stream_proto::FB_REQ_IDR } else { 0 };
             if ce_delta > 0 {
-                flags |= stream_proto::FB_ECN_CE
-                    | ((ce_delta.min(0xFFFF) as u32) << stream_proto::FB_ECN_CE_SHIFT);
-                self.last_reported_ecn_ce = self.ecn_ce_count;
+                flags |= stream_proto::encode_ecn_ce_flags(ce_delta, rx_delta);
             }
             let fb = FeedbackPacket {
                 last_frame_id: shared.last_frame_id.load(Ordering::Relaxed) as u32,
@@ -904,9 +980,13 @@ fn run_udp_rx_loop(
     {
         // Use quinn-udp on Windows/Linux/Android for batched recvmmsg / WSARecvMsg + real ECN-CE cmsg reading.
         if let Ok(udp_state) = quinn_udp::UdpSocketState::new((&sock).into()) {
-            let batch_cap = udp_state.gro_segments().clamp(1, 32);
-            let mut bufs: Vec<Vec<u8>> = (0..batch_cap).map(|_| vec![0u8; 2048]).collect();
-            let mut metas = vec![quinn_udp::RecvMeta::default(); batch_cap];
+            let batch_cap = quinn_udp::BATCH_SIZE;
+            let gro_segs = udp_state.gro_segments().max(1);
+            let buf_size = (2048usize.saturating_mul(gro_segs)).min(65536);
+            let mut bufs: [Vec<u8>; quinn_udp::BATCH_SIZE] =
+                std::array::from_fn(|_| vec![0u8; buf_size]);
+            let mut metas: [quinn_udp::RecvMeta; quinn_udp::BATCH_SIZE] =
+                std::array::from_fn(|_| quinn_udp::RecvMeta::default());
             let _ = sock.set_nonblocking(true);
             while !stop.load(Ordering::Relaxed) {
                 #[cfg(unix)]
@@ -927,23 +1007,31 @@ fn run_udp_rx_loop(
 
                 if readable {
                     loop {
-                        let mut slices: Vec<std::io::IoSliceMut<'_>> = bufs
-                            .iter_mut()
-                            .map(|b| std::io::IoSliceMut::new(b.as_mut_slice()))
-                            .collect();
-                        match udp_state.recv((&sock).into(), &mut slices, &mut metas) {
+                        let recv_res = {
+                            let mut bufs_iter = bufs.iter_mut();
+                            let mut slices: [std::io::IoSliceMut<'_>; quinn_udp::BATCH_SIZE] =
+                                std::array::from_fn(|_| {
+                                    std::io::IoSliceMut::new(
+                                        bufs_iter.next().unwrap().as_mut_slice(),
+                                    )
+                                });
+                            udp_state.recv((&sock).into(), &mut slices, &mut metas)
+                        };
+                        match recv_res {
                             Ok(count) if count > 0 => {
-                                drop(slices);
-                                for i in 0..count {
+                                for i in 0..count.min(batch_cap) {
                                     let meta = metas[i];
-                                    if meta.ecn == Some(quinn_udp::EcnCodepoint::Ce) {
-                                        proc.record_ecn_ce(1);
-                                    }
-                                    let stride = meta.stride.max(1);
+                                    let is_ce = meta.ecn == Some(quinn_udp::EcnCodepoint::Ce);
                                     let total = meta.len.min(bufs[i].len());
+                                    let stride = if meta.stride > 0 {
+                                        meta.stride
+                                    } else {
+                                        total.max(1)
+                                    };
                                     let mut off = 0usize;
                                     while off < total {
                                         let end = (off + stride).min(total);
+                                        proc.record_ecn_segment(is_ce);
                                         proc.handle_datagram_in_place(
                                             &aead,
                                             &mut bufs[i][off..end],
@@ -1105,10 +1193,7 @@ fn run_tunnel_rx_loop(
                     read_off = 0;
                     proc.assembler.mark_need_keyframe();
                     shared.need_idr.store(true, Ordering::Relaxed);
-                    send_fn(
-                        stream_proto::PKT_HELLO,
-                        &[stream_proto::HELLO_CAP_RS_FEC | stream_proto::HELLO_CAP_ECN],
-                    );
+                    send_fn(stream_proto::PKT_HELLO, &hello_caps());
                     reconnected = true;
                     break;
                 }
@@ -1276,5 +1361,113 @@ mod tests {
             saw_idr_req.load(Ordering::Relaxed),
             "runtime decode stall watchdog must emit FB_REQ_IDR when assembled advances >=12 with 0 new decodes"
         );
+    }
+
+    #[test]
+    fn ecn_ce_feedback_is_interval_paced_and_encodes_segment_ratio() {
+        let shared = SharedState {
+            input: Mutex::new(InputPacket::default()),
+            stats: Mutex::new(StreamStats::default()),
+            need_idr: AtomicBool::new(false),
+            c2h_seq: AtomicU64::new(0),
+            last_frame_id: AtomicU64::new(1),
+            decode_us: AtomicU64::new(1000),
+            frames_decoded: AtomicU64::new(1),
+            decode_watchdog: AtomicBool::new(false),
+            assigned_player: 0,
+        };
+        let mut proc = RxProcessor::new();
+        proc.frames_assembled = 1;
+        let t0 = Instant::now();
+        let captured = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let captured_c = Arc::clone(&captured);
+        let send_fn = move |pkt_type: u8, payload: &[u8]| {
+            if pkt_type == stream_proto::PKT_FEEDBACK && payload.len() >= 20 {
+                let flags = u32::from_le_bytes(payload[16..20].try_into().unwrap());
+                captured_c.lock().unwrap().push(flags);
+            }
+        };
+
+        // 25 CE out of 1000 GRO segments -> must NOT bypass fb_interval.
+        for i in 0..1000u64 {
+            proc.record_ecn_segment(i < 25);
+        }
+        proc.last_fb = Instant::now();
+        proc.tick_timers(t0, &shared, &send_fn, Duration::from_millis(25));
+        assert!(
+            captured.lock().unwrap().is_empty(),
+            "ECN-CE must not bypass fb_interval pacing"
+        );
+
+        // Once fb_interval elapses, feedback carries FB_ECN_CE | (6 << 16).
+        proc.last_fb = Instant::now() - Duration::from_millis(30);
+        proc.tick_timers(t0, &shared, &send_fn, Duration::from_millis(25));
+        let got = captured.lock().unwrap().pop().expect("feedback packet");
+        assert_ne!(got & stream_proto::FB_ECN_CE, 0);
+        assert_eq!(got & stream_proto::FB_ECN_CE_MASK, 6 << 16);
+
+        // Verify remaining wire ratios: 256/1000 -> 64<<16, 1000/1000 -> 250<<16, 1/10000 -> 1<<16.
+        for (ce, rx, expect) in [
+            (256u64, 1000u64, 64u32 << 16),
+            (1000u64, 1000u64, 250u32 << 16),
+            (1u64, 10_000u64, 1u32 << 16),
+        ] {
+            for i in 0..rx {
+                proc.record_ecn_segment(i < ce);
+            }
+            proc.last_fb = Instant::now() - Duration::from_millis(30);
+            proc.tick_timers(t0, &shared, &send_fn, Duration::from_millis(25));
+            let flags = captured.lock().unwrap().pop().expect("feedback packet");
+            assert_ne!(flags & stream_proto::FB_ECN_CE, 0);
+            assert_eq!(flags & stream_proto::FB_ECN_CE_MASK, expect);
+        }
+    }
+
+    #[test]
+    fn hello_caps_gates_ecn_off_apple() {
+        let caps = hello_caps()[0];
+        assert_ne!(caps & stream_proto::HELLO_CAP_RS_FEC, 0);
+        #[cfg(target_vendor = "apple")]
+        assert_eq!(caps & stream_proto::HELLO_CAP_ECN, 0);
+        #[cfg(not(target_vendor = "apple"))]
+        assert_ne!(caps & stream_proto::HELLO_CAP_ECN, 0);
+    }
+
+    #[test]
+    fn normalize_peer_maps_v4_for_v6_socket() {
+        let v4_peer: std::net::SocketAddr = "192.168.1.50:41819".parse().unwrap();
+        let v4_sock = UdpSocket::bind("127.0.0.1:0").expect("bind v4");
+        assert_eq!(normalize_peer_for_socket(&v4_sock, v4_peer), v4_peer);
+
+        if let Ok(s) = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        ) {
+            let _ = s.set_only_v6(false);
+            let bind_addr: std::net::SocketAddr = "[::]:0".parse().unwrap();
+            if s.bind(&socket2::SockAddr::from(bind_addr)).is_ok() {
+                let v6_sock = UdpSocket::from(s);
+                let mapped = normalize_peer_for_socket(&v6_sock, v4_peer);
+                assert_eq!(
+                    mapped,
+                    "[::ffff:192.168.1.50]:41819".parse::<std::net::SocketAddr>().unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stack_io_slice_batch_borrow_pattern_compiles_without_vec() {
+        const BATCH: usize = 32;
+        let mut bufs: [Vec<u8>; BATCH] = std::array::from_fn(|_| vec![0u8; 4096]);
+        {
+            let mut bufs_iter = bufs.iter_mut();
+            let mut slices: [std::io::IoSliceMut<'_>; BATCH] = std::array::from_fn(|_| {
+                std::io::IoSliceMut::new(bufs_iter.next().unwrap().as_mut_slice())
+            });
+            slices[0][0] = 0x5A;
+        }
+        assert_eq!(bufs[0][0], 0x5A);
     }
 }

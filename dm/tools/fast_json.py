@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Drop-in fast JSON helper preferring msgspec -> orjson -> stdlib json.
 
-Provides `loads`, `load`, `dumps`, `dumps_bytes`, `dump`, `JSONDecodeError`, and `BACKEND`.
-Non-compact formatting options (such as `indent` or custom `default`) fall back cleanly to
-stdlib `json` so callers stay 100% compatible across environments with or without optional
+Provides `loads`, `load`, `dumps`, `dumps_bytes`, `dump`, `JSONDecodeError`, `JSONEncoder`,
+`JSONDecoder`, and `BACKEND`.
+Non-compact formatting options (including default stdlib `dumps()` spacing / ASCII escaping,
+`indent`, or custom `default`) fall back cleanly to stdlib `json` so callers stay 100%
+compatible and produce identical SHA-256 keys across environments with or without optional
 native JSON wheels installed.
 """
 from __future__ import annotations
@@ -11,6 +13,8 @@ from __future__ import annotations
 import json as _stdlib_json
 
 JSONDecodeError = _stdlib_json.JSONDecodeError
+JSONEncoder = _stdlib_json.JSONEncoder
+JSONDecoder = _stdlib_json.JSONDecoder
 
 _MSGSPEC_DECODE = None
 _MSGSPEC_ENCODE = None
@@ -18,14 +22,14 @@ _ORJSON = None
 BACKEND = 'json'
 
 try:
-    import msgspec.json as _ms_json
+    import msgspec.json as _ms_json  # pyright: ignore[reportMissingImports]
 
     _MSGSPEC_DECODE = _ms_json.decode
     _MSGSPEC_ENCODE = _ms_json.encode
     BACKEND = 'msgspec'
 except Exception:
     try:
-        import orjson as _oj
+        import orjson as _oj  # pyright: ignore[reportMissingImports]
 
         _ORJSON = _oj
         BACKEND = 'orjson'
@@ -54,16 +58,18 @@ def load(fp):
 
 
 def _is_compact_fast_path(kwargs) -> bool:
+    """Use native compact UTF-8 encoders only when callers explicitly opt into compact UTF-8 output.
+
+    Stdlib `json.dumps()` defaults to `separators=(', ', ': ')` and `ensure_ascii=True`,
+    whereas `msgspec`/`orjson` emit compact UTF-8 (`separators=(',', ':')`, `ensure_ascii=False`).
+    Requiring explicit opt-in guarantees byte-identical default `dumps()` across all backends.
+    """
     if not kwargs:
-        return True
-    for k, v in kwargs.items():
-        if k == 'ensure_ascii':
-            if v:
-                return False
-        elif k == 'separators':
-            if v not in ((',', ':'), None):
-                return False
-        else:
+        return False
+    if kwargs.get('separators') != (',', ':') or kwargs.get('ensure_ascii', True) is not False:
+        return False
+    for k in kwargs:
+        if k not in ('separators', 'ensure_ascii'):
             return False
     return True
 

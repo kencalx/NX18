@@ -149,7 +149,7 @@ static inline float fg_sad3x3_tg(
           | ((r0.z > r2.x + eps) ? 4u : 0u) | ((r1.x > r1.z + eps) ? 8u : 0u);
   uint pb = ((p0.x > p2.z + eps) ? 1u : 0u) | ((p0.y > p2.y + eps) ? 2u : 0u)
           | ((p0.z > p2.x + eps) ? 4u : 0u) | ((p1.x > p1.z + eps) ? 8u : 0u);
-  float census_pen = float(popcount(cb ^ pb)) * 0.015f;
+  float census_pen = min(float(popcount(cb ^ pb)) * 0.008f, sad * 0.5f);
   return fma(0.75f, sad, fma(0.25f, zsad, census_pen));
 }
 
@@ -2248,9 +2248,10 @@ fragment FgDepDsOut fg_ds_dep_fs(
 struct FgSmfgParams {
   uint   w, h;
   float2 inv_full;
-  float2 mv_scale;   // motion vector scale from mot texture into full-res pixels
-  float  disocc_thr; // luma-diff disocclusion threshold (~0.12f)
-  uint   flags;      // bit 0: reset UI persist, bit 1: use UI mask
+  float2 mv_scale;    // motion vector scale from mot texture into full-res pixels
+  float2 mv_uv_scale; // DRS content UV scale into mv_tex: {eff_cw / eff_iw, eff_ch / eff_ih}
+  float  disocc_thr;  // luma-diff disocclusion threshold (~0.12f)
+  uint   flags;       // bit 0: reset UI persist, bit 1: use UI mask
 };
 
 kernel void fg_openfg_ui_mask(
@@ -2329,10 +2330,11 @@ static inline float4 fg_smfg_eval(texture2d<float, access::sample> prev_tex,
     float ui = float(ui_mask.sample(s_lin, uv, level(0)).x);
     if (ui > 0.55f) return curr_c;
   }
-  float2 mv = -float2(mv_tex.sample(s_lin, uv, level(0)).xy) * p.mv_scale * p.inv_full;
+  float2 mv_uv_max = max(p.mv_uv_scale - float2(0.001f), float2(0.001f));
+  float2 mv = -float2(mv_tex.sample(s_lin, clamp(uv * p.mv_uv_scale, float2(0.001f), mv_uv_max), level(0)).xy) * p.mv_scale * p.inv_full;
   float t = 0.5f;
-  float2 mv_fwd  = -float2(mv_tex.sample(s_lin, clamp(uv + mv * t, float2(0.001f), float2(0.999f)), level(0)).xy) * p.mv_scale * p.inv_full;
-  float2 mv_back = -float2(mv_tex.sample(s_lin, clamp(uv - mv * t, float2(0.001f), float2(0.999f)), level(0)).xy) * p.mv_scale * p.inv_full;
+  float2 mv_fwd  = -float2(mv_tex.sample(s_lin, clamp((uv + mv * t) * p.mv_uv_scale, float2(0.001f), mv_uv_max), level(0)).xy) * p.mv_scale * p.inv_full;
+  float2 mv_back = -float2(mv_tex.sample(s_lin, clamp((uv - mv * t) * p.mv_uv_scale, float2(0.001f), mv_uv_max), level(0)).xy) * p.mv_scale * p.inv_full;
   float2 eff_mv = mv;
   if (dot(mv_fwd, mv_fwd) > dot(eff_mv, eff_mv) * 1.15f) eff_mv = mv_fwd;
   if (dot(mv_back, mv_back) > dot(eff_mv, eff_mv) * 1.15f) eff_mv = mv_back;
@@ -2349,19 +2351,6 @@ static inline float4 fg_smfg_eval(texture2d<float, access::sample> prev_tex,
   float thr = max(p.disocc_thr, 0.04f);
   float conf = smoothstep(thr * 1.35f, thr * 0.35f, diff);
   return mix(sc, sp, 0.5f * conf);
-}
-
-kernel void fg_smfg_warp(
-    texture2d<float, access::sample> prev_tex [[texture(0)]],
-    texture2d<float, access::sample> curr_tex [[texture(1)]],
-    texture2d<half, access::sample> mv_tex [[texture(2)]],
-    texture2d<half, access::sample> ui_mask [[texture(3)]],
-    texture2d<float, access::write> out_tex [[texture(4)]],
-    constant FgSmfgParams &p [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]]) {
-  if (gid.x >= p.w || gid.y >= p.h) return;
-  float2 uv = (float2(gid) + 0.5f) * p.inv_full;
-  out_tex.write(fg_smfg_eval(prev_tex, curr_tex, mv_tex, ui_mask, p, uv), gid);
 }
 
 vertex FgDepDsVOut fg_smfg_vs(uint vid [[vertex_id]]) {

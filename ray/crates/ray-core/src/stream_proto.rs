@@ -54,6 +54,7 @@ pub const FB_REQ_IDR: u32 = 1 << 0;
 pub const FB_SUPPORTS_RS_FEC: u32 = 1 << 1;
 pub const FB_ECN_CE: u32 = 1 << 2;
 pub const FB_ECN_CE_SHIFT: u32 = 16;
+pub const FB_ECN_CE_MASK: u32 = 0xFF << 16;
 
 pub const GAMESHARE_CTR_BASE: u32 = 0x4753_4830;
 pub const GAMESHARE_NONCE: [u8; 12] = *b"NX18GAMESHAR";
@@ -691,6 +692,19 @@ pub fn encode_feedback(fb: &FeedbackPacket) -> [u8; 24] {
     out[16..20].copy_from_slice(&fb.flags.to_le_bytes());
     out[20..24].copy_from_slice(&fb.client_ts_us.to_le_bytes());
     out
+}
+
+/// Encodes ECN-CE ratio into feedback flags matching `dm/host/dm_stream_proto.h`:
+/// sets `FB_ECN_CE` and packs `(ce_permille / 4)` in bits `16..23` (`FB_ECN_CE_MASK`),
+/// clamped to `1..=250` whenever `ce_delta > 0`.
+pub fn encode_ecn_ce_flags(ce_delta: u64, rx_delta: u64) -> u32 {
+    if ce_delta == 0 {
+        return 0;
+    }
+    let denom = rx_delta.max(ce_delta);
+    let ce_permille = ce_delta.saturating_mul(1000) / denom;
+    let encoded = ((ce_permille / 4).min(250).max(1)) as u32;
+    FB_ECN_CE | ((encoded << FB_ECN_CE_SHIFT) & FB_ECN_CE_MASK)
 }
 
 pub fn decode_pong(buf: &[u8]) -> Option<u32> {
@@ -1708,6 +1722,34 @@ mod roi_fec_tests {
                 }
                 assert_eq!(got, expect, "mismatch for len={len}, coeff={coeff:#x}");
             }
+        }
+    }
+
+    #[test]
+    fn ecn_ce_feedback_wire_encoding_matches_host_permille_div4() {
+        assert_eq!(FB_ECN_CE_MASK, 0xFF << 16);
+        assert_eq!(encode_ecn_ce_flags(0, 1000), 0);
+        assert_eq!(encode_ecn_ce_flags(0, 0), 0);
+
+        let cases = [
+            (25u64, 1000u64, 6u32 << 16),
+            (256u64, 1000u64, 64u32 << 16),
+            (1000u64, 1000u64, 250u32 << 16),
+            (1u64, 10_000u64, 1u32 << 16),
+        ];
+        for (ce, rx, expected_masked) in cases {
+            let flags = encode_ecn_ce_flags(ce, rx);
+            assert_ne!(flags & FB_ECN_CE, 0, "FB_ECN_CE must be set for {ce}/{rx}");
+            assert_eq!(
+                flags & FB_ECN_CE_MASK,
+                expected_masked,
+                "wrong ECN-CE wire field for {ce}/{rx}"
+            );
+            assert_eq!(
+                flags & !(FB_ECN_CE | FB_ECN_CE_MASK),
+                0,
+                "unexpected flag bits set for {ce}/{rx}"
+            );
         }
     }
 }

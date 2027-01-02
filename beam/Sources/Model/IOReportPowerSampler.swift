@@ -30,10 +30,10 @@ struct IOReportPowerSnapshot: Equatable, Sendable {
 /// Off-MainActor cached Apple Silicon IOHID SoC die-temperature reader (resolved dynamically via dlsym).
 private final class DieTempReader: @unchecked Sendable {
     private typealias HidCreateFn = @convention(c) (CFAllocator?) -> UnsafeMutableRawPointer?
-    private typealias HidSetMatchFn = @convention(c) (UnsafeMutableRawPointer, CFDictionary) -> Int32
+    private typealias HidSetMatchFn = @convention(c) (UnsafeMutableRawPointer, CFDictionary) -> Void
     private typealias HidCopySvcsFn = @convention(c) (UnsafeMutableRawPointer) -> Unmanaged<CFArray>?
     private typealias HidSvcPropFn = @convention(c) (UnsafeMutableRawPointer, CFString) -> Unmanaged<CFTypeRef>?
-    private typealias HidSvcEventFn = @convention(c) (UnsafeMutableRawPointer, Int64, Int32, Int64) -> UnsafeMutableRawPointer?
+    private typealias HidSvcEventFn = @convention(c) (UnsafeMutableRawPointer, Int64, UnsafeRawPointer?, Int64) -> UnsafeMutableRawPointer?
     private typealias HidEvFloatFn = @convention(c) (UnsafeMutableRawPointer, Int32) -> Double
 
     private let lock = NSLock()
@@ -98,7 +98,7 @@ private final class DieTempReader: @unchecked Sendable {
             "PrimaryUsagePage": 0xFF00,
             "PrimaryUsage": 5
         ] as CFDictionary
-        _ = fMatch(client, matchDict)
+        fMatch(client, matchDict)
 
         guard let svcsRef = fSvcs(client) else {
             Unmanaged<AnyObject>.fromOpaque(client).release()
@@ -141,7 +141,7 @@ private final class DieTempReader: @unchecked Sendable {
         var sum = 0.0
         var cnt = 0
         for svc in tempSvcs {
-            guard let ev = fEvent(svc, 15, 0, 0) else { continue }
+            guard let ev = fEvent(svc, 15, nil, 0) else { continue }
             let t = fFloat(ev, 15 << 16)
             Unmanaged<AnyObject>.fromOpaque(ev).release()
             if t > 10.0 && t < 130.0 {
@@ -172,7 +172,7 @@ final class IOReportPowerSampler {
     @ObservationIgnored nonisolated(unsafe) private var subscription: UnsafeMutableRawPointer?
     @ObservationIgnored private var subChannels: CFMutableDictionary?
     @ObservationIgnored private var prevSample: CFDictionary?
-    @ObservationIgnored private var prevTime: CFAbsoluteTime = 0
+    @ObservationIgnored private var prevUptimeNs: UInt64 = 0
     @ObservationIgnored nonisolated(unsafe) private var timer: Timer?
     @ObservationIgnored private var createSamplesFn: CreateSamplesFn?
     @ObservationIgnored private var createDeltaFn: CreateDeltaFn?
@@ -182,13 +182,15 @@ final class IOReportPowerSampler {
     @ObservationIgnored private var getSimpleFn: GetSimpleFn?
     @ObservationIgnored private let dieTempReader = DieTempReader()
     @ObservationIgnored private var latestSocTempC: Double? = nil
-    @ObservationIgnored private var tempPollInFlight = false
+    @ObservationIgnored nonisolated(unsafe) private var tempPollTask: Task<Void, Never>?
 
     private init() {}
 
     deinit {
         timer?.invalidate()
         timer = nil
+        tempPollTask?.cancel()
+        tempPollTask = nil
         if let sub = subscription {
             Unmanaged<AnyObject>.fromOpaque(sub).release()
             subscription = nil
@@ -216,19 +218,23 @@ final class IOReportPowerSampler {
         if subscription == nil {
             guard setupSubscription() else { return }
         }
-        sampleOnce()
-        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.sampleOnce()
             }
         }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+        sampleOnce()
     }
 
     func stop() {
         timer?.invalidate()
         timer = nil
+        tempPollTask?.cancel()
+        tempPollTask = nil
         prevSample = nil
-        prevTime = 0
+        prevUptimeNs = 0
     }
 
     private func setupSubscription() -> Bool {
@@ -248,12 +254,12 @@ final class IOReportPowerSampler {
         }
         let copyGroup = unsafeBitCast(pCopy, to: CopyGroupFn.self)
         let createSub = unsafeBitCast(pSub, to: CreateSubFn.self)
-        createSamplesFn = unsafeBitCast(pSamp, to: CreateSamplesFn.self)
-        createDeltaFn = unsafeBitCast(pDelta, to: CreateDeltaFn.self)
-        iterateFn = unsafeBitCast(pIter, to: IterateFn.self)
-        getNameFn = unsafeBitCast(pName, to: GetStrFn.self)
-        getUnitFn = unsafeBitCast(pUnit, to: GetStrFn.self)
-        getSimpleFn = unsafeBitCast(pSimple, to: GetSimpleFn.self)
+        let fSamples = unsafeBitCast(pSamp, to: CreateSamplesFn.self)
+        let fDelta = unsafeBitCast(pDelta, to: CreateDeltaFn.self)
+        let fIterate = unsafeBitCast(pIter, to: IterateFn.self)
+        let fName = unsafeBitCast(pName, to: GetStrFn.self)
+        let fUnit = unsafeBitCast(pUnit, to: GetStrFn.self)
+        let fSimple = unsafeBitCast(pSimple, to: GetSimpleFn.self)
 
         guard let energyRef = copyGroup("Energy Model" as CFString, nil, 0, 0, 0) else {
             dlclose(dl)
@@ -274,6 +280,12 @@ final class IOReportPowerSampler {
             dlclose(dl)
             return false
         }
+        createSamplesFn = fSamples
+        createDeltaFn = fDelta
+        iterateFn = fIterate
+        getNameFn = fName
+        getUnitFn = fUnit
+        getSimpleFn = fSimple
         dlHandle = dl
         subscription = sub
         subChannels = subCh
@@ -292,11 +304,11 @@ final class IOReportPowerSampler {
 
         guard let curRef = createSamplesFn(sub, subCh, nil) else { return }
         let cur = curRef.takeRetainedValue()
-        let now = CFAbsoluteTimeGetCurrent()
+        let nowNs = DispatchTime.now().uptimeNanoseconds
 
-        if let prev = prevSample, now - prevTime >= 0.05 {
-            let dt = now - prevTime
-            if let deltaRef = createDeltaFn(prev, cur, nil) {
+        if let prev = prevSample, prevUptimeNs > 0, nowNs > prevUptimeNs {
+            let dt = Double(nowNs - prevUptimeNs) * 1e-9
+            if dt >= 0.05, let deltaRef = createDeltaFn(prev, cur, nil) {
                 let delta = deltaRef.takeRetainedValue()
                 var cpuW = 0.0
                 var gpuW = 0.0
@@ -325,16 +337,17 @@ final class IOReportPowerSampler {
             }
         }
         prevSample = cur
-        prevTime = now
+        prevUptimeNs = nowNs
 
-        if !tempPollInFlight {
-            tempPollInFlight = true
+        if tempPollTask == nil {
             let reader = dieTempReader
-            Task.detached(priority: .utility) {
+            tempPollTask = Task.detached(priority: .utility) { [weak self] in
                 let temp = reader.readMeanCelsius()
+                guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
                     guard let self else { return }
-                    self.tempPollInFlight = false
+                    self.tempPollTask = nil
+                    guard self.timer != nil else { return }
                     self.latestSocTempC = temp
                     if self.snapshot.available {
                         self.snapshot.socTempC = temp

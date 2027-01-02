@@ -1,15 +1,5 @@
 #version 300 es
 
-struct _12
-{
-    vec4 _m0;
-    vec4 _m1;
-};
-
-vec3 _40;
-bool _124;
-float _128;
-
 out vec2 v_uv;
 
 void main()

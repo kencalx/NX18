@@ -298,7 +298,9 @@ public struct NX18MiiStudioDashboardCard: View {
                 .buttonStyle(.bordered)
 
                 Button {
-                    let model3D = store.hasMiiModelAssets ? NX18MiiModel3D.load(from: store.modelRoot) : nil
+                    let model3D = store.hasMiiModelAssets
+                        ? (NX18MiiModel3D.cachedDefaultModel() ?? NX18MiiModel3D.load(from: store.modelRoot))
+                        : nil
                     let ok = NX18MiiAvatarExporter.applyToProfile(primary, prefer3D: model3D != nil, model3D: model3D)
                     feedbackIsError = !ok
                     feedback = ok ? "Applied \(primary.nickname) as your NX 18 Profile avatar." : "Could not export Mii avatar JPEG."
@@ -336,7 +338,7 @@ public struct NX18MiiStudioDashboardCard: View {
                             handleMiiModelImport(.success(urls))
                         }
                     } label: {
-                        Label("Choose File (.zip / .nca)…", systemImage: "doc.zipper")
+                        Label("Choose File (.zip / .nca)…", systemImage: "zipper.page")
                     }
                     Button {
                         NX18IOSDocumentPicker.presentFolder { url in
@@ -374,7 +376,7 @@ public struct NX18MiiStudioDashboardCard: View {
                             }
                         }
                     } label: {
-                        Label("Sync Miis", systemImage: "arrow.triangle.2.circlepath")
+                        Label("Sync Miis", systemImage: "arrow.trianglehead.2.clockwise.rotate.90")
                     }
                     .buttonStyle(.bordered)
                     .disabled(isSyncingMac)
@@ -508,6 +510,7 @@ public struct NX18MiiStudioEditorSheet: View {
     @State private var use3DPreview: Bool = false
     @State private var model3D: NX18MiiModel3D?
     @State private var showPhotoStudio = false
+    @State private var didSave = false
     @State private var bannerMessage: String?
     @State private var bannerIsError = false
     public let isNew: Bool
@@ -539,8 +542,13 @@ public struct NX18MiiStudioEditorSheet: View {
         #endif
         .onAppear {
             if store.hasMiiModelAssets {
-                model3D = NX18MiiModel3D.load(from: store.modelRoot)
+                model3D = NX18MiiModel3D.cachedDefaultModel() ?? NX18MiiModel3D.load(from: store.modelRoot)
                 use3DPreview = model3D != nil
+            }
+        }
+        .onDisappear {
+            if isNew && !didSave && !store.miis.contains(where: { $0.createIDHex == draft.createIDHex }) {
+                NX18MiiCustomAssetStore.shared.removeAllAssets(for: draft.createIDHex)
             }
         }
         .sheet(isPresented: $showPhotoStudio) {
@@ -673,7 +681,7 @@ public struct NX18MiiStudioEditorSheet: View {
                 bannerIsError = false
                 bannerMessage = "Copied 92-char Mii Studio share code to clipboard."
             } label: {
-                Label("Copy Studio Code", systemImage: "doc.on.doc")
+                Label("Copy Studio Code", systemImage: "document.on.document")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
@@ -744,14 +752,12 @@ public struct NX18MiiStudioEditorSheet: View {
             miiSlider("Height", value: $draft.height, range: NX18MiiStudioEditorBounds.height)
             miiSlider("Build", value: $draft.build, range: NX18MiiStudioEditorBounds.build)
             Text("Favorite Color").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            LazyVGrid(columns: Array(repeating: GridItem(.adaptive(minimum: 32), spacing: 8), count: 1), spacing: 8) {
-                HStack(spacing: 8) {
-                    ForEach(0..<12, id: \.self) { idx in
-                        swatchCircle(
-                            color: NX18MiiPalette.favoriteColors[idx].rgb.swiftUIColor,
-                            selected: Int(draft.favoriteColor) == idx
-                        ) { draft.favoriteColor = UInt8(idx) }
-                    }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 32), spacing: 8)], spacing: 8) {
+                ForEach(0..<12, id: \.self) { idx in
+                    swatchCircle(
+                        color: NX18MiiPalette.favoriteColors[idx].rgb.swiftUIColor,
+                        selected: Int(draft.favoriteColor) == idx
+                    ) { draft.favoriteColor = UInt8(idx) }
                 }
             }
         }
@@ -955,6 +961,7 @@ public struct NX18MiiStudioEditorSheet: View {
             Button("Save Mii") {
                 do {
                     let saved = try store.upsert(draft, makePrimary: isNew && store.miis.isEmpty)
+                    didSave = true
                     onSaveCallback?(saved)
                     dismiss()
                 } catch {

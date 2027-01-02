@@ -1,5 +1,5 @@
 // Per-Mii custom outfit textures (shirt decal/wrap, bottoms, hat, backdrop) and attachable 3D props
-// (.usdz, .usz, .obj, .dae, .scn) loaded via SceneKit + ModelIO and stored under
+// (.usdz, .obj, .dae, .scn) loaded via SceneKit + ModelIO and stored under
 // Miis/CustomAssets/<createIDHex>/ without touching Nintendo's 88-byte CharInfoDB.bin.
 import CoreGraphics
 import Foundation
@@ -198,11 +198,59 @@ public enum NX18MiiCustomAssetError: LocalizedError, Sendable {
     }
 }
 
+private actor NX18MiiCustomAssetICloudPusher {
+    static let shared = NX18MiiCustomAssetICloudPusher()
+
+    private struct Key: Hashable {
+        let folderPath: String
+        let localRootPath: String
+        let safeID: String
+    }
+
+    private struct PendingJob {
+        let folder: URL
+        let store: NX18MiiCustomAssetStore
+        let safeID: String
+    }
+
+    private var pending: [Key: PendingJob] = [:]
+    private var isDraining = false
+
+    func enqueue(folder: URL, store: NX18MiiCustomAssetStore, safeID: String) {
+        let key = Key(
+            folderPath: folder.standardizedFileURL.path,
+            localRootPath: store.customAssetsRoot().standardizedFileURL.path,
+            safeID: safeID
+        )
+        pending[key] = PendingJob(folder: folder, store: store, safeID: safeID)
+        guard !isDraining else { return }
+        isDraining = true
+        Task.detached(priority: .utility) {
+            await self.drain()
+        }
+    }
+
+    private func nextJob() -> PendingJob? {
+        guard let (key, job) = pending.first else {
+            isDraining = false
+            return nil
+        }
+        pending.removeValue(forKey: key)
+        return job
+    }
+
+    private func drain() async {
+        while let job = nextJob() {
+            job.store.pushSingleAssetDirectoryToICloud(folder: job.folder, safeID: job.safeID)
+        }
+    }
+}
+
 public final class NX18MiiCustomAssetStore: @unchecked Sendable {
     public static let shared = NX18MiiCustomAssetStore()
     public static let maxTextureDimension = 2048
     public static let maxPropBytes = 64 * 1024 * 1024
-    public static let allowedPropExtensions: Set<String> = ["usdz", "usz", "obj", "dae", "scn"]
+    public static let allowedPropExtensions: Set<String> = ["usdz", "obj", "dae", "scn"]
 
     public let miisRoot: URL
     public let allowsImplicitICloudSync: Bool
@@ -237,6 +285,10 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard let dir = assetDirectory(for: createIDHex) else { return NX18MiiCustomLoadout() }
+        return loadLoadoutUnlocked(dir: dir)
+    }
+
+    private func loadLoadoutUnlocked(dir: URL) -> NX18MiiCustomLoadout {
         let manifestURL = dir.appendingPathComponent("manifest.json")
         guard let data = try? Data(contentsOf: manifestURL),
               let decoded = try? JSONDecoder().decode(NX18MiiCustomLoadout.self, from: data) else {
@@ -245,28 +297,47 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
         return decoded
     }
 
-    public func saveLoadout(_ rawLoadout: NX18MiiCustomLoadout, for createIDHex: String) throws {
-        guard let safe = Self.sanitizedID(createIDHex),
-              let dir = assetDirectory(for: safe) else {
-            throw NX18MiiCustomAssetError.invalidCreateID
+    private func decodeManifestIfPresentUnlocked(dir: URL) -> NX18MiiCustomLoadout? {
+        let manifestURL = dir.appendingPathComponent("manifest.json")
+        guard let data = try? Data(contentsOf: manifestURL),
+              let decoded = try? JSONDecoder().decode(NX18MiiCustomLoadout.self, from: data) else {
+            return nil
         }
+        return decoded
+    }
+
+    @discardableResult
+    private func saveLoadoutUnlocked(
+        _ rawLoadout: NX18MiiCustomLoadout,
+        safeID: String,
+        dir: URL
+    ) throws -> NX18MiiCustomLoadout {
         var loadout = rawLoadout
         loadout.updatedAt = Date().timeIntervalSince1970
 
-        lock.lock()
-        defer { lock.unlock() }
         let fm = FileManager.default
         if loadout.isEmpty {
             try? fm.removeItem(at: dir)
-            syncAssetDirectoryToICloudInBackground(safeID: safe, deleted: true)
-            return
+            syncAssetDirectoryToICloudInBackground(safeID: safeID)
+            return loadout
         }
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try enc.encode(loadout)
         try data.write(to: dir.appendingPathComponent("manifest.json"), options: .atomic)
-        syncAssetDirectoryToICloudInBackground(safeID: safe, deleted: false)
+        syncAssetDirectoryToICloudInBackground(safeID: safeID)
+        return loadout
+    }
+
+    public func saveLoadout(_ rawLoadout: NX18MiiCustomLoadout, for createIDHex: String) throws {
+        guard let safe = Self.sanitizedID(createIDHex),
+              let dir = assetDirectory(for: safe) else {
+            throw NX18MiiCustomAssetError.invalidCreateID
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        _ = try saveLoadoutUnlocked(rawLoadout, safeID: safe, dir: dir)
     }
 
     @discardableResult
@@ -288,21 +359,25 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
             throw NX18MiiCustomAssetError.invalidImage
         }
 
-        let fm = FileManager.default
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        let filename = slot.storedFilename
-        try pngData.write(to: dir.appendingPathComponent(filename), options: .atomic)
+        let saved: NX18MiiCustomLoadout = try {
+            lock.lock()
+            defer { lock.unlock() }
+            let fm = FileManager.default
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let filename = slot.storedFilename
+            try pngData.write(to: dir.appendingPathComponent(filename), options: .atomic)
 
-        var loadout = loadLoadout(for: safe)
-        switch slot {
-        case .shirt: loadout.shirtTextureFilename = filename
-        case .bottoms: loadout.bottomsTextureFilename = filename
-        case .hat: loadout.hatTextureFilename = filename
-        case .backdrop: loadout.backdropImageFilename = filename
-        }
-        try saveLoadout(loadout, for: safe)
+            var loadout = loadLoadoutUnlocked(dir: dir)
+            switch slot {
+            case .shirt: loadout.shirtTextureFilename = filename
+            case .bottoms: loadout.bottomsTextureFilename = filename
+            case .hat: loadout.hatTextureFilename = filename
+            case .backdrop: loadout.backdropImageFilename = filename
+            }
+            return try saveLoadoutUnlocked(loadout, safeID: safe, dir: dir)
+        }()
         Task { @MainActor in NX18MiiPortraitCache.invalidateAll() }
-        return loadout
+        return saved
     }
 
     @discardableResult
@@ -311,28 +386,88 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
               let dir = assetDirectory(for: safe) else {
             throw NX18MiiCustomAssetError.invalidCreateID
         }
-        var loadout = loadLoadout(for: safe)
-        let oldName: String?
-        switch slot {
-        case .shirt:
-            oldName = loadout.shirtTextureFilename
-            loadout.shirtTextureFilename = nil
-        case .bottoms:
-            oldName = loadout.bottomsTextureFilename
-            loadout.bottomsTextureFilename = nil
-        case .hat:
-            oldName = loadout.hatTextureFilename
-            loadout.hatTextureFilename = nil
-        case .backdrop:
-            oldName = loadout.backdropImageFilename
-            loadout.backdropImageFilename = nil
-        }
-        if let oldName {
-            try? FileManager.default.removeItem(at: dir.appendingPathComponent(oldName))
-        }
-        try saveLoadout(loadout, for: safe)
+        let saved: NX18MiiCustomLoadout = try {
+            lock.lock()
+            defer { lock.unlock() }
+            var loadout = loadLoadoutUnlocked(dir: dir)
+            let oldName: String?
+            switch slot {
+            case .shirt:
+                oldName = loadout.shirtTextureFilename
+                loadout.shirtTextureFilename = nil
+            case .bottoms:
+                oldName = loadout.bottomsTextureFilename
+                loadout.bottomsTextureFilename = nil
+            case .hat:
+                oldName = loadout.hatTextureFilename
+                loadout.hatTextureFilename = nil
+            case .backdrop:
+                oldName = loadout.backdropImageFilename
+                loadout.backdropImageFilename = nil
+            }
+            if let oldName {
+                let safeName = URL(fileURLWithPath: oldName).lastPathComponent
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(safeName))
+            }
+            return try saveLoadoutUnlocked(loadout, safeID: safe, dir: dir)
+        }()
         Task { @MainActor in NX18MiiPortraitCache.invalidateAll() }
-        return loadout
+        return saved
+    }
+
+    /// Atomically clears both the custom texture file AND custom color hex for an outfit slot in one locked transaction.
+    @discardableResult
+    public func resetOutfitSlot(_ slot: NX18MiiTextureSlot, for createIDHex: String) throws -> NX18MiiCustomLoadout {
+        guard let safe = Self.sanitizedID(createIDHex),
+              let dir = assetDirectory(for: safe) else {
+            throw NX18MiiCustomAssetError.invalidCreateID
+        }
+        let saved: NX18MiiCustomLoadout = try {
+            lock.lock()
+            defer { lock.unlock() }
+            var loadout = loadLoadoutUnlocked(dir: dir)
+            let oldName: String?
+            switch slot {
+            case .shirt:
+                oldName = loadout.shirtTextureFilename
+                loadout.shirtTextureFilename = nil
+                loadout.customShirtHex = nil
+                loadout.shirtTextureMode = .chestDecal
+            case .bottoms:
+                oldName = loadout.bottomsTextureFilename
+                loadout.bottomsTextureFilename = nil
+                loadout.customBottomsHex = nil
+            case .hat:
+                oldName = loadout.hatTextureFilename
+                loadout.hatTextureFilename = nil
+            case .backdrop:
+                oldName = loadout.backdropImageFilename
+                loadout.backdropImageFilename = nil
+            }
+            if let oldName {
+                let safeName = URL(fileURLWithPath: oldName).lastPathComponent
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(safeName))
+            }
+            return try saveLoadoutUnlocked(loadout, safeID: safe, dir: dir)
+        }()
+        Task { @MainActor in NX18MiiPortraitCache.invalidateAll() }
+        return saved
+    }
+
+    private func propSocketDirectory(socket: NX18MiiPropSocket, in dir: URL) -> URL {
+        dir.appendingPathComponent("prop_\(socket.rawValue)", isDirectory: true)
+    }
+
+    private func removePropStorageUnlocked(prev: NX18MiiPropAttachment?, socket: NX18MiiPropSocket, dir: URL) {
+        let fm = FileManager.default
+        let socketDir = propSocketDirectory(socket: socket, in: dir)
+        try? fm.removeItem(at: socketDir)
+        if let prev, !prev.filename.contains("/") {
+            let safeName = URL(fileURLWithPath: prev.filename).lastPathComponent
+            if !safeName.isEmpty {
+                try? fm.removeItem(at: dir.appendingPathComponent(safeName))
+            }
+        }
     }
 
     @discardableResult
@@ -365,32 +500,37 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
             throw NX18MiiCustomAssetError.invalidPropModel
         }
 
-        let fm = FileManager.default
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-
-        var loadout = loadLoadout(for: safe)
-        if let prev = loadout.props[socket] {
-            try? fm.removeItem(at: dir.appendingPathComponent(prev.filename))
-        }
-
-        let storedFilename = "prop_\(socket.rawValue).\(ext)"
-        let dstURL = dir.appendingPathComponent(storedFilename)
-        try? fm.removeItem(at: dstURL)
-        try fm.copyItem(at: sourceURL, to: dstURL)
-
-        // If an .obj references a sibling .mtl in the same folder, best-effort copy it beside the stored .obj.
-        if ext == "obj" {
-            copySiblingOBJMaterials(from: sourceURL, toDir: dir)
-        }
-
         let displayName = sourceURL.deletingPathExtension().lastPathComponent
-        loadout.props[socket] = NX18MiiPropAttachment(
-            filename: storedFilename,
-            displayName: displayName.isEmpty ? socket.title : displayName
-        )
-        try saveLoadout(loadout, for: safe)
+        let socketDirName = "prop_\(socket.rawValue)"
+        let storedFilename = "\(socketDirName)/\(socketDirName).\(ext)"
+
+        let saved: NX18MiiCustomLoadout = try {
+            lock.lock()
+            defer { lock.unlock() }
+            let fm = FileManager.default
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+            var loadout = loadLoadoutUnlocked(dir: dir)
+            removePropStorageUnlocked(prev: loadout.props[socket], socket: socket, dir: dir)
+
+            let socketDir = propSocketDirectory(socket: socket, in: dir)
+            try fm.createDirectory(at: socketDir, withIntermediateDirectories: true)
+            let dstURL = socketDir.appendingPathComponent("\(socketDirName).\(ext)")
+            try fm.copyItem(at: sourceURL, to: dstURL)
+
+            // Copy sibling .mtl and referenced textures into the per-socket subdirectory so they are cleaned up together.
+            if ext == "obj" {
+                copySiblingOBJMaterials(from: sourceURL, toDir: socketDir)
+            }
+
+            loadout.props[socket] = NX18MiiPropAttachment(
+                filename: storedFilename,
+                displayName: displayName.isEmpty ? socket.title : displayName
+            )
+            return try saveLoadoutUnlocked(loadout, safeID: safe, dir: dir)
+        }()
         Task { @MainActor in NX18MiiPortraitCache.invalidateAll() }
-        return loadout
+        return saved
     }
 
     @discardableResult
@@ -399,14 +539,19 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
         socket: NX18MiiPropSocket,
         for createIDHex: String
     ) throws -> NX18MiiCustomLoadout {
-        guard let safe = Self.sanitizedID(createIDHex) else {
+        guard let safe = Self.sanitizedID(createIDHex),
+              let dir = assetDirectory(for: safe) else {
             throw NX18MiiCustomAssetError.invalidCreateID
         }
-        var loadout = loadLoadout(for: safe)
-        loadout.props[socket] = attachment
-        try saveLoadout(loadout, for: safe)
+        let saved: NX18MiiCustomLoadout = try {
+            lock.lock()
+            defer { lock.unlock() }
+            var loadout = loadLoadoutUnlocked(dir: dir)
+            loadout.props[socket] = attachment
+            return try saveLoadoutUnlocked(loadout, safeID: safe, dir: dir)
+        }()
         Task { @MainActor in NX18MiiPortraitCache.invalidateAll() }
-        return loadout
+        return saved
     }
 
     @discardableResult
@@ -415,13 +560,16 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
               let dir = assetDirectory(for: safe) else {
             throw NX18MiiCustomAssetError.invalidCreateID
         }
-        var loadout = loadLoadout(for: safe)
-        if let prev = loadout.props.removeValue(forKey: socket) {
-            try? FileManager.default.removeItem(at: dir.appendingPathComponent(prev.filename))
-        }
-        try saveLoadout(loadout, for: safe)
+        let saved: NX18MiiCustomLoadout = try {
+            lock.lock()
+            defer { lock.unlock() }
+            var loadout = loadLoadoutUnlocked(dir: dir)
+            let prev = loadout.props.removeValue(forKey: socket)
+            removePropStorageUnlocked(prev: prev, socket: socket, dir: dir)
+            return try saveLoadoutUnlocked(loadout, safeID: safe, dir: dir)
+        }()
         Task { @MainActor in NX18MiiPortraitCache.invalidateAll() }
-        return loadout
+        return saved
     }
 
     public func removeAllAssets(for createIDHex: String) {
@@ -430,7 +578,7 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
         lock.lock()
         try? FileManager.default.removeItem(at: dir)
         lock.unlock()
-        syncAssetDirectoryToICloudInBackground(safeID: safe, deleted: true)
+        syncAssetDirectoryToICloudInBackground(safeID: safe)
     }
 
     public func loadCGImage(filename: String, for createIDHex: String) -> CGImage? {
@@ -446,9 +594,20 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
 
     public func propFileURL(filename: String, for createIDHex: String) -> URL? {
         guard let dir = assetDirectory(for: createIDHex) else { return nil }
-        let safeName = URL(fileURLWithPath: filename).lastPathComponent
-        let url = dir.appendingPathComponent(safeName)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        let components = filename.split(separator: "/").map(String.init)
+        guard !components.isEmpty,
+              components.count <= 2,
+              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\\") }) else {
+            return nil
+        }
+        var url = dir
+        for comp in components {
+            url = url.appendingPathComponent(comp)
+        }
+        let stdDir = dir.standardizedFileURL.path
+        let stdURL = url.standardizedFileURL.path
+        guard stdURL.hasPrefix(stdDir + "/") else { return nil }
+        return FileManager.default.fileExists(atPath: stdURL) ? url : nil
     }
 
     // MARK: - 3D Prop Loading & Socket Normalization
@@ -507,11 +666,7 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
                 guard let geo = node.geometry else { return }
                 if geo.materials.isEmpty {
                     let mat = SCNMaterial()
-                    #if os(macOS)
-                    mat.diffuse.contents = NSColor(srgbRed: 0.92, green: 0.78, blue: 0.28, alpha: 1.0)
-                    #else
-                    mat.diffuse.contents = UIColor(red: 0.92, green: 0.78, blue: 0.28, alpha: 1.0)
-                    #endif
+                    mat.diffuse.contents = NX18MiiRGB.platformColor(r: 0.92, g: 0.78, b: 0.28)
                     mat.lightingModel = .lambert
                     mat.isDoubleSided = true
                     geo.materials = [mat]
@@ -618,25 +773,183 @@ public final class NX18MiiCustomAssetStore: @unchecked Sendable {
             if fm.fileExists(atPath: mtlSrc.path) {
                 try? fm.removeItem(at: mtlDst)
                 try? fm.copyItem(at: mtlSrc, to: mtlDst)
+                copySiblingMTLTextures(from: mtlSrc, toDir: toDir)
             }
         }
     }
 
-    private func syncAssetDirectoryToICloudInBackground(safeID: String, deleted: Bool) {
-        guard allowsImplicitICloudSync, let folder = NX18Profile.folderURL() else { return }
-        let localDir = customAssetsRoot().appendingPathComponent(safeID, isDirectory: true)
-        Task.detached(priority: .utility) {
-            let fm = FileManager.default
-            let remoteDir = folder.appendingPathComponent("Miis/CustomAssets/\(safeID)", isDirectory: true)
-            let coord = NSFileCoordinator()
-            var err: NSError?
-            coord.coordinate(writingItemAt: remoteDir, options: .forMerging, error: &err) { dst in
-                try? fm.removeItem(at: dst)
-                if !deleted && fm.fileExists(atPath: localDir.path) {
-                    try? fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try? fm.copyItem(at: localDir, to: dst)
+    private func copySiblingMTLTextures(from mtlURL: URL, toDir: URL) {
+        guard let text = try? String(contentsOf: mtlURL, encoding: .utf8) else { return }
+        let fm = FileManager.default
+        let srcDir = mtlURL.deletingLastPathComponent()
+        let mapPrefixes = ["map_kd ", "map_ka ", "map_ks ", "map_ke ", "map_d ", "map_bump ", "bump ", "norm "]
+        for line in text.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let lower = trimmed.lowercased()
+            guard let prefix = mapPrefixes.first(where: { lower.hasPrefix($0) }) else { continue }
+            let remainder = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+            guard let lastToken = remainder.split(whereSeparator: \.isWhitespace).last else { continue }
+            let safeName = URL(fileURLWithPath: String(lastToken)).lastPathComponent
+            guard !safeName.isEmpty else { continue }
+            let texSrc = srcDir.appendingPathComponent(safeName)
+            let texDst = toDir.appendingPathComponent(safeName)
+            if fm.fileExists(atPath: texSrc.path) && !fm.fileExists(atPath: texDst.path) {
+                try? fm.copyItem(at: texSrc, to: texDst)
+            }
+        }
+    }
+
+    /// Symmetric bidirectional iCloud sync for `Miis/CustomAssets/<createIDHex>/` using `manifest.json` `updatedAt`.
+    /// Returns `true` if any local asset directory was pulled/updated from iCloud.
+    @discardableResult
+    public func syncAllAssets(withICloudFolder folder: URL, tombstonedIDs: Set<String> = []) -> Bool {
+        let fm = FileManager.default
+        let localRoot = customAssetsRoot()
+        let remoteRoot = folder.appendingPathComponent("Miis/CustomAssets", isDirectory: true)
+        let coord = NSFileCoordinator()
+
+        func listHexSubdirs(in root: URL) -> Set<String> {
+            guard let items = try? fm.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else { return [] }
+            var ids = Set<String>()
+            for url in items {
+                let name = url.lastPathComponent
+                guard let safe = Self.sanitizedID(name), safe == name.lowercased() else { continue }
+                let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                if isDir { ids.insert(safe) }
+            }
+            return ids
+        }
+
+        lock.lock()
+        let localIDs = listHexSubdirs(in: localRoot)
+        lock.unlock()
+
+        var remoteIDs = Set<String>()
+        var listErr: NSError?
+        coord.coordinate(readingItemAt: remoteRoot, options: [], error: &listErr) { dir in
+            remoteIDs = listHexSubdirs(in: dir)
+        }
+
+        let allIDs = localIDs.union(remoteIDs)
+        var pulledAny = false
+
+        for safeID in allIDs {
+            let localDir = localRoot.appendingPathComponent(safeID, isDirectory: true)
+            let remoteDir = remoteRoot.appendingPathComponent(safeID, isDirectory: true)
+
+            if tombstonedIDs.contains(safeID) {
+                lock.lock()
+                if fm.fileExists(atPath: localDir.path) {
+                    try? fm.removeItem(at: localDir)
+                    pulledAny = true
+                }
+                lock.unlock()
+                var delErr: NSError?
+                coord.coordinate(writingItemAt: remoteDir, options: .forMerging, error: &delErr) { dst in
+                    if fm.fileExists(atPath: dst.path) {
+                        try? fm.removeItem(at: dst)
+                    }
+                }
+                continue
+            }
+
+            lock.lock()
+            let localLoadout = decodeManifestIfPresentUnlocked(dir: localDir).flatMap { $0.isEmpty ? nil : $0 }
+            lock.unlock()
+
+            var remoteLoadout: NX18MiiCustomLoadout?
+            var rErr: NSError?
+            coord.coordinate(readingItemAt: remoteDir.appendingPathComponent("manifest.json"), options: [], error: &rErr) { url in
+                if let data = try? Data(contentsOf: url),
+                   let decoded = try? JSONDecoder().decode(NX18MiiCustomLoadout.self, from: data),
+                   !decoded.isEmpty {
+                    remoteLoadout = decoded
                 }
             }
+
+            if let rv = remoteLoadout, (localLoadout == nil || rv.updatedAt > localLoadout!.updatedAt) {
+                // Pull remote -> local atomically via temp staging dir
+                try? fm.createDirectory(at: localRoot, withIntermediateDirectories: true)
+                let stage = localRoot.appendingPathComponent(".nx18-pull-\(UUID().uuidString)", isDirectory: true)
+                defer { try? fm.removeItem(at: stage) }
+                var copied = false
+                var pullErr: NSError?
+                coord.coordinate(readingItemAt: remoteDir, options: [], error: &pullErr) { src in
+                    if fm.fileExists(atPath: src.path) {
+                        do {
+                            try fm.copyItem(at: src, to: stage)
+                            copied = true
+                        } catch {
+                            copied = false
+                        }
+                    }
+                }
+                guard copied,
+                      let stagedData = try? Data(contentsOf: stage.appendingPathComponent("manifest.json")),
+                      let stagedManifest = try? JSONDecoder().decode(NX18MiiCustomLoadout.self, from: stagedData),
+                      !stagedManifest.isEmpty else {
+                    continue
+                }
+                lock.lock()
+                let latestLocal = decodeManifestIfPresentUnlocked(dir: localDir).flatMap { $0.isEmpty ? nil : $0 }
+                if latestLocal == nil || stagedManifest.updatedAt > latestLocal!.updatedAt {
+                    if fm.fileExists(atPath: localDir.path) {
+                        if (try? fm.replaceItemAt(localDir, withItemAt: stage, backupItemName: nil, options: .usingNewMetadataOnly)) == nil {
+                            try? fm.removeItem(at: localDir)
+                            try? fm.moveItem(at: stage, to: localDir)
+                        }
+                    } else {
+                        try? fm.moveItem(at: stage, to: localDir)
+                    }
+                    pulledAny = true
+                }
+                lock.unlock()
+            } else if let lv = localLoadout, (remoteLoadout == nil || lv.updatedAt > remoteLoadout!.updatedAt) {
+                pushSingleAssetDirectoryToICloud(folder: folder, safeID: safeID)
+            }
+        }
+
+        return pulledAny
+    }
+
+    fileprivate func pushSingleAssetDirectoryToICloud(folder: URL, safeID: String) {
+        let fm = FileManager.default
+        let localDir = customAssetsRoot().appendingPathComponent(safeID, isDirectory: true)
+        let snapshotDir = fm.temporaryDirectory.appendingPathComponent("nx18-mii-asset-push-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: snapshotDir) }
+
+        var hasLocalSnapshot = false
+        lock.lock()
+        if fm.fileExists(atPath: localDir.path) {
+            do {
+                try fm.copyItem(at: localDir, to: snapshotDir)
+                hasLocalSnapshot = true
+            } catch {
+                hasLocalSnapshot = false
+            }
+        }
+        lock.unlock()
+
+        let remoteDir = folder.appendingPathComponent("Miis/CustomAssets/\(safeID)", isDirectory: true)
+        let coord = NSFileCoordinator()
+        var err: NSError?
+        coord.coordinate(writingItemAt: remoteDir, options: .forMerging, error: &err) { dst in
+            try? fm.removeItem(at: dst)
+            if hasLocalSnapshot && fm.fileExists(atPath: snapshotDir.path) {
+                try? fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? fm.copyItem(at: snapshotDir, to: dst)
+            }
+        }
+    }
+
+    private func syncAssetDirectoryToICloudInBackground(safeID: String) {
+        guard allowsImplicitICloudSync, let folder = NX18Profile.folderURL() else { return }
+        Task.detached(priority: .utility) { [self] in
+            await NX18MiiCustomAssetICloudPusher.shared.enqueue(folder: folder, store: self, safeID: safeID)
         }
     }
 }

@@ -18,14 +18,23 @@ subprocess.run(['make', '-s', '-C', host, 'game_profile', 'host_msl', 'MSL_SDK=i
 cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=iphoneos', 'NO_DAV1D=1'], capture_output=True, text=True, check=True, env=env).stdout   # no dav1d on iOS, as gen_build.py
 lines = [shlex.split(l) for l in cmd.splitlines() if l.lstrip().startswith('clang')]
 lines.sort(key=lambda t: any(a.startswith(('gen/vpx/', 'gen/zstd/', 'gen/libdeflate/', 'gen/rpmalloc/')) for a in t))   # the host's own commands first, as gen_build.py does, so its header paths come before the libraries'
-srcs, incs, defs = [], [], []
+srcs, incs, defs, per_file_defs = [], [], [], {}
 for toks in lines:
+    is_tp = any(a.startswith(('gen/vpx/', 'gen/zstd/', 'gen/libdeflate/', 'gen/rpmalloc/')) for a in toks)
+    unit_src = None
+    unit_defs = []
     for t in toks:
         if t.startswith('-I'):
             d = os.path.normpath(os.path.join(host, t[2:]))
             if d not in incs: incs.append(d)
-        elif t.startswith('-D'): defs.append(t)
-        elif t.endswith(('.c', '.m', '.S')): srcs.append(os.path.normpath(os.path.join(host, t)))
+        elif t.startswith('-D'):
+            if is_tp: unit_defs.append(t)
+            else: defs.append(t)
+        elif t.endswith(('.c', '.m', '.S')):
+            unit_src = os.path.normpath(os.path.join(host, t))
+            srcs.append(unit_src)
+    if is_tp and unit_src and unit_defs:
+        per_file_defs[unit_src] = list(dict.fromkeys(unit_defs))
 assert srcs, 'no source files in the compile commands'
 ios_src = os.path.normpath(f'{ios}/Sources')
 srcs = [s for s in dict.fromkeys(srcs) if not os.path.splitext(s)[0].endswith('_mac') and os.path.dirname(s) != ios_src]
@@ -37,7 +46,7 @@ target = re.search(r'^\s*deploymentTarget:[^\n]*\n\s*iOS:\s*["\']?(\d+(?:\.\d+)*
 assert target, 'no deploymentTarget iOS in dm/ios/project.yml'
 flags = ['-arch', 'arm64', f'-miphoneos-version-min={target.group(1)}', f'-mcpu={devices.device(os.environ.get("DM_DEVICE"))["cpu"]}', '-fobjc-arc', '-fmodules', '-O1'] + shlex.split(warn.group(1)) + list(dict.fromkeys(defs)) + [f'-I{d}' for d in incs + dirs]
 def one(s):
-    c = ['xcrun', '-sdk', 'iphoneos', 'clang'] + flags + (['-Dmain=dm_main'] if s == os.path.join(host, 'main.c') else []) + ['-c', s, '-o', '/dev/null']
+    c = ['xcrun', '-sdk', 'iphoneos', 'clang'] + flags + per_file_defs.get(s, []) + (['-Dmain=dm_main'] if s == os.path.join(host, 'main.c') else []) + ['-c', s, '-o', '/dev/null']
     if s.endswith('.c'): c[4:4] = ['-std=gnu11']
     p = subprocess.run(c, capture_output=True, text=True)
     return s, p.returncode, p.stderr

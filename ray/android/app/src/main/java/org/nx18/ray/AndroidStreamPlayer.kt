@@ -28,11 +28,13 @@ import android.util.Log
 import android.view.Choreographer
 import android.view.Display
 import android.view.Surface
+import androidx.annotation.RequiresApi
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 object AndroidCodecProbe {
     fun hasHardwareDecoder(mime: String): Boolean {
@@ -99,6 +101,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         var isHdr: Boolean = false,
         var ptsUs: Long = 0L,
         var len: Int = 0,
+        var cpuWorkNs: Long = 0L,
         var data: ByteArray = ByteArray(16384)
     ) {
         fun ensureCapacity(needed: Int) {
@@ -123,8 +126,41 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         val codecName: String? = null
     )
 
+    @RequiresApi(Build.VERSION_CODES.S)
+    private object AdpfApi31 {
+        fun createSession(context: Context, tids: IntArray, targetWorkDurationNs: Long): Any? {
+            val mgr = context.getSystemService(PerformanceHintManager::class.java) ?: return null
+            return mgr.createHintSession(tids, targetWorkDurationNs)
+        }
+
+        fun reportActualWorkDuration(session: Any, workNs: Long) {
+            (session as? PerformanceHintManager.Session)?.reportActualWorkDuration(workNs)
+        }
+
+        fun updateTargetWorkDuration(session: Any, targetNs: Long) {
+            (session as? PerformanceHintManager.Session)?.updateTargetWorkDuration(targetNs)
+        }
+
+        fun closeSession(session: Any) {
+            (session as? PerformanceHintManager.Session)?.close()
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private object AdpfApi34 {
+        fun setThreads(session: Any, tids: IntArray) {
+            (session as? PerformanceHintManager.Session)?.setThreads(tids)
+        }
+    }
+
     private val running = AtomicBoolean(false)
+    private val sessionGenCounter = AtomicLong(0L)
+    @Volatile private var activeSessionGen: Long = 0L
+    private val cleanupLock = Any()
+    private var pendingCleanupThread: Thread? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    private fun isSessionActive(gen: Long): Boolean = running.get() && activeSessionGen == gen
 
     private var videoRxThread: Thread? = null
     private var codecThread: HandlerThread? = null
@@ -135,9 +171,10 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     private var wifiLock: WifiManager.WifiLock? = null
     private var activeSurface: Surface? = null
 
-    // ADPF PerformanceHintManager session (API 31+) & thermal headroom state (API 30+)
+    // ADPF PerformanceHintManager session (API 31+, isolated behind AdpfApi31/AdpfApi34) & thermal headroom (API 30+)
     private val adpfLock = Any()
-    private var hintSession: PerformanceHintManager.Session? = null
+    private var adpfSession: Any? = null
+    private var adpfTargetNs: Long = 0L
     private val adpfTids = LinkedHashSet<Int>(4)
     private var lastThermalPollMs = 0L
 
@@ -148,7 +185,9 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     private val padMasks = LongArray(4) // 0 = physical keys, 1 = physical axes/hat/triggers, 2 = virtual overlay, 3 = companion deck / turbo / shake
 
     private var videoCodec: MediaCodec? = null
+    private var videoCodecSessionGen: Long = 0L
     private var opusCodec: MediaCodec? = null
+    private var opusCodecSessionGen: Long = 0L
     private var audioTrack: AudioTrack? = null
 
     private var currentCodecId = 0
@@ -156,9 +195,10 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     private var allowHdr = false
     private var streamWidth = 1920
     private var streamHeight = 1080
-    private var streamFps = 60
+    @Volatile private var streamFps = 60
 
     // Protected by pacerLock
+    private var pacerSessionGen: Long = 0L
     private val freeSlots = ArrayDeque<PacketSlot>(48)
     private val compressedQueue = ArrayDeque<PacketSlot>(48)
     private val availableInputs = ArrayDeque<Int>(16)
@@ -186,9 +226,10 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     private var arrivalJitterCursor = 0
     private var lastDecodedArrivalNs = 0L
 
-    // Decode latency ring (protected by pacerLock)
+    // Decode latency & CPU work rings (protected by pacerLock)
     private val ptsRing = LongArray(64) { Long.MIN_VALUE }
     private val submitNsRing = LongArray(64)
+    private val cpuWorkNsRing = LongArray(64)
     private var ringCursor = 0
 
     // Presented FPS tracking (Main thread / Choreographer)
@@ -298,7 +339,9 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         allowHdr: Boolean = false,
         initialStreamHdr: Boolean = false
     ) {
-        stop()
+        stopInternal(runInline = true)
+        val myGen = sessionGenCounter.incrementAndGet()
+        activeSessionGen = myGen
         running.set(true)
 
         activeSurface = surface
@@ -317,6 +360,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         lastThermalPollMs = 0L
         synchronized(adpfLock) {
             adpfTids.clear()
+            adpfTargetNs = 0L
         }
         synchronized(padLock) {
             padMasks.fill(0L)
@@ -329,6 +373,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         touchFloats = null
 
         synchronized(pacerLock) {
+            pacerSessionGen = myGen
             freeSlots.clear()
             compressedQueue.clear()
             availableInputs.clear()
@@ -350,6 +395,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
             arrivalJitterCursor = 0
             lastDecodedArrivalNs = 0L
             ptsRing.fill(Long.MIN_VALUE)
+            cpuWorkNsRing.fill(0L)
             ringCursor = 0
             for (i in 0 until 48) {
                 freeSlots.addLast(PacketSlot())
@@ -393,30 +439,31 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         codecThread = ct
         codecHandler = ch
         ch.post {
-            registerAdpfTid(Process.myTid())
-            configureVideoDecoderOnCodecThread(mime, streamWidth, streamHeight, surface, currentStreamHdr)
+            if (!isSessionActive(myGen)) return@post
+            registerAdpfTid(Process.myTid(), myGen)
+            configureVideoDecoderOnCodecThread(mime, streamWidth, streamHeight, surface, currentStreamHdr, myGen)
         }
 
-        try { RayBridge.requestIdr() } catch (_: Throwable) {}
+        try { RayBridge.requestStreamIdr() } catch (_: Throwable) {}
         val useNativeAudio = try { RayBridge.setNativeAudioActive(true) } catch (_: Throwable) { false }
         if (!useNativeAudio) {
-            configureAudioOutput()
+            configureAudioOutput(myGen)
         }
 
         fpsWindowStartNs = System.nanoTime()
         fpsCounter = 0
         mainHandler.post {
-            if (running.get()) {
+            if (isSessionActive(myGen)) {
                 Choreographer.getInstance().removeFrameCallback(frameCallback)
                 Choreographer.getInstance().postFrameCallback(frameCallback)
             }
         }
 
-        videoRxThread = Thread({ runVideoRxLoop() }, "nx18-ray-vid-rx").apply { start() }
+        videoRxThread = Thread({ runVideoRxLoop(myGen) }, "nx18-ray-vid-rx").apply { start() }
         if (!useNativeAudio) {
-            audioThread = Thread({ runAudioLoop() }, "nx18-ray-aud").apply { start() }
+            audioThread = Thread({ runAudioLoop(myGen) }, "nx18-ray-aud").apply { start() }
         }
-        inputThread = Thread({ runInputAndHapticsLoop() }, "nx18-ray-inp").apply { start() }
+        inputThread = Thread({ runInputAndHapticsLoop(myGen) }, "nx18-ray-inp").apply { start() }
     }
 
     private fun mimeForCodecId(codecId: Int): String = when (codecId) {
@@ -430,11 +477,14 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         width: Int,
         height: Int,
         surface: Surface,
-        streamIsHdr: Boolean
+        streamIsHdr: Boolean,
+        sessionGen: Long
     ) {
+        if (!isSessionActive(sessionGen)) return
         val ch = codecHandler ?: return
         val newGen: Int
         synchronized(pacerLock) {
+            if (!isSessionActive(sessionGen)) return
             activeCodecGen++
             newGen = activeCodecGen
             availableInputs.clear()
@@ -442,19 +492,22 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
             inFlightDecodes = 0
             lastSubmitNs = 0L
             ptsRing.fill(Long.MIN_VALUE)
+            cpuWorkNsRing.fill(0L)
         }
         synchronized(videoCodecLock) {
+            if (!isSessionActive(sessionGen)) return
             try {
                 videoCodec?.stop()
                 videoCodec?.release()
             } catch (_: Exception) {}
             videoCodec = null
-            if (!running.get()) return
+            videoCodecSessionGen = 0L
+            if (!isSessionActive(sessionGen)) return
             val callback = object : MediaCodec.Callback() {
                 override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
-                    if (!running.get()) return
+                    if (!isSessionActive(sessionGen)) return
                     val isCurrent = synchronized(pacerLock) {
-                        if (newGen != activeCodecGen) return@synchronized false
+                        if (!isSessionActive(sessionGen) || newGen != activeCodecGen) return@synchronized false
                         availableInputs.addLast(index)
                         true
                     }
@@ -464,7 +517,8 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                 }
 
                 override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-                    if (!running.get()) {
+                    val cbStartNs = System.nanoTime()
+                    if (!isSessionActive(sessionGen)) {
                         try { codec.releaseOutputBuffer(index, false) } catch (_: Exception) {}
                         return
                     }
@@ -474,8 +528,9 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                     }
                     val nowNs = System.nanoTime()
                     var decodeUs = 2_000L
+                    var frameCpuWorkNs = 0L
                     synchronized(pacerLock) {
-                        if (newGen != activeCodecGen) {
+                        if (!isSessionActive(sessionGen) || newGen != activeCodecGen) {
                             try { codec.releaseOutputBuffer(index, false) } catch (_: Exception) {}
                             return
                         }
@@ -484,7 +539,9 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                         for (i in 0 until 64) {
                             if (ptsRing[i] == targetPts) {
                                 decodeUs = ((nowNs - submitNsRing[i]) / 1000L).coerceIn(100L, 200_000L)
+                                frameCpuWorkNs = cpuWorkNsRing[i]
                                 ptsRing[i] = Long.MIN_VALUE
+                                cpuWorkNsRing[i] = 0L
                                 break
                             }
                         }
@@ -510,13 +567,16 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                         queueDepth = decodedRing.size + compressedQueue.size
                     }
                     RayBridge.noteFrameDecoded(decodeUs)
-                    reportAdpfWorkDurationNs(decodeUs * 1000L)
+                    val totalCpuWorkNs = frameCpuWorkNs + (System.nanoTime() - cbStartNs).coerceAtLeast(0L)
+                    reportAdpfWorkDurationNs(totalCpuWorkNs, sessionGen)
                 }
 
                 override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
                     Log.e(TAG, "MediaCodec error for $mime: ${e.diagnosticInfo}", e)
-                    if (!running.get()) return
-                    val shouldRecover = synchronized(pacerLock) { newGen == activeCodecGen }
+                    if (!isSessionActive(sessionGen)) return
+                    val shouldRecover = synchronized(pacerLock) {
+                        isSessionActive(sessionGen) && newGen == activeCodecGen
+                    }
                     if (shouldRecover) {
                         val surf = activeSurface ?: return
                         configureVideoDecoderOnCodecThread(
@@ -524,7 +584,8 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                             streamWidth,
                             streamHeight,
                             surf,
-                            currentStreamHdr
+                            currentStreamHdr,
+                            sessionGen
                         )
                     }
                 }
@@ -596,6 +657,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                     mc.configure(buildFormat(attempt.useHdr, attempt.lowLatency), surface, null, 0)
                     mc.start()
                     videoCodec = mc
+                    videoCodecSessionGen = sessionGen
                     val hdrChanged = currentStreamHdr != attempt.useHdr
                     currentStreamHdr = attempt.useHdr
                     codecError = null
@@ -627,62 +689,104 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         } catch (_: Throwable) {}
     }
 
-    private fun registerAdpfTid(tid: Int) {
-        if (Build.VERSION.SDK_INT < 31 || tid <= 0 || !running.get()) return
+    private fun registerAdpfTid(tid: Int, gen: Long) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || tid <= 0 || !isSessionActive(gen)) return
         synchronized(adpfLock) {
-            if (!running.get() || !adpfTids.add(tid)) return
+            if (!isSessionActive(gen) || !adpfTids.add(tid)) return
             val tids = adpfTids.toIntArray()
             val targetNs = 1_000_000_000L / streamFps.coerceIn(30, 120)
             try {
-                val existing = hintSession
-                if (existing != null && Build.VERSION.SDK_INT >= 34) {
-                    existing.setThreads(tids)
+                val existing = adpfSession
+                if (existing != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    AdpfApi34.setThreads(existing, tids)
+                    if (adpfTargetNs != targetNs) {
+                        AdpfApi31.updateTargetWorkDuration(existing, targetNs)
+                        adpfTargetNs = targetNs
+                    }
                     return
                 }
-                existing?.close()
-                hintSession = null
-                val mgr = context.getSystemService(PerformanceHintManager::class.java) ?: return
-                hintSession = mgr.createHintSession(tids, targetNs)
+                if (existing != null) {
+                    AdpfApi31.closeSession(existing)
+                }
+                adpfSession = null
+                adpfTargetNs = 0L
+                val created = AdpfApi31.createSession(context, tids, targetNs)
+                if (created != null) {
+                    adpfSession = created
+                    adpfTargetNs = targetNs
+                }
             } catch (_: Throwable) {}
         }
     }
 
-    private fun reportAdpfWorkDurationNs(workNs: Long) {
-        if (Build.VERSION.SDK_INT < 31) return
-        val clamped = workNs.coerceIn(100_000L, 100_000_000L)
-        synchronized(adpfLock) {
+    private fun updateStreamFps(newFps: Int, gen: Long) {
+        val clamped = newFps.coerceIn(30, 120)
+        if (!isSessionActive(gen) || clamped == streamFps) return
+        streamFps = clamped
+        val targetNs = 1_000_000_000L / clamped
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            synchronized(adpfLock) {
+                if (isSessionActive(gen) && adpfTargetNs != targetNs) {
+                    adpfTargetNs = targetNs
+                    val session = adpfSession
+                    if (session != null) {
+                        try {
+                            AdpfApi31.updateTargetWorkDuration(session, targetNs)
+                        } catch (_: Throwable) {}
+                    }
+                }
+            }
+        }
+        val surf = activeSurface
+        if (surf != null && Build.VERSION.SDK_INT >= 30) {
             try {
-                hintSession?.reportActualWorkDuration(clamped)
+                surf.setFrameRate(clamped.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun reportAdpfWorkDurationNs(workNs: Long, gen: Long) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || !isSessionActive(gen)) return
+        val clamped = workNs.coerceIn(10_000L, 100_000_000L)
+        synchronized(adpfLock) {
+            if (!isSessionActive(gen)) return
+            val session = adpfSession ?: return
+            try {
+                AdpfApi31.reportActualWorkDuration(session, clamped)
             } catch (_: Throwable) {}
         }
     }
 
     private fun closeAdpfSession() {
-        if (Build.VERSION.SDK_INT < 31) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         synchronized(adpfLock) {
-            try {
-                hintSession?.close()
-            } catch (_: Throwable) {}
-            hintSession = null
+            val session = adpfSession
+            adpfSession = null
+            adpfTargetNs = 0L
             adpfTids.clear()
+            if (session != null) {
+                try {
+                    AdpfApi31.closeSession(session)
+                } catch (_: Throwable) {}
+            }
         }
     }
 
-    private fun runVideoRxLoop() {
+    private fun runVideoRxLoop(sessionGen: Long) {
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
         } catch (_: Throwable) {}
-        registerAdpfTid(Process.myTid())
+        registerAdpfTid(Process.myTid(), sessionGen)
 
         var directBuf = ByteBuffer.allocateDirect(512 * 1024).order(ByteOrder.LITTLE_ENDIAN)
 
-        while (running.get()) {
+        while (isSessionActive(sessionGen)) {
             val n = try {
                 RayBridge.waitVideoFrameInto(directBuf, 12)
             } catch (_: Throwable) {
                 0
             }
-            if (!running.get()) break
+            if (!isSessionActive(sessionGen)) break
             if (n < 0) {
                 val needed = -n
                 if (needed in 7..(8 * 1024 * 1024)) {
@@ -694,6 +798,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
             }
             if (n <= 6) continue
 
+            val rxWorkStartNs = System.nanoTime()
             directBuf.position(0)
             val codecId = directBuf.get(0).toInt() and 0xFF
             val rawFlags = directBuf.get(1).toInt() and 0xFF
@@ -706,6 +811,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
             var evictedFrame = false
             var shouldSchedule = false
             synchronized(pacerLock) {
+                if (!isSessionActive(sessionGen)) return
                 val slot: PacketSlot = if (freeSlots.isNotEmpty()) {
                     freeSlots.removeFirst()
                 } else {
@@ -729,6 +835,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                 slot.ensureCapacity(payloadLen)
                 directBuf.position(6)
                 directBuf.get(slot.data, 0, payloadLen)
+                slot.cpuWorkNs = (System.nanoTime() - rxWorkStartNs).coerceAtLeast(0L)
 
                 if (flagsKind == 2) {
                     val csdCopy = lastCsdSlot ?: PacketSlot()
@@ -786,10 +893,11 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     }
 
     private fun drainCodecInputs() {
+        val sessionGen = activeSessionGen
         synchronized(pacerLock) { drainScheduled = false }
-        if (!running.get()) return
+        if (!isSessionActive(sessionGen)) return
 
-        while (running.get()) {
+        while (isSessionActive(sessionGen)) {
             val nowNs = System.nanoTime()
             var reconfigMime: String? = null
             var reconfigHdr = false
@@ -798,6 +906,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
             var queueGen = 0
 
             synchronized(pacerLock) {
+                if (!isSessionActive(sessionGen)) return
                 // Safety decay so a swallowed frame from a vendor decoder never stalls input feeding forever
                 if (inFlightDecodes > 0 && lastSubmitNs > 0L && (nowNs - lastSubmitNs) > 30_000_000L) {
                     inFlightDecodes = 0
@@ -824,9 +933,10 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
 
             if (reconfigMime != null) {
                 val surf = activeSurface ?: return
-                configureVideoDecoderOnCodecThread(reconfigMime!!, streamWidth, streamHeight, surf, reconfigHdr)
+                configureVideoDecoderOnCodecThread(reconfigMime!!, streamWidth, streamHeight, surf, reconfigHdr, sessionGen)
                 // Re-queue cached CSD immediately if next packet is not already a CSD
                 synchronized(pacerLock) {
+                    if (!isSessionActive(sessionGen)) return
                     val csd = lastCsdSlot
                     val next = compressedQueue.peekFirst()
                     if (csd != null && csd.codecId == currentCodecId && (next == null || next.flagsKind != 2)) {
@@ -837,6 +947,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                         copy.isHdr = csd.isHdr
                         copy.ptsUs = 0L
                         copy.len = csd.len
+                        copy.cpuWorkNs = 0L
                         copy.ensureCapacity(csd.len)
                         System.arraycopy(csd.data, 0, copy.data, 0, csd.len)
                         compressedQueue.addFirst(copy)
@@ -848,10 +959,13 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
             val slot = slotToQueue ?: return
             var queued = false
             var codecFault = false
+            val submitWorkStartNs = System.nanoTime()
             synchronized(videoCodecLock) {
                 val mc = videoCodec
-                val isCurrent = synchronized(pacerLock) { queueGen == activeCodecGen }
-                if (mc != null && isCurrent && running.get()) {
+                val isCurrent = synchronized(pacerLock) {
+                    isSessionActive(sessionGen) && queueGen == activeCodecGen
+                }
+                if (mc != null && isCurrent) {
                     try {
                         val inBuf = mc.getInputBuffer(inputIdx)
                         if (inBuf != null && slot.len <= inBuf.capacity()) {
@@ -862,16 +976,27 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                                 1 -> MediaCodec.BUFFER_FLAG_KEY_FRAME
                                 else -> 0
                             }
+                            var recordedRingIdx = -1
                             if (slot.flagsKind != 2) {
                                 synchronized(pacerLock) {
-                                    ptsRing[ringCursor] = slot.ptsUs
-                                    submitNsRing[ringCursor] = System.nanoTime()
+                                    recordedRingIdx = ringCursor
+                                    ptsRing[recordedRingIdx] = slot.ptsUs
+                                    submitNsRing[recordedRingIdx] = System.nanoTime()
+                                    cpuWorkNsRing[recordedRingIdx] = slot.cpuWorkNs
                                     ringCursor = (ringCursor + 1) and 63
                                     inFlightDecodes++
                                     lastSubmitNs = System.nanoTime()
                                 }
                             }
                             mc.queueInputBuffer(inputIdx, 0, slot.len, slot.ptsUs, flags)
+                            if (recordedRingIdx >= 0) {
+                                val submitWorkNs = (System.nanoTime() - submitWorkStartNs).coerceAtLeast(0L)
+                                synchronized(pacerLock) {
+                                    if (ptsRing[recordedRingIdx] == slot.ptsUs) {
+                                        cpuWorkNsRing[recordedRingIdx] = slot.cpuWorkNs + submitWorkNs
+                                    }
+                                }
+                            }
                             queued = true
                         }
                     } catch (_: MediaCodec.CodecException) {
@@ -880,20 +1005,21 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                 }
             }
             synchronized(pacerLock) {
-                if (!queued && queueGen == activeCodecGen) {
+                if (!queued && isSessionActive(sessionGen) && queueGen == activeCodecGen) {
                     availableInputs.addLast(inputIdx)
                 }
                 freeSlots.addLast(slot)
                 queueDepth = decodedRing.size + compressedQueue.size
             }
-            if (codecFault && running.get()) {
+            if (codecFault && isSessionActive(sessionGen)) {
                 val surf = activeSurface ?: return
                 configureVideoDecoderOnCodecThread(
                     mimeForCodecId(currentCodecId),
                     streamWidth,
                     streamHeight,
                     surf,
-                    currentStreamHdr
+                    currentStreamHdr,
+                    sessionGen
                 )
                 return
             }
@@ -1043,7 +1169,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         }
     }
 
-    private fun configureAudioOutput() {
+    private fun configureAudioOutput(sessionGen: Long) {
         val minBuf = AudioTrack.getMinBufferSize(
             48_000,
             AudioFormat.CHANNEL_OUT_STEREO,
@@ -1087,18 +1213,24 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
             dec.configure(fmt, null, null, 0)
             dec.start()
             synchronized(opusCodecLock) {
-                opusCodec = dec
+                if (isSessionActive(sessionGen)) {
+                    opusCodec = dec
+                    opusCodecSessionGen = sessionGen
+                } else {
+                    try { dec.stop(); dec.release() } catch (_: Exception) {}
+                }
             }
         } catch (_: Exception) {
             synchronized(opusCodecLock) {
                 opusCodec = null
+                opusCodecSessionGen = 0L
             }
         }
     }
 
-    private fun runAudioLoop() {
+    private fun runAudioLoop(sessionGen: Long) {
         val info = MediaCodec.BufferInfo()
-        while (running.get()) {
+        while (isSessionActive(sessionGen)) {
             val pkt = RayBridge.pollAudioPacket()
             if (pkt != null && pkt.size > 5) {
                 val isPcm = pkt[0].toInt() != 0
@@ -1108,7 +1240,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                 } else {
                     synchronized(opusCodecLock) {
                         val dec = opusCodec
-                        if (dec != null && running.get()) {
+                        if (dec != null && isSessionActive(sessionGen) && opusCodecSessionGen == sessionGen) {
                             try {
                                 val inIdx = dec.dequeueInputBuffer(5_000)
                                 if (inIdx >= 0) {
@@ -1142,11 +1274,11 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         }
     }
 
-    private fun runInputAndHapticsLoop() {
+    private fun runInputAndHapticsLoop(sessionGen: Long) {
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
         } catch (_: Throwable) {}
-        registerAdpfTid(Process.myTid())
+        registerAdpfTid(Process.myTid(), sessionGen)
         val powerMgr = if (Build.VERSION.SDK_INT >= 30) {
             context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         } else {
@@ -1154,7 +1286,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         }
         val motionBuf = FloatArray(6)
         var tick = 0
-        while (running.get()) {
+        while (isSessionActive(sessionGen)) {
             val acc = accelSnapshot
             val gyr = gyroSnapshot
             val motion: FloatArray? = if (motionEnabled && (acc != null || gyr != null)) {
@@ -1207,8 +1339,13 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                     statsJson
                 }
                 try {
-                    val jit = JSONObject(statsJson).optDouble("jitter_ms", 0.0).toFloat()
+                    val statsObj = JSONObject(statsJson)
+                    val jit = statsObj.optDouble("jitter_ms", 0.0).toFloat()
                     updateNetworkJitter(jit)
+                    val reportedFps = statsObj.optInt("fps", 0)
+                    if (reportedFps in 30..120 && reportedFps != streamFps) {
+                        updateStreamFps(reportedFps, sessionGen)
+                    }
                 } catch (_: Exception) {}
             }
             Thread.sleep(8)
@@ -1249,7 +1386,22 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
+    private fun awaitPendingCleanup() {
+        val prev = synchronized(cleanupLock) { pendingCleanupThread }
+        if (prev != null && prev !== Thread.currentThread()) {
+            try {
+                prev.join(1500)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+    }
+
     fun stop() {
+        stopInternal(runInline = false)
+    }
+
+    private fun stopInternal(runInline: Boolean) {
         synchronized(padLock) {
             padMasks.fill(0L)
             buttonsMask = 0L
@@ -1260,7 +1412,14 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         ry = 0
         touchFloats = null
         try { RayBridge.setNativeAudioActive(false) } catch (_: Throwable) {}
-        if (!running.getAndSet(false)) return
+        val stoppingGen = activeSessionGen
+        activeSessionGen = 0L
+        if (!running.getAndSet(false)) {
+            if (runInline) {
+                awaitPendingCleanup()
+            }
+            return
+        }
         closeAdpfSession()
         thermalHeadroom = 0f
         try { RayBridge.wakeVideoWaiters() } catch (_: Throwable) {}
@@ -1296,7 +1455,15 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         inputThread = null
         val track = audioTrack
         audioTrack = null
+        val prevCleanup = synchronized(cleanupLock) { pendingCleanupThread }
         val cleanup = Runnable {
+            if (prevCleanup != null && prevCleanup !== Thread.currentThread()) {
+                try {
+                    prevCleanup.join(1500)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
             try {
                 track?.pause()
                 track?.flush()
@@ -1309,25 +1476,43 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
             ct?.quitSafely()
             ct?.join(500)
             synchronized(videoCodecLock) {
-                try { videoCodec?.stop(); videoCodec?.release() } catch (_: Exception) {}
-                videoCodec = null
+                if (videoCodecSessionGen == stoppingGen) {
+                    try { videoCodec?.stop(); videoCodec?.release() } catch (_: Exception) {}
+                    videoCodec = null
+                    videoCodecSessionGen = 0L
+                }
             }
             synchronized(opusCodecLock) {
-                try { opusCodec?.stop(); opusCodec?.release() } catch (_: Exception) {}
-                opusCodec = null
+                if (opusCodecSessionGen == stoppingGen) {
+                    try { opusCodec?.stop(); opusCodec?.release() } catch (_: Exception) {}
+                    opusCodec = null
+                    opusCodecSessionGen = 0L
+                }
             }
             synchronized(pacerLock) {
-                activeCodecGen++
-                availableInputs.clear()
-                decodedRing.clear()
-                compressedQueue.clear()
-                freeSlots.clear()
-                lastCsdSlot = null
+                if (pacerSessionGen == stoppingGen) {
+                    activeCodecGen++
+                    availableInputs.clear()
+                    decodedRing.clear()
+                    compressedQueue.clear()
+                    freeSlots.clear()
+                    lastCsdSlot = null
+                    pacerSessionGen = 0L
+                }
             }
             try { track?.release() } catch (_: Exception) {}
+            synchronized(cleanupLock) {
+                if (pendingCleanupThread === Thread.currentThread()) {
+                    pendingCleanupThread = null
+                }
+            }
         }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            Thread(cleanup, "nx18-stream-stop").start()
+        if (!runInline && Looper.myLooper() == Looper.getMainLooper()) {
+            val t = Thread(cleanup, "nx18-stream-stop")
+            synchronized(cleanupLock) {
+                pendingCleanupThread = t
+            }
+            t.start()
         } else {
             cleanup.run()
         }

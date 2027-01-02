@@ -7,7 +7,7 @@
      (540p -> 1080p, 0% GPU), and 1-pass SGSR v1 movie scale.
   3. Native Frame Generation (`framegen.metal`, `nvn_framegen.inc`):
      Hybrid 3x3 SAD + ZSAD + 4-pair Symmetric Census (`fg_sad3x3_tg`), OpenFG static-UI persistence mask,
-     and MetalFG SMFG 1.3 bidirectional midpoint warp (compute + render pass preserving lossless compression).
+     and MetalFG SMFG 1.3 bidirectional midpoint warp (`fg_smfg_vs`/`fg_smfg_fs` render pass preserving lossless compression).
   4. Empirical Guardrails & Hygiene:
      Zero CR bytes across all modified `dm/` files, `DM_LINE` padding on `g_fg_mode_smfg`,
      no NVIDIA NIS 6x6, iOS VideoToolbox `<=720p` SDR / `spatialScaleFactor: 1`, and Ray desktop dGPU gate.
@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -95,12 +94,15 @@ typedef struct {
     float mv_scale[2];
     uint32_t flags;
     float reactive_scale;
+    float react_uv_off[2];
+    float react_uv_scale[2];
 } Sgsr2Params;
 
 typedef struct {
     uint32_t w, h;
     float inv_full[2];
     float mv_scale[2];
+    float mv_uv_scale[2];
     float disocc_thr;
     uint32_t flags;
 } FgSmfgParams;
@@ -147,6 +149,16 @@ static void fill_rgba32f(id<MTLTexture> t, float r, float g, float b, float a) {
 
 static void read_rgba32f_center(id<MTLTexture> t, float out[4]) {
     [t getBytes:out bytesPerRow:16 fromRegion:MTLRegionMake2D(t.width / 2, t.height / 2, 1, 1) mipmapLevel:0];
+}
+
+static float f16_bits_to_f32(uint16_t h) {
+    uint32_t s = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t e = (h >> 10) & 0x1fu;
+    uint32_t m = h & 0x3ffu;
+    uint32_t u = (e == 0) ? s : (e == 31) ? (s | 0x7f800000u | (m << 13)) : (s | ((e + 112u) << 23) | (m << 13));
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
 }
 
 int main(int argc, const char **argv) {
@@ -320,16 +332,21 @@ int main(int argc, const char **argv) {
 
             id<MTLTexture> col_prev = make_tex(dev, MTLPixelFormatRGBA32Float, SW, SH, MTLTextureUsageShaderRead, NO);
             id<MTLTexture> col_cur  = make_tex(dev, MTLPixelFormatRGBA32Float, SW, SH, MTLTextureUsageShaderRead, NO);
-            id<MTLTexture> dep_t    = make_tex(dev, MTLPixelFormatR32Float, SW, SH, MTLTextureUsageShaderRead, NO);
+            MTLTextureDescriptor *dtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:SW height:SH mipmapped:NO];
+            dtd.storageMode = MTLStorageModePrivate;
+            dtd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+            id<MTLTexture> dep_t    = [dev newTextureWithDescriptor:dtd];
+            if (!dep_t) { fprintf(stderr, "Depth32Float alloc failed\n"); return 19; }
             id<MTLTexture> mv_t     = make_tex(dev, MTLPixelFormatRG32Float, SW, SH, MTLTextureUsageShaderRead, NO);
             id<MTLTexture> reac_t   = make_tex(dev, MTLPixelFormatRGBA16Float, SW, SH, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, NO);
             id<MTLTexture> mdca_t   = make_tex(dev, MTLPixelFormatRGBA16Float, SW, SH, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, NO);
             id<MTLTexture> ycc_t    = make_tex(dev, MTLPixelFormatRGBA16Float, SW, SH, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, NO);
             id<MTLTexture> hist_in  = make_tex(dev, MTLPixelFormatRGBA32Float, DW, DH, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, NO);
             id<MTLTexture> hist_out = make_tex(dev, MTLPixelFormatRGBA32Float, DW, DH, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, NO);
-            fill_rgba32f(col_prev, 0.2f, 0.2f, 0.2f, 1.0f);
-            fill_rgba32f(col_cur,  0.6f, 0.6f, 0.6f, 1.0f);
-            fill_rgba32f(hist_in,  0.6f, 0.6f, 0.6f, 1.0f);
+            fill_rgba32f(col_prev, 0.2f, 0.2f, 0.2f, 0.35f);
+            fill_rgba32f(col_cur,  0.6f, 0.6f, 0.6f, 0.35f);
+            // Extreme HDR history spike (50.0f) verifies true inverse Reinhard clamping does not explode
+            fill_rgba32f(hist_in,  50.0f, 50.0f, 50.0f, 1.0f);
 
             Sgsr2Params sp = {0};
             sp.render_size[0] = SW; sp.render_size[1] = SH;
@@ -339,8 +356,19 @@ int main(int argc, const char **argv) {
             sp.mv_scale[0] = 1.0f; sp.mv_scale[1] = 1.0f;
             sp.flags = 16u; // has_reactive, temporal active
             sp.reactive_scale = 2.0f;
+            sp.react_uv_off[0] = 0.0f; sp.react_uv_off[1] = 0.0f;
+            sp.react_uv_scale[0] = 1.0f; sp.react_uv_scale[1] = 1.0f;
 
             id<MTLCommandBuffer> cb = [q commandBuffer];
+            // Clear real MTLPixelFormatDepth32Float texture to 0.5
+            MTLRenderPassDescriptor *drp = [MTLRenderPassDescriptor renderPassDescriptor];
+            drp.depthAttachment.texture = dep_t;
+            drp.depthAttachment.loadAction = MTLLoadActionClear;
+            drp.depthAttachment.storeAction = MTLStoreActionStore;
+            drp.depthAttachment.clearDepth = 0.5;
+            id<MTLRenderCommandEncoder> dre = [cb renderCommandEncoderWithDescriptor:drp];
+            [dre endEncoding];
+
             id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
             [ce setComputePipelineState:p_reac];
             [ce setTexture:col_prev atIndex:0];
@@ -372,19 +400,19 @@ int main(int argc, const char **argv) {
             [cb waitUntilCompleted];
             float c[4] = {0};
             read_rgba32f_center(dst_t, c);
-            if (fabsf(c[0] - 0.6f) > 0.04f) {
-                fprintf(stderr, "FAIL SGSR v2 + FFX reactive -> (%.4f, %.4f, %.4f)\n", c[0], c[1], c[2]);
+            if (fabsf(c[0] - 0.6f) > 0.04f || fabsf(c[3] - 0.35f) > 0.02f) {
+                fprintf(stderr, "FAIL SGSR v2 + FFX reactive (Depth32F + HDR clamp + alpha) -> (%.4f, %.4f, %.4f, %.4f)\n", c[0], c[1], c[2], c[3]);
                 return 20;
             }
-            printf("OK FFX Auto-Reactive + SGSR v2 TAAU -> (%.4f, %.4f, %.4f)\n", c[0], c[1], c[2]);
+            printf("OK FFX Auto-Reactive + SGSR v2 TAAU (Depth32F + HDR clamp + alpha) -> (%.4f, %.4f, %.4f, %.4f)\n", c[0], c[1], c[2], c[3]);
         }
 
-        // ---- 3. Track 3: OpenFG Static-UI Persistence + SMFG 1.3 Compute & Lossless Render Pass ----
+        // ---- 3. Track 3: OpenFG Static-UI Persistence + SMFG 1.3 Lossless Render Pass (fg_smfg_vs/fs) ----
         {
-            id<MTLComputePipelineState> p_ui   = make_pso(dev, lib_fg, @"fg_openfg_ui_mask");
-            id<MTLComputePipelineState> p_warp = make_pso(dev, lib_fg, @"fg_smfg_warp");
+            id<MTLComputePipelineState> p_ui = make_pso(dev, lib_fg, @"fg_openfg_ui_mask");
             id<MTLFunction> f_vs = [lib_fg newFunctionWithName:@"fg_smfg_vs"];
             id<MTLFunction> f_fs = [lib_fg newFunctionWithName:@"fg_smfg_fs"];
+            if (!f_vs || !f_fs) { fprintf(stderr, "FAIL missing fg_smfg_vs/fg_smfg_fs\n"); return 29; }
             MTLRenderPipelineDescriptor *rpd = [MTLRenderPipelineDescriptor new];
             rpd.vertexFunction = f_vs;
             rpd.fragmentFunction = f_fs;
@@ -396,9 +424,10 @@ int main(int argc, const char **argv) {
             id<MTLTexture> ui1 = make_tex(dev, MTLPixelFormatR16Float, DW / 8, DH / 8, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, NO);
             id<MTLTexture> mv  = make_tex(dev, MTLPixelFormatRG16Float, DW / 2, DH / 2, MTLTextureUsageShaderRead, NO);
             id<MTLTexture> lossless_out = make_tex(dev, MTLPixelFormatRGBA16Float, DW, DH, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, YES);
+            id<MTLTexture> readback_out = make_tex(dev, MTLPixelFormatRGBA16Float, DW, DH, MTLTextureUsageShaderRead, NO);
             fill_rgba32f(tmp_t, 0.45f, 0.55f, 0.65f, 1.0f);
 
-            FgSmfgParams fp = { DW, DH, {1.0f / DW, 1.0f / DH}, {2.0f, 2.0f}, 0.12f, 3u };
+            FgSmfgParams fp = { DW, DH, {1.0f / DW, 1.0f / DH}, {2.0f, 2.0f}, {1.0f, 1.0f}, 0.12f, 3u };
             id<MTLCommandBuffer> cb = [q commandBuffer];
             id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
             [ce setComputePipelineState:p_ui];
@@ -408,18 +437,9 @@ int main(int argc, const char **argv) {
             [ce setTexture:ui1 atIndex:3];
             [ce setBytes:&fp length:sizeof(fp) atIndex:0];
             [ce dispatchThreads:MTLSizeMake(DW / 8, DH / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-
-            [ce setComputePipelineState:p_warp];
-            [ce setTexture:tmp_t atIndex:0];
-            [ce setTexture:tmp_t atIndex:1];
-            [ce setTexture:mv atIndex:2];
-            [ce setTexture:ui1 atIndex:3];
-            [ce setTexture:dst_t atIndex:4];
-            [ce setBytes:&fp length:sizeof(fp) atIndex:0];
-            [ce dispatchThreads:MTLSizeMake(DW, DH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
             [ce endEncoding];
 
-            // Render pass onto lossless-compressed target (MetalFX warmup cure path)
+            // Render pass onto lossless-compressed target (MetalFX warmup cure + SMFG path)
             MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
             rp.colorAttachments[0].texture = lossless_out;
             rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -433,22 +453,35 @@ int main(int argc, const char **argv) {
             [re setFragmentBytes:&fp length:sizeof(fp) atIndex:0];
             [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [re endEncoding];
+
+            id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+            [be copyFromTexture:lossless_out toTexture:readback_out];
+            [be endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-            float c[4] = {0};
-            read_rgba32f_center(dst_t, c);
+            uint16_t hpx[4] = {0};
+            [readback_out getBytes:hpx bytesPerRow:8 fromRegion:MTLRegionMake2D(DW / 2, DH / 2, 1, 1) mipmapLevel:0];
+            float c[4] = { f16_bits_to_f32(hpx[0]), f16_bits_to_f32(hpx[1]), f16_bits_to_f32(hpx[2]), f16_bits_to_f32(hpx[3]) };
             if (fabsf(c[0] - 0.45f) > 0.01f || fabsf(c[1] - 0.55f) > 0.01f || fabsf(c[2] - 0.65f) > 0.01f) {
-                fprintf(stderr, "FAIL SMFG 1.3 warp -> (%.4f, %.4f, %.4f)\n", c[0], c[1], c[2]);
+                fprintf(stderr, "FAIL SMFG 1.3 fg_smfg_vs/fs render -> (%.4f, %.4f, %.4f)\n", c[0], c[1], c[2]);
                 return 31;
             }
-            printf("OK OpenFG UI Mask + SMFG 1.3 (compute & lossless render) -> (%.4f, %.4f, %.4f)\n", c[0], c[1], c[2]);
+            printf("OK OpenFG UI Mask + SMFG 1.3 (fg_smfg_vs/fs lossless render) -> (%.4f, %.4f, %.4f)\n", c[0], c[1], c[2]);
         }
 
-        // ---- 4. Track 2 NDVE: pack_artcnn_luma + unpack_artcnn_luma + ndve_sgsr1_scale ----
+        // ---- 4. Track 2 NDVE: pack_artcnn_luma + unpack_artcnn_luma + ndve_sgsr1_scale + ndve_copy_pass ----
         {
             id<MTLComputePipelineState> p_pk = make_pso(dev, lib_ndve, @"pack_artcnn_luma");
             id<MTLComputePipelineState> p_un = make_pso(dev, lib_ndve, @"unpack_artcnn_luma");
             id<MTLComputePipelineState> p_sg = make_pso(dev, lib_ndve, @"ndve_sgsr1_scale");
+            id<MTLComputePipelineState> p_cp = make_pso(dev, lib_ndve, @"ndve_copy_pass");
+
+            id<MTLTexture> rgba8_t   = make_tex(dev, MTLPixelFormatRGBA8Unorm, SW, SH, MTLTextureUsageShaderRead, NO);
+            id<MTLTexture> rgb10a2_t = make_tex(dev, MTLPixelFormatRGB10A2Unorm, SW, SH, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, NO);
+            uint8_t *px8 = (uint8_t *)malloc(SW * SH * 4);
+            for (uint32_t i = 0; i < SW * SH; i++) { px8[i*4+0] = 128; px8[i*4+1] = 128; px8[i*4+2] = 128; px8[i*4+3] = 255; }
+            [rgba8_t replaceRegion:MTLRegionMake2D(0, 0, SW, SH) mipmapLevel:0 withBytes:px8 bytesPerRow:SW * 4];
+            free(px8);
 
             id<MTLBuffer> ybuf = [dev newBufferWithLength:SW * SH * 2 options:MTLResourceStorageModeShared];
             id<MTLBuffer> yfull = [dev newBufferWithLength:DW * DH * 2 options:MTLResourceStorageModeShared];
@@ -481,16 +514,24 @@ int main(int argc, const char **argv) {
             [ce setTexture:dst_t atIndex:1];
             [ce setBytes:&np length:sizeof(np) atIndex:0];
             [ce dispatchThreads:MTLSizeMake(DW, DH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+
+            [ce setComputePipelineState:p_cp];
+            [ce setTexture:rgba8_t atIndex:0];
+            [ce setTexture:rgb10a2_t atIndex:1];
+            [ce dispatchThreads:MTLSizeMake(SW, SH, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
             [ce endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
             float c[4] = {0};
             read_rgba32f_center(dst_t, c);
-            if (fabsf(c[0] - 0.5f) > 0.02f) {
-                fprintf(stderr, "FAIL NDVE SGSR1 -> %.4f\n", c[0]);
+            uint32_t packed10 = 0;
+            [rgb10a2_t getBytes:&packed10 bytesPerRow:4 fromRegion:MTLRegionMake2D(SW / 2, SH / 2, 1, 1) mipmapLevel:0];
+            float r10 = (float)(packed10 & 0x3ffu) / 1023.0f;
+            if (fabsf(c[0] - 0.5f) > 0.02f || fabsf(r10 - 128.0f / 255.0f) > 0.02f) {
+                fprintf(stderr, "FAIL NDVE SGSR1/copy_pass -> %.4f / %.4f\n", c[0], r10);
                 return 40;
             }
-            printf("OK NDVE pack/unpack_artcnn_luma + ndve_sgsr1_scale -> (%.4f, %.4f, %.4f)\n", c[0], c[1], c[2]);
+            printf("OK NDVE pack/unpack_artcnn_luma + ndve_sgsr1_scale + ndve_copy_pass -> (%.4f, %.4f, %.4f) r10=%.4f\n", c[0], c[1], c[2], r10);
         }
 
         printf("W69_GPU_HARNESS PASS\n");
@@ -583,6 +624,8 @@ class TestW69StaticContracts(unittest.TestCase):
 
         tpl = (NVN_DIR / "nvn_artcnn_ane_tpl.h").read_text(encoding="utf-8")
         self.assertIn("ARTCNN_ANE_TPL_HASH", tpl)
+        self.assertNotIn("debug_handle_mapping.json", tpl)
+        self.assertNotIn("fg_smfg_warp", (MSL_DIR / "framegen.metal").read_text(encoding="utf-8"))
 
     def test_empirical_guardrails_and_line128(self) -> None:
         fg_inc = (NVN_DIR / "nvn_framegen.inc").read_text(encoding="utf-8")
@@ -590,7 +633,11 @@ class TestW69StaticContracts(unittest.TestCase):
         self.assertNotIn("NIS_6x6", (MSL_DIR / "present.metal").read_text(encoding="utf-8"))
 
         beam_swift = (BEAM_IOS_DIR / "BeamStreamClient.swift").read_text(encoding="utf-8")
-        self.assertIn("spatialScaleFactor: 1", beam_swift)
+        self.assertTrue(
+            "numberOfInterpolatedFrames: 1" in beam_swift or "spatialScaleFactor: 1" in beam_swift,
+            "BeamStreamClient.swift must keep pure temporal FI (spatialScaleFactor=1)",
+        )
+        self.assertNotIn("spatialScaleFactor: 2", beam_swift)
         self.assertIn("<= 720", beam_swift)
 
         ray_pfx = (RAY_DESKTOP_DIR / "gpu_postfx.rs").read_text(encoding="utf-8")
@@ -681,6 +728,31 @@ class TestW69DarwinNative(unittest.TestCase):
                 sys.stdout.flush()
             self.assertEqual(res.returncode, 0, f"w69_ane failed:\n{res.stdout}\n{res.stderr}")
             self.assertTrue("W69_ANE_ARTCNN PASS" in res.stdout or "ANE unavailable" in res.stdout)
+
+    def test_nvn_mtl_clang_syntax_check(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="w69_syn_") as td:
+            tdir = Path(td)
+            gp_h = tdir / "game_profile.h"
+            gp = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "dm" / "games" / "game.py"), "header", "010015100B514000", str(gp_h)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(gp.returncode, 0, f"game.py header failed:\n{gp.stderr}")
+            cc = subprocess.run(
+                [
+                    "xcrun", "-sdk", "macosx", "clang", "-fsyntax-only",
+                    "-fobjc-arc", "-mmacosx-version-min=27.2", "-O1",
+                    f"-I{tdir}",
+                    f"-I{NVN_DIR}",
+                    f"-I{NVN_DIR / 'include'}",
+                    f"-I{REPO_ROOT / 'dm' / 'host'}",
+                    str(NVN_DIR / "nvn_mtl.m"),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(cc.returncode, 0, f"nvn_mtl.m macOS syntax check failed:\n{cc.stderr}")
 
 
 if __name__ == "__main__":

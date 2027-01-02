@@ -1072,8 +1072,15 @@ mod apple_sec {
             }
             let _opts_guard = CfOwned(opts);
 
+            // Serialize SecPKCS12Import across threads: Apple's Security.framework keychain
+            // backend can return OSStatus -26276 under concurrent imports in the same process.
+            static PKCS12_IMPORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _import_guard = PKCS12_IMPORT_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut items: CFArrayRef = ptr::null();
             let status = unsafe { SecPKCS12Import(cf_p12, opts, &mut items) };
+            drop(_import_guard);
             let items_guard = CfOwned(items);
             if status == -25293 || status == -25264 {
                 bail!("Incorrect .p12 certificate password.");
@@ -2963,6 +2970,9 @@ pub fn apply_nxcspat2_to_framework(
 }
 
 #[cfg(test)]
+pub(crate) static TEST_PKCS12_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::cartridge_macho::{emit_cartridge_dylib, CartridgeSpec};
@@ -3156,6 +3166,9 @@ mod tests {
             String::from_utf8_lossy(&st2.stderr)
         );
 
+        let _p12_guard = super::TEST_PKCS12_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let p12_bytes = fs::read(&p12_path).unwrap();
         sign_macho_in_place(&dylib, Some(&p12_bytes), pw, None, "com.nx18.p12test")
             .expect("p12 CMS sign failed");
@@ -3345,6 +3358,9 @@ mod tests {
             String::from_utf8_lossy(&st2.stderr)
         );
 
+        let _p12_guard = super::TEST_PKCS12_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let p12_bytes = fs::read(&p12_path).unwrap();
         sign_macho_in_place(&dylib, Some(&p12_bytes), pw, None, "com.nx18.ectest")
             .expect("EC p12 CMS sign failed");
@@ -3568,6 +3584,9 @@ mod tests {
             String::from_utf8_lossy(&st2.stderr)
         );
 
+        let _p12_guard = super::TEST_PKCS12_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let p12_bytes = fs::read(&p12_path).unwrap();
         let out_json = dir.join("identity.json");
 
@@ -3692,6 +3711,9 @@ mod tests {
             .status()
             .unwrap()
             .success());
+        let _p12_guard = super::TEST_PKCS12_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let p12_bytes = fs::read(&p12_path).unwrap();
 
         // 1. Sign fw_src and encode NXCSPAT2 delta

@@ -109,6 +109,17 @@ public final class NX18MiiStore {
     public var statusNote: String?
 
     @ObservationIgnored private var ledger = NX18MiiDatabaseLedger()
+    @ObservationIgnored private var isPurgedForGameplay = false
+    @ObservationIgnored private var isModelICloudSyncInFlight = false
+
+    private var customAssetStore: NX18MiiCustomAssetStore {
+        let sharedStore = NX18MiiCustomAssetStore.shared
+        if miisRoot.standardizedFileURL == sharedStore.miisRoot.standardizedFileURL &&
+            allowsImplicitICloudSync == sharedStore.allowsImplicitICloudSync {
+            return sharedStore
+        }
+        return NX18MiiCustomAssetStore(miisRoot: miisRoot, allowsImplicitICloudSync: allowsImplicitICloudSync)
+    }
 
     public var databaseJSONURL: URL { miisRoot.appendingPathComponent("database.json") }
     public var charInfoDBURL: URL { miisRoot.appendingPathComponent("charinfo.db") }
@@ -140,9 +151,18 @@ public final class NX18MiiStore {
     public func purgeMemoryForGameplay() {
         statusNote = nil
         ledger = NX18MiiDatabaseLedger()
+        isPurgedForGameplay = true
+        NX18MiiModel3D.invalidateCachedDefaultModel()
+        NX18MiiPortraitCache.invalidateAll()
+    }
+
+    private func ensureLoadedIfPurged() {
+        guard isPurgedForGameplay else { return }
+        reload()
     }
 
     public func reload() {
+        isPurgedForGameplay = false
         let fm = FileManager.default
         if let data = try? Data(contentsOf: databaseJSONURL),
            let decoded = try? JSONDecoder().decode(NX18MiiDatabaseLedger.self, from: data) {
@@ -186,11 +206,13 @@ public final class NX18MiiStore {
     }
 
     public func currentLedger() -> NX18MiiDatabaseLedger {
-        ledger
+        ensureLoadedIfPurged()
+        return ledger
     }
 
     @discardableResult
     public func upsert(_ rawMii: NX18MiiCharInfo, makePrimary: Bool = false) throws -> NX18MiiCharInfo {
+        ensureLoadedIfPurged()
         let mii = rawMii.sanitized()
         let cid = mii.createIDHex
         let activeCount = ledger.entries.filter { !$0.isDeleted }.count
@@ -223,6 +245,7 @@ public final class NX18MiiStore {
     }
 
     public func delete(createIDHex: String) {
+        ensureLoadedIfPurged()
         let now = Date().timeIntervalSince1970
         if let i = ledger.entries.firstIndex(where: { $0.createID == createIDHex }) {
             ledger.entries[i].isDeleted = true
@@ -234,12 +257,12 @@ public final class NX18MiiStore {
         }
         rebuildPublishedState()
         persistLocal()
-        NX18MiiCustomAssetStore(miisRoot: miisRoot, allowsImplicitICloudSync: allowsImplicitICloudSync)
-            .removeAllAssets(for: createIDHex)
+        customAssetStore.removeAllAssets(for: createIDHex)
         pushToICloudInBackground()
     }
 
     public func setPrimary(createIDHex: String) {
+        ensureLoadedIfPurged()
         guard ledger.entries.contains(where: { $0.createID == createIDHex && !$0.isDeleted }) else { return }
         ledger.primaryCreateID = createIDHex
         ledger.primaryUpdatedAt = Date().timeIntervalSince1970
@@ -250,6 +273,7 @@ public final class NX18MiiStore {
 
     @discardableResult
     public func mergeRemoteLedger(_ remote: NX18MiiDatabaseLedger) -> Bool {
+        ensureLoadedIfPurged()
         var changed = false
         if sanitizesLeakedTestFixtures && stripLeakedUnitTestFixturesFromLedger() {
             changed = true
@@ -397,28 +421,14 @@ public final class NX18MiiStore {
     private func writeCharInfoDB() {
         let fm = FileManager.default
         try? fm.createDirectory(at: miisRoot, withIntermediateDirectories: true)
-        var out = Data("NXM1".utf8)
-        let primaryIdx: UInt32
-        if let pid = primaryCreateID, let idx = miis.firstIndex(where: { $0.createIDHex == pid }) {
-            primaryIdx = UInt32(idx)
-        } else {
-            primaryIdx = 0
-        }
-        for word: UInt32 in [1, UInt32(miis.count), primaryIdx] {
-            var le = word.littleEndian
-            out.append(Data(bytes: &le, count: 4))
-        }
-        for m in miis {
-            out.append(m.toCharInfoData())
-        }
-        try? out.write(to: charInfoDBURL, options: .atomic)
+        try? buildCharInfoDBData().write(to: charInfoDBURL, options: .atomic)
     }
 
     // MARK: - iCloud NX 18 Folder Sync
 
     public func syncWithICloudFolder(_ explicitFolder: URL? = nil) async {
+        ensureLoadedIfPurged()
         guard let folder = explicitFolder ?? (allowsImplicitICloudSync ? NX18Profile.folderURL() : nil) else { return }
-        let localLedger = self.ledger
         let localModel = self.modelRoot
         let hasLocalModel = self.hasMiiModelAssets
 
@@ -454,20 +464,19 @@ public final class NX18MiiStore {
         let charDBData = (try? Data(contentsOf: charInfoDBURL)) ?? buildCharInfoDBData()
 
         await Task.detached(priority: .utility) {
-            let fm = FileManager.default
-            let remoteMiisDir = folder.appendingPathComponent("Miis", isDirectory: true)
-            let coord = NSFileCoordinator()
-            var err: NSError?
-            coord.coordinate(writingItemAt: remoteMiisDir, options: .forMerging, error: &err) { dir in
-                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-                if let data = try? JSONEncoder().encode(merged) {
-                    try? data.write(to: dir.appendingPathComponent("database.json"), options: .atomic)
-                }
-                try? charDBData.write(to: dir.appendingPathComponent("charinfo.db"), options: .atomic)
-            }
+            Self.writeLedgerAndCharInfoDBToICloud(folder: folder, ledger: merged, charDBData: charDBData)
         }.value
 
-        Task.detached(priority: .utility) {
+        await syncCustomAssets(folder: folder)
+
+        guard !isModelICloudSyncInFlight else { return }
+        isModelICloudSyncInFlight = true
+        Task.detached(priority: .utility) { [weak self] in
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.isModelICloudSyncInFlight = false
+                }
+            }
             let fm = FileManager.default
             let coord = NSFileCoordinator()
             // Asynchronous MiiModel sync (never blocks UI or launch)
@@ -488,23 +497,55 @@ public final class NX18MiiStore {
                     }
                 }
             } else if Self.validateMiiModelDirectory(remoteModelDir) {
+                let parentDir = localModel.deletingLastPathComponent()
+                try? fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+                let stage = parentDir.appendingPathComponent(".nx18-miimodel-stage-\(UUID().uuidString)", isDirectory: true)
+                defer { try? fm.removeItem(at: stage) }
+
                 var rErr: NSError?
                 coord.coordinate(readingItemAt: remoteModelDir, options: [], error: &rErr) { srcDir in
-                    try? fm.createDirectory(at: localModel, withIntermediateDirectories: true)
+                    try? fm.createDirectory(at: stage, withIntermediateDirectories: true)
                     for name in NX18MiiPaths.allModelFiles {
                         let s = srcDir.appendingPathComponent(name)
-                        let d = localModel.appendingPathComponent(name)
+                        let d = stage.appendingPathComponent(name)
                         if fm.fileExists(atPath: s.path) {
                             try? fm.removeItem(at: d)
                             try? fm.copyItem(at: s, to: d)
                         }
                     }
                 }
-                await MainActor.run { [weak self] in
-                    self?.refreshMiiModelStatus()
+                guard Self.validateMiiModelDirectory(stage) else { return }
+                var swapped = false
+                if fm.fileExists(atPath: localModel.path) {
+                    if (try? fm.replaceItemAt(localModel, withItemAt: stage, backupItemName: nil, options: .usingNewMetadataOnly)) != nil {
+                        swapped = true
+                    } else {
+                        try? fm.removeItem(at: localModel)
+                        swapped = (try? fm.moveItem(at: stage, to: localModel)) != nil
+                    }
+                } else {
+                    swapped = (try? fm.moveItem(at: stage, to: localModel)) != nil
+                }
+                if swapped {
+                    await MainActor.run { [weak self] in
+                        NX18MiiModel3D.invalidateCachedDefaultModel()
+                        NX18MiiPortraitCache.invalidateAll()
+                        self?.refreshMiiModelStatus()
+                    }
                 }
             }
-            _ = localLedger
+        }
+    }
+
+    public func syncCustomAssets(folder: URL) async {
+        ensureLoadedIfPurged()
+        let assetStore = self.customAssetStore
+        let tombstonedIDs = Set(ledger.entries.filter(\.isDeleted).map(\.createID))
+        let pulledAny = await Task.detached(priority: .utility) {
+            assetStore.syncAllAssets(withICloudFolder: folder, tombstonedIDs: tombstonedIDs)
+        }.value
+        if pulledAny {
+            NX18MiiPortraitCache.invalidateAll()
         }
     }
 
@@ -526,22 +567,30 @@ public final class NX18MiiStore {
         return out
     }
 
+    private nonisolated static func writeLedgerAndCharInfoDBToICloud(
+        folder: URL,
+        ledger: NX18MiiDatabaseLedger,
+        charDBData: Data
+    ) {
+        let fm = FileManager.default
+        let remoteMiisDir = folder.appendingPathComponent("Miis", isDirectory: true)
+        let coord = NSFileCoordinator()
+        var err: NSError?
+        coord.coordinate(writingItemAt: remoteMiisDir, options: .forMerging, error: &err) { dir in
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            if let data = try? JSONEncoder().encode(ledger) {
+                try? data.write(to: dir.appendingPathComponent("database.json"), options: .atomic)
+            }
+            try? charDBData.write(to: dir.appendingPathComponent("charinfo.db"), options: .atomic)
+        }
+    }
+
     private func pushToICloudInBackground() {
         guard allowsImplicitICloudSync, let folder = NX18Profile.folderURL() else { return }
         let merged = self.ledger
         let charDBData = (try? Data(contentsOf: charInfoDBURL)) ?? buildCharInfoDBData()
         Task.detached(priority: .utility) {
-            let fm = FileManager.default
-            let remoteMiisDir = folder.appendingPathComponent("Miis", isDirectory: true)
-            let coord = NSFileCoordinator()
-            var err: NSError?
-            coord.coordinate(writingItemAt: remoteMiisDir, options: .forMerging, error: &err) { dir in
-                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-                if let data = try? JSONEncoder().encode(merged) {
-                    try? data.write(to: dir.appendingPathComponent("database.json"), options: .atomic)
-                }
-                try? charDBData.write(to: dir.appendingPathComponent("charinfo.db"), options: .atomic)
-            }
+            Self.writeLedgerAndCharInfoDBToICloud(folder: folder, ledger: merged, charDBData: charDBData)
         }
     }
 
@@ -665,6 +714,8 @@ public final class NX18MiiStore {
             try? fm.removeItem(at: dst)
             try fm.copyItem(at: stage.appendingPathComponent(name), to: dst)
         }
+        NX18MiiModel3D.invalidateCachedDefaultModel()
+        NX18MiiPortraitCache.invalidateAll()
         refreshMiiModelStatus()
         statusNote = "3D MiiModel assets installed."
         Task { await syncWithICloudFolder() }
@@ -732,11 +783,11 @@ public final class NX18MiiStore {
             proc.arguments = args
             let errPipe = Pipe()
             proc.standardError = errPipe
-            proc.standardOutput = Pipe()
+            proc.standardOutput = FileHandle.nullDevice
             try proc.run()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
             if proc.terminationStatus != 0 {
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
                 let msg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 throw NX18MiiError.extractionFailed(msg.isEmpty ? "nx18-fast failed (exit \(proc.terminationStatus))." : msg)
             }
@@ -747,6 +798,8 @@ public final class NX18MiiStore {
             }
         }.value
 
+        NX18MiiModel3D.invalidateCachedDefaultModel()
+        NX18MiiPortraitCache.invalidateAll()
         refreshMiiModelStatus()
         statusNote = "3D MiiModel assets imported and verified."
         await syncWithICloudFolder()

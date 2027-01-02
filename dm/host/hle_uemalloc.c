@@ -34,6 +34,12 @@
 #include <time.h>
 #include "dm_line.h"   // DM_LINE (g_fast, g_ue_trim_gen, g_ue_trim_ns)
 #ifdef DM_RPMALLOC
+#include <errno.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #include "rpmalloc.h"
 #endif
 #define dm_uemalloc_trim dm_uemalloc_trim_weak_decl_
@@ -126,24 +132,146 @@ DM_LINE(int, g_fast);   // set by zone_ready before guest code runs
 #ifdef DM_RPMALLOC
 // Hybrid rpmalloc v1.4.5 fast-path (DM_UE_RPMALLOC, on by default when g_fast is active; =0 disables):
 // - Small/medium allocations (n <= 28 KiB, alignment <= 4 KiB) come from rpmalloc's 64 KiB spans (128 B span header => (ptr & 0xFFFF) != 0 ALWAYS).
-// - Large or > 4 KiB aligned allocations come from g_zone with >= 64 KiB alignment ((ptr & 0xFFFF) == 0 ALWAYS), preserving Wwise span masking & malloc_size() shrink.
-// Ownership is therefore a 1-instruction bit test on the pointer with zero metadata overhead.
-enum { UE_RP_MAX = 28672, UE_RP_MAX_ALIGN = 4096 };
+// - Large or > 4 KiB aligned allocations come from g_zone without forced 64 KiB padding below 64 KiB.
+// - Ownership is tracked via custom memory_map/memory_unmap callbacks in a lock-free 2-level 64 KiB span bitmap
+//   (48-bit VA => 32-bit span index = 16-bit dir x 16-bit 8 KiB leaf), so foreign/libc/stack/BSS pointers never dereference span headers.
+enum {
+    UE_RP_MAX = 28672,
+    UE_RP_MAX_ALIGN = 4096,
+    RP_SPAN_SIZE = 65536u,
+    RP_SPAN_SHIFT = 16u,
+    RP_DIR_LEN = 65536u,
+    RP_LEAF_WORDS = 1024u,
+};
 DM_LINE(int, g_rp_on);
 #define g_rp_on (g_rp_on_line_.g_rp_on)
 static _Atomic int g_rp_inited;
+static _Atomic uint32_t g_rp_flush_gen;
+static _Atomic(_Atomic uint64_t *) g_rp_span_dir[RP_DIR_LEN];
+static size_t g_rp_page_size;
 static _Thread_local int t_rp_inited;
+static _Thread_local uint32_t t_rp_flush_gen;
+
+static int rp_span_mark_range(uintptr_t base, size_t size, int set) {
+    if (size < RP_SPAN_SIZE) return 1;
+    uintptr_t start = base >> RP_SPAN_SHIFT;
+    size_t count = size >> RP_SPAN_SHIFT;
+    for (size_t i = 0; i < count; i++) {
+        uintptr_t span = start + i;
+        if (span >= ((uintptr_t)1u << 32)) continue;
+        size_t d1 = (size_t)(span >> 16);
+        size_t word_idx = (size_t)((span >> 6) & (RP_LEAF_WORDS - 1u));
+        uint64_t bit = (uint64_t)1u << (span & 63u);
+        _Atomic uint64_t *leaf = atomic_load_explicit(&g_rp_span_dir[d1], memory_order_acquire);
+        if (!leaf) {
+            if (!set) continue;
+            _Atomic uint64_t *fresh = calloc(RP_LEAF_WORDS, sizeof(*fresh));
+            if (!fresh) {
+                if (i > 0) rp_span_mark_range(base, i << RP_SPAN_SHIFT, 0);
+                return 0;
+            }
+            _Atomic uint64_t *expected = NULL;
+            if (!atomic_compare_exchange_strong_explicit(&g_rp_span_dir[d1], &expected, fresh,
+                                                         memory_order_release, memory_order_acquire)) {
+                free(fresh);
+                leaf = expected;
+            } else {
+                leaf = fresh;
+            }
+        }
+        if (set) atomic_fetch_or_explicit(&leaf[word_idx], bit, memory_order_release);
+        else     atomic_fetch_and_explicit(&leaf[word_idx], ~bit, memory_order_release);
+    }
+    return 1;
+}
+
+static void *rp_mem_map(size_t size, size_t *offset) {
+    size_t gran = g_rp_page_size;
+    size_t padding = (size >= RP_SPAN_SIZE && RP_SPAN_SIZE > gran) ? RP_SPAN_SIZE : 0;
+    int flags = MAP_PRIVATE | MAP_ANON;
+#if defined(__APPLE__) && !TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+    int fd = (int)VM_MAKE_TAG(240U);
+#else
+    int fd = -1;
+#endif
+    void *raw = mmap(NULL, size + padding, PROT_READ | PROT_WRITE, flags, fd, 0);
+    if (raw == MAP_FAILED || !raw) return NULL;
+    void *ptr = raw;
+    if (padding) {
+        size_t final_padding = padding - ((uintptr_t)raw & (RP_SPAN_SIZE - 1u));
+        ptr = (void *)((uintptr_t)raw + final_padding);
+        *offset = final_padding >> 3;
+    } else {
+        *offset = 0;
+    }
+    if (size >= RP_SPAN_SIZE) {
+        if (!rp_span_mark_range((uintptr_t)ptr, size, 1)) {
+            munmap(raw, size + padding);
+            return NULL;
+        }
+    }
+    return ptr;
+}
+
+static void rp_mem_unmap(void *address, size_t size, size_t offset, size_t release) {
+    if (release) {
+        if (release >= RP_SPAN_SIZE) rp_span_mark_range((uintptr_t)address, release, 0);
+        size_t gran = g_rp_page_size;
+        if (offset) {
+            address = (void *)((uintptr_t)address - (offset << 3));
+            if (release >= RP_SPAN_SIZE && RP_SPAN_SIZE > gran) release += RP_SPAN_SIZE;
+        }
+        munmap(address, release);
+    } else {
+#if defined(MADV_FREE_REUSABLE)
+        int ret;
+        while ((ret = madvise(address, size, MADV_FREE_REUSABLE)) == -1 && errno == EAGAIN) errno = 0;
+#else
+        madvise(address, size, MADV_DONTNEED);
+#endif
+    }
+}
+
 static void rp_global_init(void) {
-    if (rpmalloc_initialize() == 0) atomic_store_explicit(&g_rp_inited, 1, memory_order_release);
+    long ps = sysconf(_SC_PAGESIZE);
+    g_rp_page_size = ps > 0 ? (size_t)ps : 16384u;
+    rpmalloc_config_t cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.memory_map = rp_mem_map;
+    cfg.memory_unmap = rp_mem_unmap;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    cfg.span_map_count = 16;   // 1 MiB virtual chunks on iOS (vs 4 MiB default)
+#endif
+    if (rpmalloc_initialize_config(&cfg) == 0) atomic_store_explicit(&g_rp_inited, 1, memory_order_release);
 }
 static inline void rp_thread_ensure(void) {
     if (__builtin_expect(!t_rp_inited, 0)) {
         rpmalloc_thread_initialize();
+        t_rp_flush_gen = atomic_load_explicit(&g_rp_flush_gen, memory_order_acquire);
         t_rp_inited = 1;
     }
 }
+static void rp_tls_maybe_flush(void) {
+    if (!g_rp_on) return;
+    uint32_t fg = atomic_load_explicit(&g_rp_flush_gen, memory_order_acquire);
+    if (t_rp_flush_gen != fg) {
+        t_rp_flush_gen = fg;
+        if (t_rp_inited) {
+            rpmalloc_thread_finalize(1);
+            t_rp_inited = 0;
+        }
+    }
+}
 static inline int is_rp_ptr(const void *p) {
-    return g_rp_on && (((uintptr_t)p & 0xFFFFu) != 0);
+    if (!g_rp_on || !p) return 0;
+    uintptr_t addr = (uintptr_t)p;
+    if ((addr & (RP_SPAN_SIZE - 1u)) == 0) return 0;
+    uintptr_t span = addr >> RP_SPAN_SHIFT;
+    if (__builtin_expect(span >= ((uintptr_t)1u << 32), 0)) return 0;
+    _Atomic uint64_t *leaf = atomic_load_explicit(&g_rp_span_dir[span >> 16], memory_order_acquire);
+    if (__builtin_expect(!leaf, 0)) return 0;
+    uint64_t word = atomic_load_explicit(&leaf[(span >> 6) & (RP_LEAF_WORDS - 1u)], memory_order_acquire);
+    return (int)((word >> (span & 63u)) & 1u);
 }
 #endif
 DM_LINE(_Atomic uint32_t, g_ue_trim_gen);
@@ -160,7 +288,9 @@ static size_t sz(const void *p) {
 }
 static inline void free_block(malloc_zone_t *z, void *p) {
 #ifdef DM_RPMALLOC
-    if (is_rp_ptr(p)) { rp_thread_ensure(); rpfree(p); return; }
+    // rpfree() handles foreign-thread frees lock-free via span->free_list_deferred without a caller heap_t;
+    // never call rp_thread_ensure() here so governor/GCD threads trimming UE rings do not leak a heap_t.
+    if (is_rp_ptr(p)) { rpfree(p); return; }
 #endif
     if (z) malloc_zone_free(z, p);
 }
@@ -307,8 +437,11 @@ static void *alloc(size_t n, uint32_t a) {
     if (g_fast) {
         ue_tls_t *s = ue_tls();
         if (__builtin_expect(s->zone != g_zone, 0)) { os_unfair_lock_lock(&s->lock); s->zone = g_zone; os_unfair_lock_unlock(&s->lock); }
-        uint32_t tg = atomic_load_explicit(&g_ue_trim_gen, memory_order_relaxed);
+        uint32_t tg = atomic_load_explicit(&g_ue_trim_gen, memory_order_acquire);
         if (__builtin_expect(atomic_load_explicit(&s->trim_gen, memory_order_relaxed) != tg, 0)) ue_tls_trim_large(s, tg);
+#ifdef DM_RPMALLOC
+        if (__builtin_expect(t_rp_inited && t_rp_flush_gen != atomic_load_explicit(&g_rp_flush_gen, memory_order_relaxed), 0)) rp_tls_maybe_flush();
+#endif
     }
     size_t alignment = align_of(n, a);
 #ifdef DM_RPMALLOC
@@ -324,7 +457,6 @@ static void *alloc(size_t n, uint32_t a) {
             rpfree(p);
         }
     }
-    if (g_rp_on && alignment < 0x10000) alignment = 0x10000;
 #endif
     void *p = alignment == 16 ? malloc_zone_malloc(g_zone, n ? n : 1) : malloc_zone_memalign(g_zone, alignment, n ? n : 1);
     if (p) count((int64_t)(g_fast ? g_zone->size(g_zone, p) : malloc_size(p)));
@@ -345,8 +477,11 @@ static void release_n(void *p, size_t n) {   // n: p's size (sz)
     if (g_fast) {
         ue_tls_t *s = ue_tls();
         if (__builtin_expect(s->zone != g_zone, 0)) { os_unfair_lock_lock(&s->lock); s->zone = g_zone; os_unfair_lock_unlock(&s->lock); }
-        uint32_t tg = atomic_load_explicit(&g_ue_trim_gen, memory_order_relaxed);
+        uint32_t tg = atomic_load_explicit(&g_ue_trim_gen, memory_order_acquire);
         if (__builtin_expect(atomic_load_explicit(&s->trim_gen, memory_order_relaxed) != tg, 0)) ue_tls_trim_large(s, tg);
+#ifdef DM_RPMALLOC
+        if (__builtin_expect(t_rp_inited && t_rp_flush_gen != atomic_load_explicit(&g_rp_flush_gen, memory_order_relaxed), 0)) rp_tls_maybe_flush();
+#endif
         if (n <= LATE_MAX) {
             unsigned c = freed_class(n);
             unsigned i = k_freed_ring[c].off + (s->next[c]++ & k_freed_ring[c].mask);
@@ -378,7 +513,13 @@ void dm_uemalloc_trim(int level);
 void dm_uemalloc_trim(int level) {
     if (!g_zone || level <= 0) return;
     atomic_store_explicit(&g_ue_trim_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), memory_order_relaxed);
-    uint32_t gen = atomic_fetch_add_explicit(&g_ue_trim_gen, 1u, memory_order_relaxed) + 1u;
+#ifdef DM_RPMALLOC
+    uint32_t rp_fg = 0;
+    if (g_rp_on && level >= 2) {
+        rp_fg = atomic_fetch_add_explicit(&g_rp_flush_gen, 1u, memory_order_acq_rel) + 1u;
+    }
+#endif
+    uint32_t gen = atomic_fetch_add_explicit(&g_ue_trim_gen, 1u, memory_order_release) + 1u;
     if (g_fast) {
         // Immediately drain large quarantined classes c = 6..11 (>= 1 KiB) across all registered live threads matching g_zone
         // BEFORE malloc_zone_pressure_relief, while leaving small classes c = 0..5 (<= 512 B) strictly untouched (SMT V safety).
@@ -412,7 +553,11 @@ void dm_uemalloc_trim(int level) {
     }
     malloc_zone_pressure_relief(g_zone, 0);
 #ifdef DM_RPMALLOC
-    if (g_rp_on && t_rp_inited) rpmalloc_thread_collect();
+    if (g_rp_on && level >= 2 && t_rp_inited) {
+        t_rp_flush_gen = rp_fg;
+        rpmalloc_thread_finalize(1);
+        t_rp_inited = 0;
+    }
 #endif
 }
 static void late_flush(void) {   // tests: give every held block to the zone (with the switch, the calling thread's)
@@ -437,16 +582,6 @@ static void *realloc_aligned(void *p, size_t n, uint32_t a) {
         if (g_fast) release_n(p, have); else release(p);
         return r;
     }
-#ifdef DM_RPMALLOC
-    // When hybrid rpmalloc is active, never shrink a g_zone block below 64 KiB in place (it could lose its 64 KiB alignment invariant);
-    // move it cleanly into alloc(n, a) and release the old g_zone block.
-    if (g_rp_on && n < 0x10000) {
-        void *r = alloc(n, a); if (!r) return NULL;
-        memcpy(r, p, have < n ? have : n);
-        release_n(p, have);
-        return r;
-    }
-#endif
     // The zone's realloc first: it grows in place and gives back what a shrink leaves, and an in-place block keeps its boundary. Only a block it leaves off the boundary is copied
     size_t old = g_fast ? have : malloc_size(p), alignment = align_of(n, a);
     void *q = malloc_zone_realloc(g_zone, p, n); if (!q) return NULL;

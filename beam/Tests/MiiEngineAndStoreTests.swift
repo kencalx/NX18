@@ -1,5 +1,8 @@
+import CoreGraphics
 import Foundation
+import ImageIO
 import Testing
+import UniformTypeIdentifiers
 @testable import NX_18_Beam
 
 @Suite("NX 18 Mii Engine, Codecs & Store")
@@ -409,5 +412,142 @@ struct MiiEngineAndStoreTests {
         #expect(emptyDB.count == 16)
         let emptyCount = emptyDB.subdata(in: 8..<12).withUnsafeBytes { $0.load(as: UInt32.self) }
         #expect(emptyCount == 0)
+    }
+
+    @MainActor
+    @Test func purgeMemoryForGameplayGuardsAllMutatorsAgainstEmptyOverwrite() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: "nx18-mii-purge-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let miisDir = root.appending(path: "Miis", directoryHint: .isDirectory)
+        let modelDir = root.appending(path: "Model", directoryHint: .isDirectory)
+        let cloudDir = root.appending(path: "Cloud", directoryHint: .isDirectory)
+        defer { try? fm.removeItem(at: root) }
+
+        let store = NX18MiiStore(
+            miisRoot: miisDir,
+            modelRoot: modelDir,
+            allowsImplicitICloudSync: false,
+            sanitizesLeakedTestFixtures: false
+        )
+        let m1 = try store.upsert(NX18MiiCharInfo.random(gender: 0, seed: 0xAA01, nickname: "Alpha"), makePrimary: true)
+        let m2 = try store.upsert(NX18MiiCharInfo.random(gender: 1, seed: 0xAA02, nickname: "Beta"))
+        #expect(store.miis.count == 2)
+
+        // 1. Purge then upsert -> must reload existing 2 Miis first, yielding 3 Miis on disk
+        store.purgeMemoryForGameplay()
+        let m3 = try store.upsert(NX18MiiCharInfo.random(gender: 0, seed: 0xAA03, nickname: "Gamma"))
+        #expect(store.miis.count == 3)
+        #expect(store.miis.contains(where: { $0.createIDHex == m1.createIDHex }))
+        #expect(store.miis.contains(where: { $0.createIDHex == m2.createIDHex }))
+        #expect(store.miis.contains(where: { $0.createIDHex == m3.createIDHex }))
+
+        // 2. Purge then setPrimary -> must reload and preserve all 3 Miis
+        store.purgeMemoryForGameplay()
+        store.setPrimary(createIDHex: m2.createIDHex)
+        #expect(store.miis.count == 3)
+        #expect(store.primaryCreateID == m2.createIDHex)
+
+        // 3. Purge then delete -> must reload, keeping m1 & m2 while tombstoning m3
+        store.purgeMemoryForGameplay()
+        store.delete(createIDHex: m3.createIDHex)
+        #expect(store.miis.count == 2)
+        #expect(store.miis.contains(where: { $0.createIDHex == m1.createIDHex }))
+        #expect(store.miis.contains(where: { $0.createIDHex == m2.createIDHex }))
+
+        // 4. Purge then mergeRemoteLedger -> must reload and merge without losing m1 & m2
+        store.purgeMemoryForGameplay()
+        let m4 = NX18MiiCharInfo.random(gender: 1, seed: 0xAA04, nickname: "Delta")
+        let remoteLedger = NX18MiiDatabaseLedger(
+            version: 1,
+            primaryCreateID: m4.createIDHex,
+            primaryUpdatedAt: Date().timeIntervalSince1970 + 10,
+            entries: [
+                NX18MiiRecord(
+                    createID: m4.createIDHex,
+                    charInfoBase64: m4.toCharInfoData().base64EncodedString(),
+                    updatedAt: Date().timeIntervalSince1970 + 10,
+                    isDeleted: false
+                ),
+            ]
+        )
+        #expect(store.mergeRemoteLedger(remoteLedger))
+        #expect(store.miis.count == 3)
+
+        // 5. Purge then syncWithICloudFolder -> must reload and push all 3 active Miis, never an empty ledger
+        store.purgeMemoryForGameplay()
+        await store.syncWithICloudFolder(cloudDir)
+        let syncedLedger = try JSONDecoder().decode(
+            NX18MiiDatabaseLedger.self,
+            from: try Data(contentsOf: cloudDir.appending(path: "Miis/database.json"))
+        )
+        let activeSynced = syncedLedger.entries.filter { !$0.isDeleted }
+        #expect(activeSynced.count == 3)
+    }
+
+    @MainActor
+    @Test func iCloudSyncPullsAndMergesCustomAssetsSymmetricallyByTimestamp() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: "nx18-mii-icloud-assets-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let devAMiis = root.appending(path: "DevA/Miis", directoryHint: .isDirectory)
+        let devAModel = root.appending(path: "DevA/Model", directoryHint: .isDirectory)
+        let devBMiis = root.appending(path: "DevB/Miis", directoryHint: .isDirectory)
+        let devBModel = root.appending(path: "DevB/Model", directoryHint: .isDirectory)
+        let cloudDir = root.appending(path: "Cloud", directoryHint: .isDirectory)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let storeA = NX18MiiStore(miisRoot: devAMiis, modelRoot: devAModel, allowsImplicitICloudSync: false, sanitizesLeakedTestFixtures: false)
+        let assetsA = NX18MiiCustomAssetStore(miisRoot: devAMiis, allowsImplicitICloudSync: false)
+        let storeB = NX18MiiStore(miisRoot: devBMiis, modelRoot: devBModel, allowsImplicitICloudSync: false, sanitizesLeakedTestFixtures: false)
+        let assetsB = NX18MiiCustomAssetStore(miisRoot: devBMiis, allowsImplicitICloudSync: false)
+
+        // Device A creates a Mii with custom shirt color + texture and syncs to cloud
+        let mii = try storeA.upsert(NX18MiiCharInfo.random(gender: 0, seed: 0xCC77, nickname: "CloudMii"), makePrimary: true)
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = try #require(CGContext(
+            data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(CGColor(srgbRed: 0.2, green: 0.8, blue: 0.4, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+        let img = try #require(ctx.makeImage())
+        let pngURL = root.appending(path: "badge.png")
+        let dest = try #require(CGImageDestinationCreateWithURL(pngURL as CFURL, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, img, nil)
+        #expect(CGImageDestinationFinalize(dest))
+
+        var loadoutA = try assetsA.importTexture(from: pngURL, slot: .shirt, for: mii.createIDHex)
+        loadoutA.customShirtHex = "#112233"
+        try assetsA.saveLoadout(loadoutA, for: mii.createIDHex)
+
+        await storeA.syncWithICloudFolder(cloudDir)
+        let cloudAssetDir = cloudDir.appending(path: "Miis/CustomAssets/\(mii.createIDHex)", directoryHint: .isDirectory)
+        #expect(fm.fileExists(atPath: cloudAssetDir.appending(path: "manifest.json").path))
+        #expect(fm.fileExists(atPath: cloudAssetDir.appending(path: "shirt.png").path))
+
+        // Device B syncs from cloud and must pull both the Mii and its CustomAssets (manifest + texture)
+        await storeB.syncWithICloudFolder(cloudDir)
+        #expect(storeB.miis.count == 1)
+        let pulledB = assetsB.loadLoadout(for: mii.createIDHex)
+        #expect(pulledB.customShirtHex == "#112233")
+        #expect(pulledB.shirtTextureFilename == "shirt.png")
+        #expect(assetsB.loadCGImage(filename: "shirt.png", for: mii.createIDHex) != nil)
+
+        // Device B makes a newer update; Device A syncs and pulls the newer loadout
+        try await Task.sleep(for: .milliseconds(25))
+        var updatedB = pulledB
+        updatedB.customShirtHex = "#445566"
+        try assetsB.saveLoadout(updatedB, for: mii.createIDHex)
+        await storeB.syncWithICloudFolder(cloudDir)
+        await storeA.syncWithICloudFolder(cloudDir)
+        #expect(assetsA.loadLoadout(for: mii.createIDHex).customShirtHex == "#445566")
+
+        // Deleting the Mii on Device A removes its CustomAssets on cloud and on Device B after sync
+        storeA.delete(createIDHex: mii.createIDHex)
+        await storeA.syncWithICloudFolder(cloudDir)
+        await storeB.syncWithICloudFolder(cloudDir)
+        #expect(storeB.miis.isEmpty)
+        #expect(assetsB.loadLoadout(for: mii.createIDHex).isEmpty)
+        #expect(!fm.fileExists(atPath: cloudAssetDir.path))
     }
 }

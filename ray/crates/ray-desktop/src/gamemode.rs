@@ -23,7 +23,7 @@ impl GameModeGuard {
             );
             if dl.is_null() {
                 dl = libc::dlopen(
-                    c"libgamemodeauto.so.0".as_ptr(),
+                    c"libgamemode.so".as_ptr(),
                     libc::RTLD_NOW | libc::RTLD_LOCAL,
                 );
             }

@@ -1201,6 +1201,13 @@ impl RayApp {
                     let pfx_mode = RayPostFxMode::from_id(&settings.stream_post_fx);
                     let pfx_available = pfx_mode != RayPostFxMode::Off
                         && gpu_postfx.lock().map(|g| g.is_available()).unwrap_or(false);
+                    if !pfx_available {
+                        if let Ok(mut pfx) = gpu_postfx.lock() {
+                            if pfx.has_frame() {
+                                pfx.reset_stream();
+                            }
+                        }
+                    }
                     if let Some(decoded) = maybe_frame {
                         st.decode_ms = decoded.decode_us as f32 / 1000.0;
                         st.last_frame_size = Some(decoded.image.size);
@@ -1475,7 +1482,13 @@ impl RayApp {
                             1 => st.show_stats = !st.show_stats,
                             2 => {
                                 let cur_pfx = RayPostFxMode::from_id(&settings.stream_post_fx);
-                                settings.stream_post_fx = cur_pfx.next().id().to_string();
+                                let next_pfx = cur_pfx.next();
+                                settings.stream_post_fx = next_pfx.id().to_string();
+                                if (cur_pfx == RayPostFxMode::Off) != (next_pfx == RayPostFxMode::Off) {
+                                    if let Ok(mut pfx) = gpu_postfx.lock() {
+                                        pfx.reset_stream();
+                                    }
+                                }
                                 settings.save();
                             }
                             3 => st.touch_mode = !st.touch_mode,
@@ -1571,7 +1584,13 @@ impl RayApp {
                                                     theme::paint_focus_ring(ui.painter(), fx_resp.rect, 6);
                                                 }
                                                 if fx_resp.clicked() {
-                                                    settings.stream_post_fx = cur_pfx.next().id().to_string();
+                                                    let next_pfx = cur_pfx.next();
+                                                    settings.stream_post_fx = next_pfx.id().to_string();
+                                                    if (cur_pfx == RayPostFxMode::Off) != (next_pfx == RayPostFxMode::Off) {
+                                                        if let Ok(mut pfx) = gpu_postfx.lock() {
+                                                            pfx.reset_stream();
+                                                        }
+                                                    }
                                                     settings.save();
                                                 }
                                                 let touch_resp = ui.selectable_label(st.touch_mode, "Touch");
@@ -1899,6 +1918,12 @@ impl RayApp {
                             }
                         });
                     if self.settings.stream_post_fx != prev_pfx {
+                        let next_pfx = RayPostFxMode::from_id(&self.settings.stream_post_fx);
+                        if (cur_pfx == RayPostFxMode::Off) != (next_pfx == RayPostFxMode::Off) {
+                            if let Ok(mut pfx) = self.gpu_postfx.lock() {
+                                pfx.reset_stream();
+                            }
+                        }
                         settings_changed = true;
                     }
                 });

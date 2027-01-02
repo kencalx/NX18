@@ -1,5 +1,5 @@
 #!/bin/sh
-# Compiles ray/shaders/ray-postfx-gpu (Rust-GPU) -> SPIR-V -> OpenGL 3.3 / GLES 3.00 / Metal MSL
+# Compiles ray/shaders/ray-postfx-gpu (Rust-GPU) -> SPIR-V -> OpenGL 3.3 / GLES 3.00
 # using cargo-gpu and NX 18's committed spirv-cross binary.
 # The generated shaders in ray/shaders/gen/ are committed so ray-release.yml builds on stable Rust.
 set -eu
@@ -40,13 +40,8 @@ cp "$SPV" "$GEN/ray_postfx.spv"
 "$SPIRV_CROSS" "$GEN/ray_postfx.spv" --entry main_vs --stage vert --version 330 --no-420pack-extension --rename-interface-variable out 0 v_uv --output "$GEN/ray_postfx_gl330.vert"
 "$SPIRV_CROSS" "$GEN/ray_postfx.spv" --entry main_fs --stage frag --version 330 --no-420pack-extension --rename-interface-variable in 0 v_uv --output "$GEN/ray_postfx_gl330.frag"
 
-# OpenGL ES 3.00 (Linux Wayland/EGL & Android)
+# OpenGL ES 3.00 (Linux Wayland/EGL ray-desktop eframe/glow)
 "$SPIRV_CROSS" "$GEN/ray_postfx.spv" --entry main_vs --stage vert --version 300 --es --rename-interface-variable out 0 v_uv --output "$GEN/ray_postfx_gles300.vert"
 "$SPIRV_CROSS" "$GEN/ray_postfx.spv" --entry main_fs --stage frag --version 300 --es --rename-interface-variable in 0 v_uv --output "$GEN/ray_postfx_gles300.frag"
 
-# Metal MSL 3.2 (Apple platforms): validate main_vs compilation into temp output;
-# only main_fs is emitted to ray_postfx.metal because Apple clients provide their own fullscreen triangle VS.
-"$SPIRV_CROSS" "$GEN/ray_postfx.spv" --entry main_vs --stage vert --msl --msl-version 30200 --output "$TMP/vs.metal"
-"$SPIRV_CROSS" "$GEN/ray_postfx.spv" --entry main_fs --stage frag --msl --msl-version 30200 --output "$GEN/ray_postfx.metal"
-
-echo "build_shaders.sh: generated ray_postfx.spv ($(wc -c < "$GEN/ray_postfx.spv" | tr -d ' ') bytes) + GL330 / GLES300 / MSL in $GEN"
+echo "build_shaders.sh: generated ray_postfx.spv ($(wc -c < "$GEN/ray_postfx.spv" | tr -d ' ') bytes) + GL330 / GLES300 in $GEN"

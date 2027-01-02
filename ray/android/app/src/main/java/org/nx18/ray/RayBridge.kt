@@ -58,6 +58,7 @@ object RayBridge {
     external fun pollAudioPacket(): ByteArray?
     external fun isNativeAAudioActive(): Boolean
     external fun setNativeAudioActive(active: Boolean): Boolean
+    @Deprecated("Use requestStreamIdr()", ReplaceWith("requestStreamIdr()"))
     external fun requestIdr()
     external fun pollHapticsJson(): String?
     external fun sendInputState(

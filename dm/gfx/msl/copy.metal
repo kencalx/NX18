@@ -358,6 +358,8 @@ struct Sgsr2Params {
   float2 mv_scale;
   uint   flags;          // bit 0: reset, bit 1: depth_reversed, bit 2: root_in, bit 3: enc_out_srgb, bit 4: has_reactive
   float  reactive_scale;
+  float2 react_uv_off;
+  float2 react_uv_scale;
 };
 
 kernel void ffx_auto_reactive(texture2d<float, access::read> prev_col [[texture(0)]],
@@ -379,7 +381,7 @@ kernel void ffx_auto_reactive(texture2d<float, access::read> prev_col [[texture(
 }
 
 kernel void sgsr2_convert(texture2d<float, access::read> col_in [[texture(0)]],
-                          texture2d<float, access::read> dep_in [[texture(1)]],
+                          depth2d<float, access::read> dep_in [[texture(1)]],
                           texture2d<float, access::read> mv_in [[texture(2)]],
                           texture2d<half, access::write> mdca_out [[texture(3)]],
                           texture2d<half, access::write> ycocg_out [[texture(4)]],
@@ -391,12 +393,12 @@ kernel void sgsr2_convert(texture2d<float, access::read> col_in [[texture(0)]],
   bool rev = (p.flags & 2u) != 0u;
   float best_d = rev ? -1.0f : 2.0f;
   int2 fg_pos = c;
-  float d_center = dep_in.read(p.dep_off + gid).x;
+  float d_center = dep_in.read(p.dep_off + gid);
   float d_diff = 0.0f;
   for (int dy = -1; dy <= 1; dy++) {
     for (int dx = -1; dx <= 1; dx++) {
       int2 q = clamp(c + int2(dx, dy), int2(0), int2(iw - 1, ih - 1));
-      float dv = dep_in.read(p.dep_off + uint2(q)).x;
+      float dv = dep_in.read(p.dep_off + uint2(q));
       bool closer = rev ? (dv > best_d) : (dv < best_d);
       if (closer) { best_d = dv; fg_pos = q; }
       d_diff += fabs(dv - d_center);
@@ -406,7 +408,8 @@ kernel void sgsr2_convert(texture2d<float, access::read> col_in [[texture(0)]],
   float fg_norm = rev ? max(1.0f - best_d, 0.05f) : max(best_d, 0.05f);
   float depth_sep = 1.37e-5f * 1.2f * length(float2(p.render_size)) * fg_norm;
   float depthclip = saturate(1.0f - saturate(depth_sep / (d_diff * 0.125f + 1.0e-6f)));
-  float3 rgb = col_in.read(p.col_off + gid).rgb;
+  float4 col4 = col_in.read(p.col_off + gid);
+  float3 rgb = col4.rgb;
   if (p.flags & 4u) rgb = rgb * abs(rgb);
   rgb = max(rgb, float3(0.0f));
   float cmax = max(max(rgb.r, rgb.g), rgb.b) + 1.0f;
@@ -414,7 +417,7 @@ kernel void sgsr2_convert(texture2d<float, access::read> col_in [[texture(0)]],
   float y  = 0.25f * (tm.r + 2.0f * tm.g + tm.b);
   float co = 0.5f * (tm.r - tm.b) + 0.5f;
   float cg = 0.25f * (-tm.r + 2.0f * tm.g - tm.b) + 0.5f;
-  ycocg_out.write(half4(half(y), half(co), half(cg), half(cmax)), gid);
+  ycocg_out.write(half4(half(y), half(co), half(cg), half(col4.a)), gid);
   mdca_out.write(half4(half(mv.x), half(mv.y), half(depthclip), half(cmax)), gid);
 }
 
@@ -438,7 +441,7 @@ kernel void sgsr2_upscale(texture2d<half, access::sample> ycocg_cur [[texture(0)
   int2 base = int2(rint(ren_pos));
   int2 rlim = int2(p.render_size) - 1;
   float3 m1 = float3(0.0f), m2 = float3(0.0f), up_ycc = float3(0.0f);
-  float wsum = 0.0f, cmax_acc = 0.0f;
+  float wsum = 0.0f, alpha_acc = 0.0f;
   for (int dy = -1; dy <= 1; dy++) {
     for (int dx = -1; dx <= 1; dx++) {
       int2 q = clamp(base + int2(dx, dy), int2(0), rlim);
@@ -450,19 +453,22 @@ kernel void sgsr2_upscale(texture2d<half, access::sample> ycocg_cur [[texture(0)
       float2 d = float2(q) - ren_pos;
       float w = fast::exp(-2.2f * dot(d, d));
       up_ycc += ycc * w;
-      cmax_acc += s4.w * w;
+      alpha_acc += s4.w * w;
       wsum += w;
     }
   }
   up_ycc /= max(wsum, 1.0e-5f);
-  float cmax_cur = cmax_acc / max(wsum, 1.0e-5f);
-  float3 cur_rgb = max(copy_ycocg_to_rgb(up_ycc) * cmax_cur, float3(0.0f));
+  float out_a = alpha_acc / max(wsum, 1.0e-5f);
+  float3 cur_tm = max(copy_ycocg_to_rgb(up_ycc), float3(0.0f));
+  float cur_tm_max = max(max(cur_tm.r, cur_tm.g), cur_tm.b);
+  float3 cur_rgb = cur_tm / max(1.0f - cur_tm_max, 1.0e-4f);
   float3 out_rgb = cur_rgb;
   if ((p.flags & 1u) == 0u) {
     float4 mdca = float4(mdca_cur.sample(s_lin, uv, level(0)));
     float2 mv_uv = mdca.xy * p.inv_render;
     float depthclip = mdca.z;
-    float reactive = ((p.flags & 16u) != 0u) ? float(reactive_in.sample(s_lin, uv, level(0)).x) : 0.0f;
+    float2 react_uv = p.react_uv_off + uv * p.react_uv_scale;
+    float reactive = ((p.flags & 16u) != 0u) ? float(reactive_in.sample(s_lin, react_uv, level(0)).x) : 0.0f;
     float2 hist_uv = uv + mv_uv;
     bool in_bounds = hist_uv.x >= 0.0f && hist_uv.x <= 1.0f && hist_uv.y >= 0.0f && hist_uv.y <= 1.0f;
     float3 hist_rgb = in_bounds ? max(hist_in.sample(s_lin, hist_uv, level(0)).rgb, float3(0.0f)) : cur_rgb;
@@ -477,13 +483,15 @@ kernel void sgsr2_upscale(texture2d<half, access::sample> ycocg_cur [[texture(0)
                          0.5f * (htm.r - htm.b) + 0.5f,
                          0.25f * (-htm.r + 2.0f * htm.g - htm.b) + 0.5f);
     hycc = clamp(hycc, box_min, box_max);
-    float3 clamped_hist = max(copy_ycocg_to_rgb(hycc) * hmax, float3(0.0f));
+    float3 hrgb_tm = max(copy_ycocg_to_rgb(hycc), float3(0.0f));
+    float htm_max = max(max(hrgb_tm.r, hrgb_tm.g), hrgb_tm.b);
+    float3 clamped_hist = hrgb_tm / max(1.0f - htm_max, 1.0e-4f);
     float alpha = in_bounds ? mix(0.14f, 0.88f, max(depthclip * 0.7f, reactive)) : 1.0f;
     out_rgb = mix(clamped_hist, cur_rgb, alpha);
   }
   hist_out.write(float4(out_rgb, 1.0f), gid);
   float3 final_rgb = (p.flags & 8u) ? ndsr_linear_to_srgb(out_rgb) : out_rgb;
-  out_col.write(float4(final_rgb, 1.0f), p.dst_off + gid);
+  out_col.write(float4(final_rgb, out_a), p.dst_off + gid);
 }
 struct D { float d [[depth(any)]]; };
 fragment D fsd(V in [[stage_in]], depth2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float4 *p [[buffer(0)]]) {

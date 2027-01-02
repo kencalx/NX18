@@ -388,7 +388,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`build` → `game`**, address space, gap, judgement: UE3's GMalloc setup skipped, the host allocator in (hle_uemalloc.c). UE3 inlines the allocator's constructor into the GMalloc setup and has its own vtable layout (25 slots, 32-bit sizes), so the Unreal 4/5 discovery does not apply
 
 - **1.0.5 `main`** `feae83dc…`
-  - host [hle_uemalloc.c:53](../../dm/host/hle_uemalloc.c#L53): Unreal's allocator on a host malloc zone
+  - host [hle_uemalloc.c:62](../../dm/host/hle_uemalloc.c#L62): Unreal's allocator on a host malloc zone
 - **anchored cut** (`main` of builds without CUTS): UE3's GMalloc setup skipped: structural locator
 - **anchored cut** (`main` of builds without CUTS): task ring push and pop barriers: structural locator
 

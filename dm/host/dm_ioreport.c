@@ -93,6 +93,7 @@ static void ior_publish_snapshot(int32_t avail, uint32_t cpu_mw, uint32_t gpu_mw
                                  uint32_t ane_mw, uint32_t dram_mw, uint32_t pkg_mw,
                                  uint64_t updated_ns, float soc_temp_c, float max_temp_c) {
     atomic_fetch_add_explicit(&g_ior_seq, 1u, memory_order_acq_rel);
+    atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&g_ior_avail, avail, memory_order_relaxed);
     atomic_store_explicit(&g_ior_cpu_mw, cpu_mw, memory_order_relaxed);
     atomic_store_explicit(&g_ior_gpu_mw, gpu_mw, memory_order_relaxed);
@@ -117,6 +118,7 @@ static int ior_is_soc_die_sensor(const char *prod) {
 
 static void ior_init_die_temps_locked(void) {
     void *sym_src = RTLD_DEFAULT;
+    void *client = NULL;
     hid_create_fn f_create = (hid_create_fn)dlsym(sym_src, "IOHIDEventSystemClientCreate");
     if (!f_create) {
         g_ior.iokit_dl = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
@@ -129,31 +131,34 @@ static void ior_init_die_temps_locked(void) {
     hid_svc_prop_fn f_prop = (hid_svc_prop_fn)dlsym(sym_src, "IOHIDServiceClientCopyProperty");
     hid_svc_event_fn f_ev = (hid_svc_event_fn)dlsym(sym_src, "IOHIDServiceClientCopyEvent");
     hid_ev_float_fn f_flt = (hid_ev_float_fn)dlsym(sym_src, "IOHIDEventGetFloatValue");
-    if (!f_create || !f_match || !f_svcs || !f_prop || !f_ev || !f_flt) return;
+    if (!f_create || !f_match || !f_svcs || !f_prop || !f_ev || !f_flt) goto fail;
 
-    void *client = f_create(kCFAllocatorDefault);
-    if (!client) return;
+    client = f_create(kCFAllocatorDefault);
+    if (!client) goto fail;
 
     int page = 0xFF00, usage = 5;
     CFNumberRef n_page = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &page);
     CFNumberRef n_usage = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &usage);
-    const void *keys[2] = { CFSTR("PrimaryUsagePage"), CFSTR("PrimaryUsage") };
-    const void *vals[2] = { n_page, n_usage };
-    CFDictionaryRef match = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 2,
-                                               &kCFTypeDictionaryKeyCallBacks,
-                                               &kCFTypeDictionaryValueCallBacks);
-    if (n_page) CFRelease(n_page);
-    if (n_usage) CFRelease(n_usage);
-    if (match) {
-        f_match(client, match);
-        CFRelease(match);
+    if (n_page && n_usage) {
+        const void *keys[2] = { CFSTR("PrimaryUsagePage"), CFSTR("PrimaryUsage") };
+        const void *vals[2] = { n_page, n_usage };
+        CFDictionaryRef match = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 2,
+                                                   &kCFTypeDictionaryKeyCallBacks,
+                                                   &kCFTypeDictionaryValueCallBacks);
+        if (match) {
+            f_match(client, match);
+            CFRelease(match);
+        }
+    } else {
+        if (n_page) CFRelease(n_page);
+        if (n_usage) CFRelease(n_usage);
+        goto fail;
     }
+    CFRelease(n_page);
+    CFRelease(n_usage);
 
     CFArrayRef svcs = f_svcs(client);
-    if (!svcs) {
-        CFRelease((CFTypeRef)client);
-        return;
-    }
+    if (!svcs) goto fail;
     CFIndex n = CFArrayGetCount(svcs);
     int kept = 0;
     for (CFIndex i = 0; i < n && kept < DM_IOR_MAX_TEMP_SVCS; i++) {
@@ -175,14 +180,19 @@ static void ior_init_die_temps_locked(void) {
         }
     }
     CFRelease(svcs);
-    if (kept == 0) {
-        CFRelease((CFTypeRef)client);
-        return;
-    }
+    if (kept == 0) goto fail;
     g_ior.hid_client = client;
     g_ior.hid_svc_event = f_ev;
     g_ior.hid_ev_float = f_flt;
     g_ior.temp_svc_count = kept;
+    return;
+
+fail:
+    if (client) CFRelease((CFTypeRef)client);
+    if (g_ior.iokit_dl) {
+        dlclose(g_ior.iokit_dl);
+        g_ior.iokit_dl = NULL;
+    }
 }
 
 static void ior_read_die_temps_locked(float *out_mean, float *out_max) {

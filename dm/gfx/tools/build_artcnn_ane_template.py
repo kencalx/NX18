@@ -103,6 +103,8 @@ def build_template(out_h: Path, weights_h: Path) -> None:
         hasher = hashlib.sha256()
         for fpath in sorted(p for p in pkg.rglob("*") if p.is_file()):
             rel = fpath.relative_to(pkg).as_posix()
+            if rel.endswith("debug_handle_mapping.json"):
+                continue
             data = fpath.read_bytes()
             hasher.update(rel.encode("utf-8") + b"\0" + data)
             files.append((rel, data))

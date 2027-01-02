@@ -39,11 +39,14 @@ run: $(B)/t_net_eventfd $(B)/t_net_lan $(B)/t_ldn_mitm $(B)/t_net_zt $(B)/t_lang
 	$(B)/t_gamelog
 	$(B)/t_gamelog_on
 	$(B)/t_uecvar
-	$(B)/t_ue_heap_span
-	$(B)/t_ue_heap_late
+	DM_UE_RPMALLOC=1 $(B)/t_ue_heap_span
+	DM_UE_RPMALLOC=0 $(B)/t_ue_heap_span
+	DM_UE_RPMALLOC=1 $(B)/t_ue_heap_late
+	DM_UE_RPMALLOC=0 $(B)/t_ue_heap_late
 	DM_UE_HEAP_FAST=0 $(B)/t_ue_heap_span
 	DM_UE_HEAP_FAST=0 $(B)/t_ue_heap_late
-	$(B)/t_ue_heap_fast
+	DM_UE_RPMALLOC=1 $(B)/t_ue_heap_fast
+	DM_UE_RPMALLOC=0 $(B)/t_ue_heap_fast
 	DM_UE_HEAP_FAST=0 $(B)/t_ue_heap_fast
 	$(B)/t_ue_heap_fast_noflush --expect-leak
 	$(B)/t_audren_work
@@ -331,18 +334,20 @@ run: framewg
 $(B)/t_framewg: t_framewg.c ../frame_wg.c ../frame_wg.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_framewg.c -framework AudioToolbox
 run: $(B)/t_ue_heap_span $(B)/t_ue_heap_late $(B)/t_ue_heap_fast $(B)/t_ue_heap_fast_noflush
-# per-thread bookkeeping of Unreal's heap (DM_UE_HEAP_FAST); _noflush: the negative control without the thread-exit hook; ue-heap-bench: ns per Malloc + Free pair
-$(B)/t_ue_heap_fast: t_ue_heap_fast.c ../hle_uemalloc.c ../dm_line.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
-	$(CLANG) -O2 -g -Wall -Werror -Wno-unused-function $(GINC) -o $@ t_ue_heap_fast.c
-$(B)/t_ue_heap_fast_noflush: t_ue_heap_fast.c ../hle_uemalloc.c ../dm_line.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
-	$(CLANG) -O2 -g -Wall -Werror -Wno-unused-function -DDM_TEST_UE_NO_EXIT_FLUSH $(GINC) -o $@ t_ue_heap_fast.c
+# per-thread bookkeeping of Unreal's heap (DM_UE_HEAP_FAST + DM_RPMALLOC=1); _noflush: the negative control without the thread-exit hook; ue-heap-bench: ns per Malloc + Free pair
+$(B)/rpmalloc.o: ../../third_party/rpmalloc/rpmalloc.c ../../third_party/rpmalloc/rpmalloc.h | $(B)
+	$(CLANG) -O2 -g -fvisibility=hidden -DENABLE_OVERRIDE=0 -DENABLE_PRELOAD=0 -I../../third_party/rpmalloc -c ../../third_party/rpmalloc/rpmalloc.c -o $@
+$(B)/t_ue_heap_fast: t_ue_heap_fast.c ../hle_uemalloc.c ../dm_line.h ../hle.h ../dm.h $(B)/rpmalloc.o $(GAME_DEP) | $(B)
+	$(CLANG) -O2 -g -Wall -Werror -Wno-unused-function -DDM_RPMALLOC=1 -I../../third_party/rpmalloc $(GINC) -o $@ t_ue_heap_fast.c $(B)/rpmalloc.o
+$(B)/t_ue_heap_fast_noflush: t_ue_heap_fast.c ../hle_uemalloc.c ../dm_line.h ../hle.h ../dm.h $(B)/rpmalloc.o $(GAME_DEP) | $(B)
+	$(CLANG) -O2 -g -Wall -Werror -Wno-unused-function -DDM_TEST_UE_NO_EXIT_FLUSH -DDM_RPMALLOC=1 -I../../third_party/rpmalloc $(GINC) -o $@ t_ue_heap_fast.c $(B)/rpmalloc.o
 .PHONY: ue-heap-bench
 ue-heap-bench: $(B)/t_ue_heap_fast
 	$(B)/t_ue_heap_fast --bench
-$(B)/t_ue_heap_span: t_ue_heap_span.c ../hle_uemalloc.c ../dm_line.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(GINC) -o $@ t_ue_heap_span.c
-$(B)/t_ue_heap_late: t_ue_heap_late.c ../hle_uemalloc.c ../dm_line.h ../hle.h ../dm.h $(GAME_DEP) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(GINC) -o $@ t_ue_heap_late.c
+$(B)/t_ue_heap_span: t_ue_heap_span.c ../hle_uemalloc.c ../dm_line.h ../hle.h ../dm.h $(B)/rpmalloc.o $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_RPMALLOC=1 -I../../third_party/rpmalloc $(GINC) -o $@ t_ue_heap_span.c $(B)/rpmalloc.o
+$(B)/t_ue_heap_late: t_ue_heap_late.c ../hle_uemalloc.c ../dm_line.h ../hle.h ../dm.h $(B)/rpmalloc.o $(GAME_DEP) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_RPMALLOC=1 -I../../third_party/rpmalloc $(GINC) -o $@ t_ue_heap_late.c $(B)/rpmalloc.o
 run: $(B)/t_uecvar
 $(B)/t_uecvar: t_uecvar.c ../hle_uecvar.c ../hle.h ../dm.h $(GAME_DEP) | $(B)
 	$(CLANG) -O1 -g -Wno-unused-function $(GINC) -o $@ t_uecvar.c

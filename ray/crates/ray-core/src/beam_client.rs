@@ -1225,6 +1225,12 @@ pub fn discover_lan_hosts(timeout: Duration) -> Vec<DiscoveredBeamHost> {
             }
             match receiver.recv_timeout(rem.min(Duration::from_millis(120))) {
                 Ok(mdns_sd::ServiceEvent::ServiceResolved(info)) => {
+                    if info
+                        .get_property_val_str("role")
+                        .is_some_and(|r| r.trim().eq_ignore_ascii_case("ray"))
+                    {
+                        continue;
+                    }
                     let ip = info
                         .get_addresses_v4()
                         .into_iter()
@@ -1262,6 +1268,7 @@ pub fn discover_lan_hosts(timeout: Duration) -> Vec<DiscoveredBeamHost> {
                     });
                 }
                 Ok(_) => {}
+                Err(_) if receiver.is_disconnected() => break,
                 Err(_) => {}
             }
         }

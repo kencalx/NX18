@@ -2237,6 +2237,8 @@ void dm_fs_memory_pressure(int level) __attribute__((weak));
 __attribute__((weak)) void dm_fs_memory_pressure(int level) { (void)level; }
 
 void front_run(void (*guest)(void)) {
+    dm_ioreport_start();
+    atexit(dm_ioreport_stop);
     // A game: tell macOS its work is latency-critical, so the system does not trade its frame time for power while the frame rate is capped
     static id activity; activity = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical reason:@"game"];
     (void)activity;
@@ -2278,9 +2280,12 @@ void front_run(void (*guest)(void)) {
             pthread_attr_destroy(&a);
             if (rc) die("pthread_create guest");
             CFRunLoopRun();
+            dm_ioreport_stop();
             return;
         }
-        guest(); return;
+        guest();
+        dm_ioreport_stop();
+        return;
     }
     @autoreleasepool {
         dm_ui_font_register(NULL);   // the UI font the launcher hands over (DM_UI_FONT, ui_font.h), for the prompts, the progress screen and the Cheats window
@@ -2482,6 +2487,7 @@ void front_run(void (*guest)(void)) {
         pthread_attr_destroy(&a);
         if (rc) die("pthread_create guest");
         [NSApp run];
+        dm_ioreport_stop();
     }
 }
 

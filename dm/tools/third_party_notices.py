@@ -87,6 +87,18 @@ def file(rel):
     return tidy((REPO / rel).read_text(encoding='utf-8'))
 
 
+def mit_text(copyright_line):
+    """Standard MIT license text derived from LICENSE with the given copyright line."""
+    return file('LICENSE').replace('Copyright (c) 2026 seedds', copyright_line, 1)
+
+
+def bsd3_text(copyright_line, holder_name):
+    """Standard BSD-3-Clause license text derived from zstd's LICENSE with the given copyright holder."""
+    body = file('dm/third_party/zstd/LICENSE').split('Redistribution and use', 1)[1]
+    body = body.replace('Facebook, nor Meta', holder_name)
+    return tidy(f'BSD 3-Clause License\n\n{copyright_line}\n\nRedistribution and use{body}')
+
+
 def notice(rel, first, last):
     """The notice in a source file's comment: from the line holding first to the next line holding last, both kept, with the comment marks taken off"""
     lines = (REPO / rel).read_text(encoding='utf-8').splitlines()
@@ -147,6 +159,21 @@ def components():
         ('FidelityFX FSR 1.0', 'Advanced Micro Devices, Inc.', 'MIT', 'https://github.com/GPUOpen-Effects/FidelityFX-FSR',
          'The RCAS sharpening of the Sharpening setting, ported from ffx_fsr1.h to the Metal Shading Language (dm/gfx/msl/present.metal).',
          [notice('dm/gfx/msl/present.metal', 'Copyright (c) 2021 Advanced Micro Devices', 'THE SOFTWARE.')]),
+        ('ArtCNN C4F16 weights', 'Artoriuz and ArtCNN contributors', 'MIT', 'https://github.com/Artoriuz/ArtCNN',
+         'Trained FP16 weights for 2x neural luma super-resolution in the Metal 4.1 MPP present upscaler (dm/gfx/nvn/nvn_artcnn_weights.h, dm/gfx/msl/present.metal) '
+         'and the CoreML ANE movie upscaler (dm/gfx/nvn/nvn_artcnn_ane_tpl.h).',
+         [notice('dm/gfx/nvn/nvn_artcnn_weights.h', 'Real trained MIT ArtCNN C4F16', 'https://github.com/Artoriuz/ArtCNN'),
+          mit_text('Copyright (c) 2023 Artoriuz')]),
+        ('Qualcomm Snapdragon Game Super Resolution (SGSR v1 and v2)', 'Qualcomm Technologies, Inc.', 'BSD-3-Clause',
+         'https://github.com/SnapdragonStudios/snapdragon-gsr',
+         'The 1-pass SGSR v1 spatial upscaler (present and movie scaling: dm/gfx/msl/present.metal, dm/gfx/msl/copy.metal, dm/gfx/msl/ndve_engine.metal) '
+         'and 2-pass SGSR v2 temporal upscaler (dm/gfx/msl/copy.metal), ported to the Metal Shading Language.',
+         [notice('dm/gfx/msl/present.metal', 'Qualcomm SGSR v1 (BSD-3-Clause', 'Qualcomm SGSR v1 (BSD-3-Clause'),
+          bsd3_text('Copyright (c) 2023-2024 Qualcomm Technologies, Inc. All rights reserved.', 'Qualcomm Technologies, Inc.')]),
+        ('OmniScale (SameBoy)', 'Lior Halphon', 'MIT', 'https://github.com/LIJI32/SameBoy',
+         'The pixel-art contour upscaler of the OmniScale present upscaling mode (dm/gfx/msl/present.metal), ported from SameBoy\'s OmniScale shader to the Metal Shading Language.',
+         [notice('dm/gfx/msl/present.metal', 'SameBoy OmniScale (MIT/Expat', 'SameBoy OmniScale (MIT/Expat'),
+          mit_text('Copyright (c) 2015-2024 Lior Halphon')]),
         ('AstralChain-Dynamic-FPS v1.1.1', 'yogesh1239', 'MIT', 'https://github.com/yogesh1239/AstralChain-Dynamic-FPS',
          'In Astral Chain\'s app only: the integer timer and camera helpers of its 60 fps patches (dm/games/01007300020FA000/patches.py), adapted from this project.',
          [notice('dm/games/01007300020FA000/patches.py', 'MIT License', 'SOFTWARE.')]),

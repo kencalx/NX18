@@ -263,7 +263,7 @@ static inline void dm_stream_memzero(void *p, size_t n) {
     while (n--) *v++ = 0;
 }
 
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if defined(__aarch64__) && defined(__ARM_NEON) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
 static inline uint32x4_t dm_cc_rotl16_q(uint32x4_t v) {
     return vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(v)));
 }
@@ -350,7 +350,7 @@ static inline void dm_chacha20_xor(const uint8_t key[32], uint32_t counter,
                                    const uint8_t nonce[12], const uint8_t *in,
                                    size_t len, uint8_t *out) {
     size_t off = 0;
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if defined(__aarch64__) && defined(__ARM_NEON) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
     if (len >= 256) {
         off = dm_chacha20_xor_neon4(key, &counter, nonce, in, len, out);
     }

@@ -94,6 +94,7 @@ typedef struct {
 struct nvn_ane_model {
     os_unfair_lock lk;
     __strong MLModel *model;
+    __strong NSURL *temp_url;
     nvn_ane_cached_io_t cache[NVN_ANE_SLOT_CACHE];
     uint64_t cache_use_seq;
     _Atomic uint64_t eval_count;
@@ -103,7 +104,8 @@ struct nvn_ane_model {
 
 static uint64_t ane_stamp_ns(void) {
     static mach_timebase_info_data_t tb;
-    if (!tb.denom) mach_timebase_info(&tb);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ mach_timebase_info(&tb); });
     return mach_absolute_time() * tb.numer / tb.denom;
 }
 
@@ -459,13 +461,19 @@ nvn_ane_model_t *nvn_ane_compile_ndve(const void *nvn_w_0x3c320,
         dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
         [fm removeItemAtPath:pkg_path error:nil];
 
-        if (!compiled_url || comp_err) return NULL;
+        if (!compiled_url || comp_err) {
+            if (compiled_url) [fm removeItemAtURL:compiled_url error:nil];
+            return NULL;
+        }
 
         // Atomically move compiled .mlmodelc into SHA-256 disk cache
         NSURL *cache_url = [NSURL fileURLWithPath:cache_path isDirectory:YES];
         NSURL *load_url = compiled_url;
         int cached_on_disk = 0;
         if (rename(compiled_url.fileSystemRepresentation, cache_path.fileSystemRepresentation) == 0) {
+            load_url = cache_url;
+            cached_on_disk = 1;
+        } else if ([fm moveItemAtURL:compiled_url toURL:cache_url error:nil]) {
             load_url = cache_url;
             cached_on_disk = 1;
         } else if ([fm fileExistsAtPath:sentinel]) {
@@ -475,10 +483,13 @@ nvn_ane_model_t *nvn_ane_compile_ndve(const void *nvn_w_0x3c320,
         }
 
         MLModel *model = ane_load_url(load_url, &e);
-        if (!cached_on_disk) {
-            [fm removeItemAtURL:load_url error:nil];
+        nvn_ane_model_t *wrapped = ane_wrap_model(model);
+        if (!wrapped) {
+            if (!cached_on_disk) [fm removeItemAtURL:load_url error:nil];
+            return NULL;
         }
-        return ane_wrap_model(model);
+        if (!cached_on_disk) wrapped->temp_url = load_url;
+        return wrapped;
     }
 #endif
 }
@@ -534,12 +545,18 @@ nvn_ane_model_t *nvn_ane_compile_artcnn_luma(int *out_cache_hit) {
                  }];
         dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
         [fm removeItemAtPath:pkg_path error:nil];
-        if (!compiled_url || comp_err) return NULL;
+        if (!compiled_url || comp_err) {
+            if (compiled_url) [fm removeItemAtURL:compiled_url error:nil];
+            return NULL;
+        }
 
         NSURL *cache_url = [NSURL fileURLWithPath:cache_path isDirectory:YES];
         NSURL *load_url = compiled_url;
         int cached_on_disk = 0;
         if (rename(compiled_url.fileSystemRepresentation, cache_path.fileSystemRepresentation) == 0) {
+            load_url = cache_url;
+            cached_on_disk = 1;
+        } else if ([fm moveItemAtURL:compiled_url toURL:cache_url error:nil]) {
             load_url = cache_url;
             cached_on_disk = 1;
         } else if ([fm fileExistsAtPath:sentinel]) {
@@ -548,8 +565,13 @@ nvn_ane_model_t *nvn_ane_compile_artcnn_luma(int *out_cache_hit) {
             cached_on_disk = 1;
         }
         MLModel *model = ane_load_url(load_url, &e);
-        if (!cached_on_disk) [fm removeItemAtURL:load_url error:nil];
-        return ane_wrap_model(model);
+        nvn_ane_model_t *wrapped = ane_wrap_model(model);
+        if (!wrapped) {
+            if (!cached_on_disk) [fm removeItemAtURL:load_url error:nil];
+            return NULL;
+        }
+        if (!cached_on_disk) wrapped->temp_url = load_url;
+        return wrapped;
     }
 #endif
 }
@@ -757,6 +779,7 @@ static int ane_eval_f16_impl(nvn_ane_model_t *m,
             const size_t in_packed_bytes = n_rows * w_el * 2u;
             const size_t ib_bytes = (in_packed_bytes < 64u) ? 64u : ((in_packed_bytes + 63u) & ~(size_t)63u);
             if (cached && cached->in_bounce && cached->in_bounce_bytes < ib_bytes) {
+                feat = nil;
                 cached->feat = nil;
                 cached->in_packed = 0;
                 free(cached->in_bounce);
@@ -1027,8 +1050,11 @@ void nvn_ane_free(nvn_ane_model_t *m) {
             m->cache[i].zc_bounce = NULL;
             m->cache[i].zc_bounce_bytes = 0;
         }
+        NSURL *temp_url = m->temp_url;
+        m->temp_url = nil;
         m->model = nil;
         os_unfair_lock_unlock(&m->lk);
+        if (temp_url) [[NSFileManager defaultManager] removeItemAtURL:temp_url error:nil];
         free(m);
     }
 }

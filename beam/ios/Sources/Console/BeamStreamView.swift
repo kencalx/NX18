@@ -36,12 +36,13 @@ struct BeamStreamView: View {
                         BeamStreamVideoSurface(
                             metalLayer: client.metalLayer,
                             targetFPS: client.targetFPS,
+                            oversampleEnabled: client.wantsOversample,
                             videoWidth: client.videoWidth,
                             videoHeight: client.videoHeight,
                             onTouches: { client.updateTouches($0) },
                             onTapHUD: { toggleHUD(fromController: false) },
-                            onPresentTick: { targetTS in
-                                client.presentTick(targetTimestamp: targetTS)
+                            onPresentTick: { targetTS, isProMotion120Hz in
+                                client.presentTick(targetTimestamp: targetTS, isProMotion120Hz: isProMotion120Hz)
                             }
                         )
                         .frame(width: geo.size.width, height: upperH)
@@ -63,12 +64,13 @@ struct BeamStreamView: View {
                 BeamStreamVideoSurface(
                     metalLayer: client.metalLayer,
                     targetFPS: client.targetFPS,
+                    oversampleEnabled: client.wantsOversample,
                     videoWidth: client.videoWidth,
                     videoHeight: client.videoHeight,
                     onTouches: { client.updateTouches($0) },
                     onTapHUD: { toggleHUD(fromController: false) },
-                    onPresentTick: { targetTS in
-                        client.presentTick(targetTimestamp: targetTS)
+                    onPresentTick: { targetTS, isProMotion120Hz in
+                        client.presentTick(targetTimestamp: targetTS, isProMotion120Hz: isProMotion120Hz)
                     }
                 )
                 .ignoresSafeArea()
@@ -1279,14 +1281,15 @@ struct BeamStreamTouchGamepadView: UIViewRepresentable {
 private struct BeamStreamVideoSurface: UIViewRepresentable {
     let metalLayer: CAMetalLayer
     let targetFPS: Int
+    let oversampleEnabled: Bool
     let videoWidth: Int
     let videoHeight: Int
     let onTouches: ([BeamStreamTouchPoint]) -> Void
     let onTapHUD: () -> Void
-    let onPresentTick: (CFTimeInterval) -> Void
+    let onPresentTick: (CFTimeInterval, Bool) -> Void
 
     func makeUIView(context: Context) -> VideoSurfaceView {
-        let v = VideoSurfaceView(metalLayer: metalLayer, targetFPS: targetFPS)
+        let v = VideoSurfaceView(metalLayer: metalLayer, targetFPS: targetFPS, oversampleEnabled: oversampleEnabled)
         v.videoWidth = videoWidth
         v.videoHeight = videoHeight
         v.onTouches = onTouches
@@ -1301,7 +1304,7 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
         uiView.onTouches = onTouches
         uiView.onTapHUD = onTapHUD
         uiView.onPresentTick = onPresentTick
-        uiView.updateTargetFPS(targetFPS)
+        uiView.updateCadence(targetFPS: targetFPS, oversampleEnabled: oversampleEnabled)
         uiView.syncLayerGeometry()
     }
 
@@ -1309,6 +1312,7 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
         private let videoLayer: CAMetalLayer
         private var proMotionLink: CADisplayLink?
         private var lastTargetFPS: Int
+        private var lastOversampleEnabled: Bool
         private var lastSyncedBounds: CGRect = .zero
         private var lastSyncedScale: CGFloat = 0
         private var lastTopTapNs: UInt64 = 0
@@ -1320,11 +1324,12 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
         var videoHeight: Int = 1080
         var onTouches: (([BeamStreamTouchPoint]) -> Void)?
         var onTapHUD: (() -> Void)?
-        var onPresentTick: ((CFTimeInterval) -> Void)?
+        var onPresentTick: ((CFTimeInterval, Bool) -> Void)?
 
-        init(metalLayer: CAMetalLayer, targetFPS: Int) {
+        init(metalLayer: CAMetalLayer, targetFPS: Int, oversampleEnabled: Bool) {
             self.videoLayer = metalLayer
             self.lastTargetFPS = max(30, min(120, targetFPS))
+            self.lastOversampleEnabled = oversampleEnabled
             super.init(frame: .zero)
             isMultipleTouchEnabled = true
             backgroundColor = .black
@@ -1332,6 +1337,20 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
         }
 
         required init?(coder: NSCoder) { fatalError("unused") }
+
+        private var isProMotion120HzDisplay: Bool {
+            (window?.windowScene?.screen.maximumFramesPerSecond ?? 60) >= 120
+        }
+
+        private func applyPreferredFrameRateRange() {
+            guard let link = proMotionLink else { return }
+            let hz = Float(lastTargetFPS)
+            if lastOversampleEnabled && isProMotion120HzDisplay {
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: min(120, hz * 2))
+            } else {
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: max(60, hz), preferred: hz)
+            }
+        }
 
         override func willMove(toWindow newWindow: UIWindow?) {
             super.willMove(toWindow: newWindow)
@@ -1349,23 +1368,24 @@ private struct BeamStreamVideoSurface: UIViewRepresentable {
             syncLayerGeometry()
             if window != nil, proMotionLink == nil {
                 let link = CADisplayLink(target: self, selector: #selector(keepProMotionCadence(_:)))
-                let hz = Float(lastTargetFPS)
-                link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: max(60, hz), preferred: hz)
-                link.add(to: .main, forMode: .common)
                 proMotionLink = link
+                applyPreferredFrameRateRange()
+                link.add(to: .main, forMode: .common)
+            } else {
+                applyPreferredFrameRateRange()
             }
         }
 
-        func updateTargetFPS(_ fps: Int) {
+        func updateCadence(targetFPS fps: Int, oversampleEnabled: Bool) {
             let clamped = max(30, min(120, fps))
-            guard clamped != lastTargetFPS else { return }
+            guard clamped != lastTargetFPS || oversampleEnabled != lastOversampleEnabled else { return }
             lastTargetFPS = clamped
-            let hz = Float(clamped)
-            proMotionLink?.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: max(60, hz), preferred: hz)
+            lastOversampleEnabled = oversampleEnabled
+            applyPreferredFrameRateRange()
         }
 
         @objc private func keepProMotionCadence(_ link: CADisplayLink) {
-            onPresentTick?(link.targetTimestamp)
+            onPresentTick?(link.targetTimestamp, isProMotion120HzDisplay)
         }
 
         override func layoutSubviews() {

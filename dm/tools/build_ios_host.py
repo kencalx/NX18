@@ -299,7 +299,17 @@ def main():
     add_job(
         rpmalloc_c,
         "rpmalloc/rpmalloc.c",
-        [*common_target, "-O3", "-g", "-fvisibility=hidden", "-DENABLE_OVERRIDE=0", "-DENABLE_PRELOAD=0", *WARN_FLAGS, f"-I{rpmalloc_dir}"],
+        [
+            *common_target,
+            "-O3",
+            "-g",
+            *(["-flto=thin"] if use_lto else []),
+            "-fvisibility=hidden",
+            "-DENABLE_OVERRIDE=0",
+            "-DENABLE_PRELOAD=0",
+            *WARN_FLAGS,
+            f"-I{rpmalloc_dir}",
+        ],
     )
 
     rebuilt_any = False

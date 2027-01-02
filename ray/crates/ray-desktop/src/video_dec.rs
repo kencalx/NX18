@@ -308,6 +308,7 @@ impl DecodedFrameQueue {
         scratch[idx]
     }
 
+    #[cfg(test)]
     pub fn p95_arrival_jitter_ms(&self) -> f32 {
         self.inner
             .lock()
@@ -360,6 +361,7 @@ impl DecodedFrameQueue {
     }
 
     /// Pops the next frame when its display interval is due, returning `(frame, next_repaint_delay)`.
+    #[cfg(test)]
     pub fn pop_for_display(&self, now: Instant, fps: u16) -> (Option<DecodedVideoFrame>, Duration) {
         let (frame, _oversample_alpha, delay) = self.pop_for_display_paced(now, fps);
         (frame, delay)

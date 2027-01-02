@@ -1489,15 +1489,21 @@ kernel void present_up_sgsr1(texture2d<float, access::sample> src [[texture(0)]]
     float2 img_coord = uv * p.src_size + float2(-0.5f, 0.5f);
     float2 img_px = floor(img_coord);
     float2 pl = img_coord - img_px;
-    float2 base_uv = clamp(img_px * p.inv_src, p.clamp_uv.xy, p.clamp_uv.zw);
+    float2 g_min = (p.crop_rect.xy + float2(1.0f)) * p.inv_src;
+    float2 g_max = max(g_min, (p.crop_rect.xy + p.crop_rect.zw - float2(1.0f)) * p.inv_src);
+    if (p.crop_rect.x <= 0.0f) g_min.x = 0.0f;
+    if (p.crop_rect.y <= 0.0f) g_min.y = 0.0f;
+    if (p.crop_rect.x + p.crop_rect.z >= p.src_size.x) g_max.x = 1.0f;
+    if (p.crop_rect.y + p.crop_rect.w >= p.src_size.y) g_max.y = 1.0f;
+    float2 base_uv = clamp(img_px * p.inv_src, g_min, g_max);
     float4 left = src.gather(s_pt, base_uv, int2(0, 0), component::y);
     float edge_vote = fabs(left.z - left.y) + fabs(color.y - left.y) + fabs(color.y - left.z);
     if (edge_vote > (8.0f / 255.0f)) {
-        float2 c2 = clamp((img_px + float2(1.0f, 0.0f)) * p.inv_src, p.clamp_uv.xy, p.clamp_uv.zw);
-        float4 right = src.gather(s_pt, clamp(c2 + float2(p.inv_src.x, 0.0f), p.clamp_uv.xy, p.clamp_uv.zw), int2(0, 0), component::y);
+        float2 c2 = clamp((img_px + float2(1.0f, 0.0f)) * p.inv_src, g_min, g_max);
+        float4 right = src.gather(s_pt, clamp(c2 + float2(p.inv_src.x, 0.0f), g_min, g_max), int2(0, 0), component::y);
         float4 up_down;
-        up_down.xy = src.gather(s_pt, clamp(c2 + float2(0.0f, -p.inv_src.y), p.clamp_uv.xy, p.clamp_uv.zw), int2(0, 0), component::y).wz;
-        up_down.zw = src.gather(s_pt, clamp(c2 + float2(0.0f,  p.inv_src.y), p.clamp_uv.xy, p.clamp_uv.zw), int2(0, 0), component::y).yx;
+        up_down.xy = src.gather(s_pt, clamp(c2 + float2(0.0f, -p.inv_src.y), g_min, g_max), int2(0, 0), component::y).wz;
+        up_down.zw = src.gather(s_pt, clamp(c2 + float2(0.0f,  p.inv_src.y), g_min, g_max), int2(0, 0), component::y).yx;
         float mean = (left.y + left.z + right.x + right.w) * 0.25f;
         left -= mean;
         right -= mean;
@@ -1727,7 +1733,7 @@ kernel void present_up_omniscale(texture2d<float, access::read> src [[texture(0)
         out_c = dist > psz * 0.5f ? w1 : (dist < -psz * 0.5f ? r : mix(r, w1, (dist + psz * 0.5f) / max(psz, 1.0e-5f)));
     } else if (P_OMNI_P(0xDB,0x49) || P_OMNI_P(0xEF,0x6D)) {
         float dist = pf.y - 2.0f * pf.x, psz = px_sz * sqrt(5.0f);
-        float4 r = mix(w1, w4, pf.x + 0.5f);
+        float4 r = mix(w1, w4, pf.y + 0.5f);
         out_c = dist > psz * 0.5f ? w3 : (dist < -psz * 0.5f ? r : mix(r, w3, (dist + psz * 0.5f) / max(psz, 1.0e-5f)));
     } else if (P_OMNI_P(0xBF,0x8F) || P_OMNI_P(0x7E,0x0E)) {
         float dist = pf.x + 2.0f * pf.y, psz = px_sz * sqrt(5.0f);

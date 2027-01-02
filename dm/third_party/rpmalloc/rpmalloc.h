@@ -17,8 +17,29 @@
 extern "C" {
 #endif
 
+#if defined(__APPLE__)
+# include <TargetConditionals.h>
+# if TARGET_OS_IPHONE
+#  ifndef ENABLE_GLOBAL_CACHE
+#   define ENABLE_GLOBAL_CACHE 0
+#  endif
+#  ifndef DEFAULT_SPAN_MAP_COUNT
+#   define DEFAULT_SPAN_MAP_COUNT 16
+#  endif
+#  ifndef GLOBAL_CACHE_MULTIPLIER
+#   define GLOBAL_CACHE_MULTIPLIER 1
+#  endif
+# endif
+#endif
+
 #if defined(__clang__) || defined(__GNUC__)
-# define RPMALLOC_EXPORT __attribute__((visibility("default")))
+# ifndef RPMALLOC_EXPORT
+#  if defined(BUILD_DYNAMIC_LINK) && BUILD_DYNAMIC_LINK
+#   define RPMALLOC_EXPORT __attribute__((visibility("default")))
+#  else
+#   define RPMALLOC_EXPORT
+#  endif
+# endif
 # define RPMALLOC_ALLOCATOR
 # if (defined(__clang_major__) && (__clang_major__ < 4)) || (defined(__GNUC__) && defined(ENABLE_PRELOAD) && ENABLE_PRELOAD)
 # define RPMALLOC_ATTRIB_MALLOC

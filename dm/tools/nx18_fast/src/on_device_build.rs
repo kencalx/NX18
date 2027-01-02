@@ -3331,6 +3331,9 @@ mod tests {
         })
         .unwrap();
         write_framework_plist(&tmp_fw, &tid_str, "1.0.0").unwrap();
+        let _p12_guard = crate::cms_sign::TEST_PKCS12_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         sign_macho_in_place(
             &tmp_bin,
             Some(&p12_bytes),
@@ -3339,6 +3342,7 @@ mod tests {
             &format!("com.nx18.cartridge.{tid_str}"),
         )
         .unwrap();
+        drop(_p12_guard);
         let meta = encode_nxcspat2_from_framework(&tmp_fw, "xcode-team", &v_sigs.join("TEAMNXCS1.nxcs"))
             .unwrap();
 

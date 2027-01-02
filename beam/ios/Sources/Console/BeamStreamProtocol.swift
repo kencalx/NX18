@@ -670,6 +670,7 @@ final class BeamStreamFrameAssembler: @unchecked Sendable {
             pf.completedPayload = buildPayload(pf)
             pf.frags.removeAll(keepingCapacity: false)
             pf.fecPackets.removeAll(keepingCapacity: false)
+            pf.rsGroups.removeAll(keepingCapacity: true)
         }
         pending[frag.frameID] = pf
         let (frames, req) = drainReadyFrames()
@@ -850,7 +851,6 @@ final class BeamStreamSampleBufferBuilder: @unchecked Sendable {
     private var formatDesc: CMVideoFormatDescription?
     private var currentConfig: BeamStreamVideoConfig?
 
-    var hasFormatDescription: Bool { formatDesc != nil }
     var currentFormatDescription: CMVideoFormatDescription? { formatDesc }
     var is10Bit: Bool { currentConfig.map { ($0.flags & UInt8(BeamStreamConst.flag10Bit)) != 0 } ?? false }
     var isHDR: Bool { currentConfig.map { ($0.flags & UInt8(BeamStreamConst.flagHDR10)) != 0 } ?? false }

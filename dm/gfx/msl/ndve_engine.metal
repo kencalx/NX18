@@ -297,6 +297,13 @@ kernel void flip_rows(texture2d<float, access::read> src [[texture(0)]], texture
     dst.write(src.read(uint2(g.x, h - 1 - g.y)), g);
 }
 
+// Cross-format compute pass-through (e.g. RGBA8Unorm -> RGB10A2Unorm) for ANE / ArtCNN warm-up frames where blit copy is invalid
+kernel void ndve_copy_pass(texture2d<float, access::read> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], uint2 g [[thread_position_in_grid]]) {
+    const uint w = dst.get_width(), h = dst.get_height();
+    if (g.x >= w || g.y >= h) return;
+    dst.write(src.read(g), g);
+}
+
 // DM_NDVE_ENGINE=check: the game's image against the engine's, texel by texel: n[0] the texels that differ, n[1] the largest difference of a component (1/1023 of its range)
 kernel void cmp_img(texture2d<float, access::read> a [[texture(0)]], texture2d<float, access::read> b [[texture(1)]], device atomic_uint *n [[buffer(1)]], uint2 g [[thread_position_in_grid]]) {
     if (g.x >= a.get_width() || g.y >= a.get_height()) return;

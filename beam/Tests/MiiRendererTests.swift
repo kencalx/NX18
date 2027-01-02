@@ -30,6 +30,26 @@ struct MiiRendererTests {
         let bytesA = try #require(imgA.dataProvider?.data as Data?)
         let bytesB = try #require(imgB.dataProvider?.data as Data?)
         #expect(bytesA != bytesB)
+
+        // includeShirt: false excludes shirt & neck pixels below chin, and hairType == 52 skips bob back-hair
+        var buzz = NX18MiiCharInfo.defaultMii(index: 0)
+        buzz.hairType = 52
+        let headOnly = try #require(NX18MiiRenderer2D.renderCGImage(for: buzz, size: 256, includeBackground: false, includeShirt: false))
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        var rgba = [UInt8](repeating: 0, count: 256 * 256 * 4)
+        let ctx = try #require(CGContext(
+            data: &rgba, width: 256, height: 256, bitsPerComponent: 8, bytesPerRow: 256 * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.draw(headOnly, in: CGRect(x: 0, y: 0, width: 256, height: 256))
+        // Bottom center (top-down x=128, y=240) must remain transparent when includeShirt is false
+        let shirtPixelIdx: Int = (240 * 256 + 128) * 4 + 3
+        let shirtPixelAlpha = rgba[shirtPixelIdx]
+        #expect(shirtPixelAlpha == 0)
+        // Side cheek/bob area outside jaw at top-down (x=64, y=180) must be transparent for bald buzz hairType 52
+        let bobAreaIdx: Int = (180 * 256 + 64) * 4 + 3
+        let bobAreaAlpha = rgba[bobAreaIdx]
+        #expect(bobAreaAlpha == 0)
     }
 
     @MainActor
