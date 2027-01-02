@@ -197,15 +197,22 @@ struct JitterQueueState {
     primed: bool,
     in_underrun: bool,
     first_arrival: Option<Instant>,
+    last_arrival: Option<Instant>,
+    last_present_at: Option<Instant>,
     next_due: Option<Instant>,
     underruns_in_window: u32,
     clean_windows: u32,
     last_adapt: Instant,
     latest_jitter_ms: f32,
+    arrival_jitter_ring: [f32; 64],
+    arrival_jitter_count: usize,
+    arrival_jitter_cursor: usize,
+    expected_fps: u16,
 }
 
 /// Adaptive jitter buffer and phase-locked vsync-paced display queue.
-/// Absorbs Wi-Fi burst jitter without 63 Hz over-drain stalls or mid-stream re-prime freezes.
+/// Uses a 64-sample sliding P95 arrival-jitter estimator so clean LAN streams relax to a
+/// 1-frame target depth (-16.67 ms latency) while Wi-Fi bursts automatically add headroom.
 pub struct DecodedFrameQueue {
     inner: Mutex<JitterQueueState>,
 }
@@ -218,31 +225,54 @@ impl Default for DecodedFrameQueue {
 
 impl DecodedFrameQueue {
     const MAX_RING_CAP: usize = 12;
-    const MIN_TARGET_DEPTH: usize = 2;
+    const MIN_TARGET_DEPTH: usize = 1;
+    const INITIAL_TARGET_DEPTH: usize = 2;
     const MAX_TARGET_DEPTH: usize = 5;
 
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(JitterQueueState {
                 ring: VecDeque::with_capacity(Self::MAX_RING_CAP),
-                target_depth: Self::MIN_TARGET_DEPTH,
+                target_depth: Self::INITIAL_TARGET_DEPTH,
                 primed: false,
                 in_underrun: false,
                 first_arrival: None,
+                last_arrival: None,
+                last_present_at: None,
                 next_due: None,
                 underruns_in_window: 0,
                 clean_windows: 0,
                 last_adapt: Instant::now(),
                 latest_jitter_ms: 0.0,
+                arrival_jitter_ring: [0.0; 64],
+                arrival_jitter_count: 0,
+                arrival_jitter_cursor: 0,
+                expected_fps: 60,
             }),
         }
     }
 
     pub fn push(&self, frame: DecodedVideoFrame) {
+        self.push_at(frame, Instant::now());
+    }
+
+    pub fn push_at(&self, frame: DecodedVideoFrame, now: Instant) {
         if let Ok(mut st) = self.inner.lock() {
             st.in_underrun = false;
+            if let Some(prev) = st.last_arrival {
+                let dt_ms = now.saturating_duration_since(prev).as_secs_f32() * 1000.0;
+                let expected_ms = 1000.0 / st.expected_fps.clamp(30, 120) as f32;
+                let dev_ms = (dt_ms - expected_ms).abs().min(250.0);
+                let idx = st.arrival_jitter_cursor;
+                st.arrival_jitter_ring[idx] = dev_ms;
+                st.arrival_jitter_cursor = (idx + 1) % st.arrival_jitter_ring.len();
+                if st.arrival_jitter_count < st.arrival_jitter_ring.len() {
+                    st.arrival_jitter_count += 1;
+                }
+            }
+            st.last_arrival = Some(now);
             if st.ring.is_empty() && !st.primed && st.first_arrival.is_none() {
-                st.first_arrival = Some(Instant::now());
+                st.first_arrival = Some(now);
             }
             while st.ring.len() >= Self::MAX_RING_CAP {
                 st.ring.pop_front();
@@ -257,20 +287,55 @@ impl DecodedFrameQueue {
             st.primed = false;
             st.in_underrun = false;
             st.first_arrival = None;
+            st.last_arrival = None;
+            st.last_present_at = None;
             st.next_due = None;
+            st.arrival_jitter_ring = [0.0; 64];
+            st.arrival_jitter_count = 0;
+            st.arrival_jitter_cursor = 0;
         }
     }
 
+    fn compute_p95_arrival_jitter_ms(st: &JitterQueueState) -> f32 {
+        let n = st.arrival_jitter_count;
+        if n == 0 {
+            return 0.0;
+        }
+        let mut scratch = [0.0f32; 64];
+        scratch[..n].copy_from_slice(&st.arrival_jitter_ring[..n]);
+        scratch[..n].sort_by(|a, b| a.total_cmp(b));
+        let idx = ((n - 1) * 95) / 100;
+        scratch[idx]
+    }
+
+    pub fn p95_arrival_jitter_ms(&self) -> f32 {
+        self.inner
+            .lock()
+            .map(|st| Self::compute_p95_arrival_jitter_ms(&st))
+            .unwrap_or(0.0)
+    }
+
     pub fn update_network_jitter(&self, jitter_ms: f32, fps: u16) {
-        let now = Instant::now();
+        self.update_network_jitter_at(jitter_ms, fps, Instant::now());
+    }
+
+    pub fn update_network_jitter_at(&self, jitter_ms: f32, fps: u16, now: Instant) {
         if let Ok(mut st) = self.inner.lock() {
+            st.expected_fps = fps.clamp(30, 120);
             st.latest_jitter_ms = jitter_ms.max(0.0);
             if now.saturating_duration_since(st.last_adapt) < Duration::from_millis(1500) {
                 return;
             }
-            let period_ms = 1000.0 / fps.clamp(30, 120) as f32;
-            let needed = ((st.latest_jitter_ms / period_ms).ceil() as usize + 1)
-                .clamp(Self::MIN_TARGET_DEPTH, Self::MAX_TARGET_DEPTH);
+            let period_ms = 1000.0 / st.expected_fps as f32;
+            let p95_ms = Self::compute_p95_arrival_jitter_ms(&st);
+            let effective_jitter = st.latest_jitter_ms.max(p95_ms);
+            // Clean LAN (<4 ms combined jitter, zero underruns) relaxes target depth to 1 frame.
+            let needed = if effective_jitter < 4.0 && st.underruns_in_window == 0 {
+                Self::MIN_TARGET_DEPTH
+            } else {
+                ((effective_jitter / period_ms).ceil() as usize + 1)
+                    .clamp(Self::INITIAL_TARGET_DEPTH, Self::MAX_TARGET_DEPTH)
+            };
             if needed > st.target_depth || st.underruns_in_window > 0 {
                 st.target_depth = needed
                     .max((st.target_depth + usize::from(st.underruns_in_window > 0)).min(Self::MAX_TARGET_DEPTH));
@@ -291,27 +356,35 @@ impl DecodedFrameQueue {
         self.inner
             .lock()
             .map(|st| (st.ring.len(), st.target_depth))
-            .unwrap_or((0, Self::MIN_TARGET_DEPTH))
+            .unwrap_or((0, Self::INITIAL_TARGET_DEPTH))
     }
 
     /// Pops the next frame when its display interval is due, returning `(frame, next_repaint_delay)`.
     pub fn pop_for_display(&self, now: Instant, fps: u16) -> (Option<DecodedVideoFrame>, Duration) {
+        let (frame, _oversample_alpha, delay) = self.pop_for_display_paced(now, fps);
+        (frame, delay)
+    }
+
+    /// Pops the next frame when due, returning `(frame, oversample_alpha, next_repaint_delay)`.
+    /// Between decoded frames on high-refresh displays, `oversample_alpha` provides a gentle
+    /// fractional-phase temporal blend weight (gated by the shader's static-HUD lock).
+    pub fn pop_for_display_paced(&self, now: Instant, fps: u16) -> (Option<DecodedVideoFrame>, f32, Duration) {
         let base_period = Duration::from_secs_f64(1.0 / fps.clamp(30, 120) as f64);
         let Ok(mut st) = self.inner.lock() else {
-            return (None, base_period);
+            return (None, 0.0, base_period);
         };
 
         if !st.primed {
             if st.ring.is_empty() {
-                return (None, Duration::from_millis(4));
+                return (None, 0.0, Duration::from_millis(4));
             }
-            let prime_goal = 2usize;
+            let prime_goal = st.target_depth.min(2);
             let waited_enough = st
                 .first_arrival
                 .map(|t| now.saturating_duration_since(t) >= Duration::from_millis(50))
                 .unwrap_or(false);
             if st.ring.len() < prime_goal && !waited_enough {
-                return (None, Duration::from_millis(4));
+                return (None, 0.0, Duration::from_millis(4));
             }
             st.primed = true;
         }
@@ -319,7 +392,20 @@ impl DecodedFrameQueue {
         if let Some(due) = st.next_due {
             if now + Duration::from_micros(750) < due {
                 let wait = due.saturating_duration_since(now).max(Duration::from_millis(1));
-                return (None, wait);
+                let oversample_alpha = st
+                    .last_present_at
+                    .map(|t0| {
+                        let frac = (now.saturating_duration_since(t0).as_secs_f32()
+                            / base_period.as_secs_f32().max(1e-4))
+                        .clamp(0.0, 1.0);
+                        if frac > 0.08 && frac < 0.85 {
+                            ((1.0 - frac) * 0.35).clamp(0.0, 0.35)
+                        } else {
+                            0.0
+                        }
+                    })
+                    .unwrap_or(0.0);
+                return (None, oversample_alpha, wait);
             }
         }
 
@@ -339,10 +425,11 @@ impl DecodedFrameQueue {
                 _ => now + step,
             };
             st.next_due = Some(next_due);
+            st.last_present_at = Some(now);
             let wait = next_due
                 .saturating_duration_since(now)
                 .max(Duration::from_millis(1));
-            (Some(frame), wait)
+            (Some(frame), 0.0, wait)
         } else {
             // Transient empty queue: stay primed so the next decoded frame displays immediately.
             st.next_due = None;
@@ -350,7 +437,7 @@ impl DecodedFrameQueue {
                 st.in_underrun = true;
                 st.underruns_in_window += 1;
             }
-            (None, Duration::from_millis(4))
+            (None, 0.0, Duration::from_millis(4))
         }
     }
 }
@@ -1271,5 +1358,31 @@ mod tests {
         assert_eq!(f.width, 1920);
         assert_eq!(f.height, 1080);
         assert!(f.decode_us > 0);
+    }
+
+    #[test]
+    fn pacer_relaxes_to_depth_one_on_clean_lan_and_bumps_on_jitter_spike() {
+        let q = DecodedFrameQueue::new();
+        let t0 = Instant::now();
+        let dummy = || DecodedVideoFrame {
+            image: egui::ColorImage::new([2, 2], egui::Color32::BLACK),
+            width: 2,
+            height: 2,
+            decode_us: 500,
+        };
+        // Feed 20 clean 60 fps frames (~16.67 ms apart)
+        for i in 0..20u64 {
+            q.push_at(dummy(), t0 + Duration::from_micros(i * 16_667));
+        }
+        assert!(q.p95_arrival_jitter_ms() < 1.0);
+        // 3 clean adaptation windows relax target_depth from 2 -> 1
+        for w in 1..=3u64 {
+            q.update_network_jitter_at(0.5, 60, t0 + Duration::from_secs(w * 2));
+        }
+        assert_eq!(q.snapshot_depths().1, 1, "clean LAN should relax to 1-frame queue depth");
+
+        // Jitter spike immediately raises target depth >= 2
+        q.update_network_jitter_at(22.0, 60, t0 + Duration::from_secs(8));
+        assert!(q.snapshot_depths().1 >= 2, "jitter spike must restore buffer headroom");
     }
 }

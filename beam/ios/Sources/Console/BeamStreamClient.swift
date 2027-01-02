@@ -55,7 +55,20 @@ final class BeamStreamClient {
     var fecRecoveredCount: UInt64 = 0
     var hasPhysicalController: Bool = false
     var touchModeEnabled: Bool = false
+    var streamFXMode: Int = 0   // 0=SGSR v1, 1=Catmull-Rom 5-tap, 2=VT Low-Lat (<=720p SDR), 3=Standard Bilinear
+    var streamFXLabel: String {
+        switch streamFXMode {
+        case 0: return "SGSR"
+        case 1: return "Crisp"
+        case 2: return "VT-LL"
+        default: return "Std"
+        }
+    }
     var targetFPS: Int = 60
+
+    func cycleStreamFX() {
+        streamFXMode = (streamFXMode + 1) % 4
+    }
     var assignedPlayer: Int = 0
     var joinCode: String? = nil
     @ObservationIgnored var onToggleHUD: (@MainActor () -> Void)?
@@ -82,6 +95,7 @@ final class BeamStreamClient {
     }()
 
     @ObservationIgnored private var metalRenderer: BeamStreamMetalRenderer?
+    @ObservationIgnored private var vtProcessorBox: AnyObject?
     @ObservationIgnored private var worker: BeamStreamWorker?
     @ObservationIgnored private var statsTimer: Timer?
     @ObservationIgnored private var hapticEngine: CHHapticEngine?
@@ -193,16 +207,63 @@ final class BeamStreamClient {
     }
 
     func presentTick(targetTimestamp: CFTimeInterval) {
-        guard let (fid, pb) = worker?.consumeNextFrame(targetTimestamp: targetTimestamp) else { return }
-        if let renderer = metalRenderer {
-            renderer.render(pixelBuffer: pb, to: metalLayer, isHDR10: isHDR10)
+        guard let paced = worker?.consumeNextFramePaced(targetTimestamp: targetTimestamp) else { return }
+        var displayPB = paced.currPB
+        var displayPrev = paced.prevPB
+        var displayAlpha = paced.oversampleAlpha
+        var effectiveFX: Int32 = Int32(streamFXMode)
+        if streamFXMode == 2 {
+            // Guardrailed VideoToolbox VTFrameProcessor: ONLY <=720p SDR, spatialScaleFactor=1; >720p or HDR auto-falls back to 25 us Metal SGSR v1.
+            if #available(iOS 26.0, *), !isHDR10, videoWidth <= 1280, videoHeight <= 720 {
+                let vt: BeamStreamVTProcessor
+                if let existing = vtProcessorBox as? BeamStreamVTProcessor {
+                    vt = existing
+                } else {
+                    vt = BeamStreamVTProcessor()
+                    vtProcessorBox = vt
+                }
+                let wantInterp = (displayPrev != nil && displayAlpha > 0.05 && displayAlpha < 0.95)
+                if let outPB = vt.submitAndFetch(
+                    prevPB: displayPrev,
+                    currPB: displayPB,
+                    width: videoWidth,
+                    height: videoHeight,
+                    interpolate: wantInterp,
+                    alpha: displayAlpha
+                ) {
+                    displayPB = outPB
+                    displayPrev = nil
+                    displayAlpha = 0.0
+                    effectiveFX = 3 // already processed by VT
+                } else {
+                    effectiveFX = 0 // non-blocking fallback to SGSR v1 while VT warms up
+                }
+            } else {
+                effectiveFX = 0 // empirical guardrail: >720p or HDR10 stays on 25 us Metal SGSR v1
+            }
         }
-        worker?.noteFramePresented(frameID: fid)
+        if let renderer = metalRenderer {
+            renderer.render(
+                pixelBuffer: displayPB,
+                prevPixelBuffer: displayPrev,
+                oversampleAlpha: displayAlpha,
+                fxMode: effectiveFX,
+                to: metalLayer,
+                isHDR10: isHDR10
+            )
+        }
+        if let fid = paced.frameID {
+            worker?.noteFramePresented(frameID: fid)
+        }
     }
 
     func stop() {
         statsTimer?.invalidate()
         statsTimer = nil
+        if #available(iOS 26.0, *), let vt = vtProcessorBox as? BeamStreamVTProcessor {
+            vt.stop()
+        }
+        vtProcessorBox = nil
         worker?.stop()
         worker = nil
         for tok in controllerObserverTokens {
@@ -318,18 +379,236 @@ private final class SendableMetalTextures: @unchecked Sendable {
     let pb: CVPixelBuffer
     let yTex: CVMetalTexture
     let uvTex: CVMetalTexture?
-    init(pb: CVPixelBuffer, yTex: CVMetalTexture, uvTex: CVMetalTexture?) {
+    let prevPB: CVPixelBuffer?
+    let prevYTex: CVMetalTexture?
+    let prevUVTex: CVMetalTexture?
+    init(
+        pb: CVPixelBuffer,
+        yTex: CVMetalTexture,
+        uvTex: CVMetalTexture?,
+        prevPB: CVPixelBuffer? = nil,
+        prevYTex: CVMetalTexture? = nil,
+        prevUVTex: CVMetalTexture? = nil
+    ) {
         self.pb = pb
         self.yTex = yTex
         self.uvTex = uvTex
+        self.prevPB = prevPB
+        self.prevYTex = prevYTex
+        self.prevUVTex = prevUVTex
     }
 }
 
 private struct BeamStreamColorParams {
     var scale: SIMD2<Float>
+    var texSize: SIMD2<Float>
+    var invTexSize: SIMD2<Float>
     var matrixMode: Int32
     var fullRange: Int32
     var isHDR: Int32
+    var fxMode: Int32          // 0 = SGSR v1, 1 = 5-tap Catmull-Rom, 3 = Bilinear
+    var oversampleAlpha: Float // 0 = curr only, >0 = dual-frame oversample blend with static-HUD lock
+    var hasPrev: Int32
+}
+
+@available(iOS 26.0, *)
+private final class BeamStreamVTProcessor: @unchecked Sendable {
+    private let lock = NSLock()
+    private var processor: VTFrameProcessor?
+    private var activeMode: Int = 0 // 0=none, 1=FI(<=720p,scale=1), 2=SR(<=720p,2x)
+    private var activeW: Int = 0
+    private var activeH: Int = 0
+    private var sessionReady = false
+    private var inFlight = false
+    private var stopped = false
+    private var latestOutput: SendablePixelBuffer?
+    private var outPool: CVPixelBufferPool?
+    private var outPoolW: Int = 0
+    private var outPoolH: Int = 0
+    private var outPoolFmt: OSType = 0
+    private struct UncheckedProcessorBox: @unchecked Sendable {
+        let processor: VTFrameProcessor
+    }
+
+    private let workQueue = DispatchQueue(label: "org.nx18.beam.stream.vt", qos: .userInteractive)
+
+    func stop() {
+        let proc: VTFrameProcessor? = lock.withLock {
+            stopped = true
+            sessionReady = false
+            inFlight = false
+            latestOutput = nil
+            outPool = nil
+            let p = processor
+            processor = nil
+            return p
+        }
+        if let proc {
+            let box = UncheckedProcessorBox(processor: proc)
+            workQueue.async {
+                box.processor.endSession()
+            }
+        }
+    }
+
+    private func ensurePoolLocked(width: Int, height: Int, pixelFormat: OSType) -> CVPixelBufferPool? {
+        if let pool = outPool, outPoolW == width, outPoolH == height, outPoolFmt == pixelFormat {
+            return pool
+        }
+        let pbAttrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: Int(pixelFormat),
+            kCVPixelBufferWidthKey: width,
+            kCVPixelBufferHeightKey: height,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+            kCVPixelBufferMetalCompatibilityKey: true,
+        ]
+        var pool: CVPixelBufferPool?
+        let st = CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, pbAttrs as CFDictionary, &pool)
+        guard st == kCVReturnSuccess, let pool else { return nil }
+        outPool = pool
+        outPoolW = width
+        outPoolH = height
+        outPoolFmt = pixelFormat
+        return pool
+    }
+
+    func submitAndFetch(
+        prevPB: SendablePixelBuffer?,
+        currPB: SendablePixelBuffer,
+        width: Int,
+        height: Int,
+        interpolate: Bool,
+        alpha: Float
+    ) -> SendablePixelBuffer? {
+        // Empirical guardrails: <=720p SDR only; VTLowLatencyFI strictly spatialScaleFactor=1.
+        guard width >= 16, height >= 16, width <= 1280, height <= 720 else { return nil }
+        let wantMode: Int
+        if interpolate && prevPB != nil && VTLowLatencyFrameInterpolationConfiguration.isSupported {
+            wantMode = 1
+        } else if VTLowLatencySuperResolutionScalerConfiguration.isSupported {
+            wantMode = 2
+        } else {
+            return nil
+        }
+
+        let (cached, needStart, canDispatch, proc, pool): (SendablePixelBuffer?, Bool, Bool, VTFrameProcessor?, CVPixelBufferPool?) = lock.withLock {
+            if stopped { return (nil, false, false, nil, nil) }
+            if activeMode != wantMode || activeW != width || activeH != height || processor == nil {
+                let old = processor
+                processor = nil
+                sessionReady = false
+                latestOutput = nil
+                activeMode = wantMode
+                activeW = width
+                activeH = height
+                if let old {
+                    let oldBox = UncheckedProcessorBox(processor: old)
+                    workQueue.async { oldBox.processor.endSession() }
+                }
+                return (nil, true, false, nil, nil)
+            }
+            if !sessionReady || inFlight {
+                return (latestOutput, false, false, nil, nil)
+            }
+            let fmt = CVPixelBufferGetPixelFormatType(currPB.buffer)
+            let outW = (wantMode == 2) ? (width * 2) : width
+            let outH = (wantMode == 2) ? (height * 2) : height
+            let p = ensurePoolLocked(width: outW, height: outH, pixelFormat: fmt)
+            guard let p else { return (latestOutput, false, false, nil, nil) }
+            inFlight = true
+            return (latestOutput, false, true, processor, p)
+        }
+
+        if needStart {
+            workQueue.async { [weak self] in
+                guard let self else { return }
+                let proc = VTFrameProcessor()
+                do {
+                    if wantMode == 1 {
+                        // Guardrail: spatialScaleFactor MUST be 1 (spatialScaleFactor=2 regresses to 21.8 ms!).
+                        guard let cfg = VTLowLatencyFrameInterpolationConfiguration(
+                            frameWidth: width,
+                            frameHeight: height,
+                            spatialScaleFactor: 1
+                        ) else { return }
+                        try proc.startSession(configuration: cfg)
+                    } else {
+                        let supported = VTLowLatencySuperResolutionScalerConfiguration.supportedScaleFactors(
+                            frameWidth: width,
+                            frameHeight: height
+                        )
+                        guard supported.contains(where: { abs($0 - 2.0) < 0.05 }) else { return }
+                        let cfg = VTLowLatencySuperResolutionScalerConfiguration(
+                            frameWidth: width,
+                            frameHeight: height,
+                            scaleFactor: 2.0
+                        )
+                        try proc.startSession(configuration: cfg)
+                    }
+                    self.lock.withLock {
+                        if !self.stopped && self.activeMode == wantMode && self.activeW == width && self.activeH == height {
+                            self.processor = proc
+                            self.sessionReady = true
+                        } else {
+                            proc.endSession()
+                        }
+                    }
+                } catch {
+                    self.lock.withLock {
+                        self.sessionReady = false
+                    }
+                }
+            }
+            return cached
+        }
+
+        if canDispatch, let proc, let pool {
+            let procBox = UncheckedProcessorBox(processor: proc)
+            var dstPB: CVPixelBuffer?
+            let st = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dstPB)
+            if st == kCVReturnSuccess, let dst = dstPB {
+                let dstBox = SendablePixelBuffer(dst)
+                Task.detached(priority: .userInteractive) { [weak self] in
+                    defer {
+                        self?.lock.withLock { self?.inFlight = false }
+                    }
+                    do {
+                        if wantMode == 1, let prev = prevPB {
+                            let prevF = VTFrameProcessorFrame(buffer: prev.buffer, presentationTimeStamp: CMTime(value: 0, timescale: 1000))
+                            let currF = VTFrameProcessorFrame(buffer: currPB.buffer, presentationTimeStamp: CMTime(value: 16, timescale: 1000))
+                            let outF = VTFrameProcessorFrame(buffer: dstBox.buffer, presentationTimeStamp: CMTime(value: 8, timescale: 1000))
+                            if let prevF, let currF, let outF,
+                               let params = VTLowLatencyFrameInterpolationParameters(
+                                   sourceFrame: currF,
+                                   previousFrame: prevF,
+                                   interpolationPhase: [max(0.05, min(0.95, alpha))],
+                                   destinationFrames: [outF]
+                               ) {
+                                try await procBox.processor.process(parameters: params)
+                                self?.lock.withLock { self?.latestOutput = dstBox }
+                            }
+                        } else if wantMode == 2 {
+                            let srcF = VTFrameProcessorFrame(buffer: currPB.buffer, presentationTimeStamp: .zero)
+                            let outF = VTFrameProcessorFrame(buffer: dstBox.buffer, presentationTimeStamp: .zero)
+                            if let srcF, let outF {
+                                let params = VTLowLatencySuperResolutionScalerParameters(
+                                    sourceFrame: srcF,
+                                    destinationFrame: outF
+                                )
+                                try await procBox.processor.process(parameters: params)
+                                self?.lock.withLock { self?.latestOutput = dstBox }
+                            }
+                        }
+                    } catch {
+                        // Fall back cleanly to Metal SGSR v1 on transient VT errors
+                    }
+                }
+            } else {
+                lock.withLock { inFlight = false }
+            }
+        }
+        return cached
+    }
 }
 
 @MainActor
@@ -340,9 +619,14 @@ private final class BeamStreamMetalRenderer {
 
     struct ColorParams {
         float2 scale;
+        float2 texSize;
+        float2 invTexSize;
         int matrixMode;
         int fullRange;
         int isHDR;
+        int fxMode;
+        float oversampleAlpha;
+        int hasPrev;
     };
 
     struct VSOut {
@@ -352,73 +636,179 @@ private final class BeamStreamMetalRenderer {
 
     vertex VSOut quad_vs(uint vid [[vertex_id]], constant ColorParams &params [[buffer(0)]]) {
         constexpr float2 pos[4] = {
-            float2(-1.0, -1.0),
-            float2( 1.0, -1.0),
-            float2(-1.0,  1.0),
-            float2( 1.0,  1.0),
+            float2(-1.0f, -1.0f),
+            float2( 1.0f, -1.0f),
+            float2(-1.0f,  1.0f),
+            float2( 1.0f,  1.0f),
         };
         constexpr float2 uvs[4] = {
-            float2(0.0, 1.0),
-            float2(1.0, 1.0),
-            float2(0.0, 0.0),
-            float2(1.0, 0.0),
+            float2(0.0f, 1.0f),
+            float2(1.0f, 1.0f),
+            float2(0.0f, 0.0f),
+            float2(1.0f, 0.0f),
         };
         VSOut out;
-        out.position = float4(pos[vid] * params.scale, 0.0, 1.0);
+        out.position = float4(pos[vid] * params.scale, 0.0f, 1.0f);
         out.uv = uvs[vid];
         return out;
+    }
+
+    static inline float sgsr1_l2(float x) {
+        float wa = x - 4.0f;
+        float wb = x * wa - wa;
+        wa *= wa;
+        return wb * wa;
+    }
+
+    static inline float2 sgsr1_wy(float dx, float dy, float c, float std_v) {
+        float x = ((dx * dx) + (dy * dy)) * 0.55f + clamp(fabs(c) * std_v, 0.0f, 1.0f);
+        float w = sgsr1_l2(x);
+        return float2(w, w * c);
+    }
+
+    static inline float sample_y_fx(texture2d<float, access::sample> yTex, sampler s_lin, sampler s_pt, float2 uv, constant ColorParams &p) {
+        float cy = yTex.sample(s_lin, uv).r;
+        if (p.fxMode == 1) {
+            // 5-Tap Clamped Catmull-Rom Bicubic (MIT)
+            float2 sp = uv * p.texSize;
+            float2 tp1 = floor(sp - 0.5f) + 0.5f;
+            float2 f = sp - tp1;
+            float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f));
+            float2 w1 = 1.0f + f * f * (-2.5f + 1.5f * f);
+            float2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));
+            float2 w3 = f * f * (-0.5f + 0.5f * f);
+            float2 w12 = w1 + w2;
+            float2 off12 = w2 / max(w12, float2(1.0e-5f));
+            float2 t0 = (tp1 - 1.0f) * p.invTexSize;
+            float2 t3 = (tp1 + 2.0f) * p.invTexSize;
+            float2 t12 = (tp1 + off12) * p.invTexSize;
+            float c0 = yTex.sample(s_lin, float2(t12.x, t0.y)).r;
+            float c1 = yTex.sample(s_lin, float2(t0.x, t12.y)).r;
+            float c2 = yTex.sample(s_lin, float2(t12.x, t12.y)).r;
+            float c3 = yTex.sample(s_lin, float2(t3.x, t12.y)).r;
+            float c4 = yTex.sample(s_lin, float2(t12.x, t3.y)).r;
+            float wsum = (w12.x * w0.y) + (w0.x * w12.y) + (w12.x * w12.y) + (w3.x * w12.y) + (w12.x * w3.y);
+            float acc = (c0 * (w12.x * w0.y) + c1 * (w0.x * w12.y) + c2 * (w12.x * w12.y) + c3 * (w3.x * w12.y) + c4 * (w12.x * w3.y)) / max(wsum, 1.0e-5f);
+            float mn = min(min(c0, c1), min(c2, min(c3, c4)));
+            float mx = max(max(c0, c1), max(c2, max(c3, c4)));
+            return clamp(acc, mn, mx);
+        }
+        if (p.fxMode == 0) {
+            // Qualcomm SGSR v1 (BSD-3-Clause) 12-tap edge-directed luma reconstruction
+            float2 ic = uv * p.texSize + float2(-0.5f, 0.5f);
+            float2 ip = floor(ic);
+            float2 pl = ic - ip;
+            float2 buv = ip * p.invTexSize;
+            float4 left = yTex.gather(s_pt, buv, int2(0, 0), component::x);
+            float edge_vote = fabs(left.z - left.y) + fabs(cy - left.y) + fabs(cy - left.z);
+            if (edge_vote > (8.0f / 255.0f)) {
+                float2 c2 = (ip + float2(1.0f, 0.0f)) * p.invTexSize;
+                float4 right = yTex.gather(s_pt, c2 + float2(p.invTexSize.x, 0.0f), int2(0, 0), component::x);
+                float4 ud;
+                ud.xy = yTex.gather(s_pt, c2 + float2(0.0f, -p.invTexSize.y), int2(0, 0), component::x).wz;
+                ud.zw = yTex.gather(s_pt, c2 + float2(0.0f,  p.invTexSize.y), int2(0, 0), component::x).yx;
+                float mean = (left.y + left.z + right.x + right.w) * 0.25f;
+                left -= mean; right -= mean; ud -= mean;
+                float cw = cy - mean;
+                float sum = fabs(left.x) + fabs(left.y) + fabs(left.z) + fabs(left.w)
+                          + fabs(right.x) + fabs(right.y) + fabs(right.z) + fabs(right.w)
+                          + fabs(ud.x) + fabs(ud.y) + fabs(ud.z) + fabs(ud.w);
+                float std_v = 2.181818f / max(sum, 1.0e-5f);
+                float2 awy = sgsr1_wy(pl.x,        pl.y + 1.0f, ud.x,    std_v);
+                awy += sgsr1_wy(pl.x - 1.0f, pl.y + 1.0f, ud.y,    std_v);
+                awy += sgsr1_wy(pl.x - 1.0f, pl.y - 2.0f, ud.z,    std_v);
+                awy += sgsr1_wy(pl.x,        pl.y - 2.0f, ud.w,    std_v);
+                awy += sgsr1_wy(pl.x + 1.0f, pl.y - 1.0f, left.x,  std_v);
+                awy += sgsr1_wy(pl.x,        pl.y - 1.0f, left.y,  std_v);
+                awy += sgsr1_wy(pl.x,        pl.y,        left.z,  std_v);
+                awy += sgsr1_wy(pl.x + 1.0f, pl.y,        left.w,  std_v);
+                awy += sgsr1_wy(pl.x - 1.0f, pl.y - 1.0f, right.x, std_v);
+                awy += sgsr1_wy(pl.x - 2.0f, pl.y - 1.0f, right.y, std_v);
+                awy += sgsr1_wy(pl.x - 2.0f, pl.y,        right.z, std_v);
+                awy += sgsr1_wy(pl.x - 1.0f, pl.y,        right.w, std_v);
+                float fy = clamp(2.0f * (awy.y / max(awy.x, 1.0e-5f)),
+                                 min(min(left.y, left.z), min(right.x, right.w)),
+                                 max(max(left.y, left.z), max(right.x, right.w)));
+                float dy = clamp(fy - cw, -23.0f / 255.0f, 23.0f / 255.0f);
+                return saturate(cy + dy);
+            }
+        }
+        return cy;
+    }
+
+    static inline float3 yuv_to_rgb(float y, float2 uv, constant ColorParams &params) {
+        float cb;
+        float cr;
+        if (params.fullRange == 0) {
+            y = (y - 16.0f / 255.0f) * (255.0f / 219.0f);
+            cb = (uv.x - 128.0f / 255.0f) * (255.0f / 224.0f);
+            cr = (uv.y - 128.0f / 255.0f) * (255.0f / 224.0f);
+        } else {
+            cb = uv.x - 0.5f;
+            cr = uv.y - 0.5f;
+        }
+        float r, g, b;
+        if (params.matrixMode == 1) {
+            r = y + 1.402f * cr;
+            g = y - 0.344136f * cb - 0.714136f * cr;
+            b = y + 1.772f * cb;
+        } else if (params.matrixMode == 2) {
+            r = y + 1.4746f * cr;
+            g = y - 0.164553f * cb - 0.571353f * cr;
+            b = y + 1.8814f * cb;
+        } else {
+            r = y + 1.5748f * cr;
+            g = y - 0.187324f * cb - 0.468124f * cr;
+            b = y + 1.8556f * cb;
+        }
+        return (params.isHDR != 0) ? max(float3(r, g, b), float3(0.0f)) : saturate(float3(r, g, b));
     }
 
     fragment float4 nv12_fs(
         VSOut in [[stage_in]],
         texture2d<float, access::sample> yTex [[texture(0)]],
         texture2d<float, access::sample> uvTex [[texture(1)]],
+        texture2d<float, access::sample> prevYTex [[texture(2)]],
+        texture2d<float, access::sample> prevUVTex [[texture(3)]],
         constant ColorParams &params [[buffer(0)]]
     ) {
-        constexpr sampler s(filter::linear, address::clamp_to_edge);
-        float y = yTex.sample(s, in.uv).r;
-        float2 uv = uvTex.sample(s, in.uv).rg;
-        float cb;
-        float cr;
-        if (params.fullRange == 0) {
-            y = (y - 16.0 / 255.0) * (255.0 / 219.0);
-            cb = (uv.x - 128.0 / 255.0) * (255.0 / 224.0);
-            cr = (uv.y - 128.0 / 255.0) * (255.0 / 224.0);
-        } else {
-            cb = uv.x - 0.5;
-            cr = uv.y - 0.5;
+        constexpr sampler s_lin(filter::linear, address::clamp_to_edge);
+        constexpr sampler s_pt(filter::nearest, address::clamp_to_edge);
+        float y = sample_y_fx(yTex, s_lin, s_pt, in.uv, params);
+        float2 uv = uvTex.sample(s_lin, in.uv).rg;
+        float3 currRGB = yuv_to_rgb(y, uv, params);
+        if (params.hasPrev != 0 && params.oversampleAlpha > 0.001f) {
+            float py = prevYTex.sample(s_lin, in.uv).r;
+            float2 puv = prevUVTex.sample(s_lin, in.uv).rg;
+            float3 prevRGB = yuv_to_rgb(py, puv, params);
+            // Static-HUD protection: lock sharp unchanged edges to currRGB
+            float yx = yTex.sample(s_lin, in.uv + float2(params.invTexSize.x, 0.0f)).r;
+            float yy = yTex.sample(s_lin, in.uv + float2(0.0f, params.invTexSize.y)).r;
+            float grad = max(fabs(y - yx), fabs(y - yy));
+            float diff = fabs(y - py);
+            float hudLock = (diff < 0.03f && grad > 0.08f) ? 0.0f : 1.0f;
+            float cutLock = smoothstep(0.32f, 0.12f, diff);
+            currRGB = mix(currRGB, prevRGB, params.oversampleAlpha * hudLock * cutLock);
         }
-        float r;
-        float g;
-        float b;
-        if (params.matrixMode == 1) {
-            // BT.601
-            r = y + 1.402 * cr;
-            g = y - 0.344136 * cb - 0.714136 * cr;
-            b = y + 1.772 * cb;
-        } else if (params.matrixMode == 2) {
-            // BT.2020
-            r = y + 1.4746 * cr;
-            g = y - 0.164553 * cb - 0.571353 * cr;
-            b = y + 1.8814 * cb;
-        } else {
-            // BT.709
-            r = y + 1.5748 * cr;
-            g = y - 0.187324 * cb - 0.468124 * cr;
-            b = y + 1.8556 * cb;
-        }
-        if (params.isHDR != 0) {
-            return float4(max(float3(r, g, b), float3(0.0)), 1.0);
-        }
-        return float4(saturate(float3(r, g, b)), 1.0);
+        return float4(currRGB, 1.0f);
     }
 
     fragment float4 bgra_fs(
         VSOut in [[stage_in]],
-        texture2d<float, access::sample> tex [[texture(0)]]
+        texture2d<float, access::sample> tex [[texture(0)]],
+        texture2d<float, access::sample> prevTex [[texture(1)]],
+        constant ColorParams &params [[buffer(0)]]
     ) {
-        constexpr sampler s(filter::linear, address::clamp_to_edge);
-        return float4(tex.sample(s, in.uv).rgb, 1.0);
+        constexpr sampler s_lin(filter::linear, address::clamp_to_edge);
+        float3 currRGB = tex.sample(s_lin, in.uv).rgb;
+        if (params.hasPrev != 0 && params.oversampleAlpha > 0.001f) {
+            float3 prevRGB = prevTex.sample(s_lin, in.uv).rgb;
+            float3 d = fabs(currRGB - prevRGB);
+            float diff = max(d.r, max(d.g, d.b));
+            float cutLock = smoothstep(0.32f, 0.12f, diff);
+            currRGB = mix(currRGB, prevRGB, params.oversampleAlpha * cutLock);
+        }
+        return float4(currRGB, 1.0f);
     }
     """
 
@@ -455,7 +845,14 @@ private final class BeamStreamMetalRenderer {
         bgraPipeline = try? device.makeRenderPipelineState(descriptor: bgraDesc)
     }
 
-    func render(pixelBuffer spb: SendablePixelBuffer, to layer: CAMetalLayer, isHDR10: Bool) {
+    func render(
+        pixelBuffer spb: SendablePixelBuffer,
+        prevPixelBuffer prevSPB: SendablePixelBuffer? = nil,
+        oversampleAlpha: Float = 0.0,
+        fxMode: Int32 = 0,
+        to layer: CAMetalLayer,
+        isHDR10: Bool
+    ) {
         let pb = spb.buffer
         var useHDR = isHDR10
         if !useHDR, let tf = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nil) {
@@ -505,7 +902,20 @@ private final class BeamStreamMetalRenderer {
                 matrixMode = 2
             }
         }
-        var params = BeamStreamColorParams(scale: scale, matrixMode: matrixMode, fullRange: isFullRange ? 1 : 0, isHDR: useHDR ? 1 : 0)
+        let upscaling = (Int(dSize.width) > vw || Int(dSize.height) > vh)
+        let effFX: Int32 = upscaling ? fxMode : 3
+        let wantPrev = (prevSPB != nil && oversampleAlpha > 0.001)
+        var params = BeamStreamColorParams(
+            scale: scale,
+            texSize: SIMD2<Float>(Float(vw), Float(vh)),
+            invTexSize: SIMD2<Float>(1.0 / Float(vw), 1.0 / Float(vh)),
+            matrixMode: matrixMode,
+            fullRange: isFullRange ? 1 : 0,
+            isHDR: useHDR ? 1 : 0,
+            fxMode: effFX,
+            oversampleAlpha: wantPrev ? min(0.5, max(0.0, oversampleAlpha)) : 0.0,
+            hasPrev: 0
+        )
 
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = drawable.texture
@@ -529,23 +939,59 @@ private final class BeamStreamMetalRenderer {
                let yCV, let uvCV,
                let yTex = CVMetalTextureGetTexture(yCV),
                let uvTex = CVMetalTextureGetTexture(uvCV) {
+                var pyCV: CVMetalTexture?
+                var puvCV: CVMetalTexture?
+                var pyTex: MTLTexture = yTex
+                var puvTex: MTLTexture = uvTex
+                var heldPrevPB: CVPixelBuffer?
+                if wantPrev, let prevBuf = prevSPB?.buffer,
+                   CVPixelBufferGetPixelFormatType(prevBuf) == fmt,
+                   CVPixelBufferGetWidth(prevBuf) == vw, CVPixelBufferGetHeight(prevBuf) == vh {
+                    let ps1 = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, prevBuf, nil, yFmt, vw, vh, 0, &pyCV)
+                    let ps2 = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, prevBuf, nil, uvFmt, uvW, uvH, 1, &puvCV)
+                    if ps1 == kCVReturnSuccess, ps2 == kCVReturnSuccess,
+                       let pyCV, let puvCV,
+                       let tpy = CVMetalTextureGetTexture(pyCV),
+                       let tpuv = CVMetalTextureGetTexture(puvCV) {
+                        pyTex = tpy
+                        puvTex = tpuv
+                        heldPrevPB = prevBuf
+                        params.hasPrev = 1
+                    }
+                }
                 enc.setRenderPipelineState(pso)
                 enc.setVertexBytes(&params, length: MemoryLayout<BeamStreamColorParams>.stride, index: 0)
                 enc.setFragmentBytes(&params, length: MemoryLayout<BeamStreamColorParams>.stride, index: 0)
                 enc.setFragmentTexture(yTex, index: 0)
                 enc.setFragmentTexture(uvTex, index: 1)
+                enc.setFragmentTexture(pyTex, index: 2)
+                enc.setFragmentTexture(puvTex, index: 3)
                 enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-                hold = SendableMetalTextures(pb: pb, yTex: yCV, uvTex: uvCV)
+                hold = SendableMetalTextures(pb: pb, yTex: yCV, uvTex: uvCV, prevPB: heldPrevPB, prevYTex: pyCV, prevUVTex: puvCV)
             }
         } else if let pso = bgraPipeline {
             var bgraCV: CVMetalTexture?
             let s = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pb, nil, .bgra8Unorm, vw, vh, 0, &bgraCV)
             if s == kCVReturnSuccess, let bgraCV, let tex = CVMetalTextureGetTexture(bgraCV) {
+                var pbgraCV: CVMetalTexture?
+                var ptex: MTLTexture = tex
+                var heldPrevPB: CVPixelBuffer?
+                if wantPrev, let prevBuf = prevSPB?.buffer,
+                   CVPixelBufferGetWidth(prevBuf) == vw, CVPixelBufferGetHeight(prevBuf) == vh {
+                    let ps = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, prevBuf, nil, .bgra8Unorm, vw, vh, 0, &pbgraCV)
+                    if ps == kCVReturnSuccess, let pbgraCV, let pt = CVMetalTextureGetTexture(pbgraCV) {
+                        ptex = pt
+                        heldPrevPB = prevBuf
+                        params.hasPrev = 1
+                    }
+                }
                 enc.setRenderPipelineState(pso)
                 enc.setVertexBytes(&params, length: MemoryLayout<BeamStreamColorParams>.stride, index: 0)
+                enc.setFragmentBytes(&params, length: MemoryLayout<BeamStreamColorParams>.stride, index: 0)
                 enc.setFragmentTexture(tex, index: 0)
+                enc.setFragmentTexture(ptex, index: 1)
                 enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-                hold = SendableMetalTextures(pb: pb, yTex: bgraCV, uvTex: nil)
+                hold = SendableMetalTextures(pb: pb, yTex: bgraCV, uvTex: nil, prevPB: heldPrevPB, prevYTex: pbgraCV, prevUVTex: nil)
             }
         }
 
@@ -628,13 +1074,19 @@ private final class BeamStreamWorker: @unchecked Sendable {
     private var videoDrainScheduled = false
     private var decodedRing: [DecodedFrame] = []
     private let maxDecodedRing = 3
+    private let minTargetQueueDepth: Int
     private let maxTargetQueueDepth: Int
     private let hardMaxTotalQueue: Int
-    private var targetQueueDepth: Int = 6
+    private var targetQueueDepth: Int = 2
     private var isPrimed: Bool = false
     private var firstQueuedTime: CFAbsoluteTime = 0
     private var lastBurstArrivalTime: CFAbsoluteTime = 0
     private var lastPresentTargetTS: CFTimeInterval = 0
+    private var prevDisplayedPB: SendablePixelBuffer?
+    private var currDisplayedPB: SendablePixelBuffer?
+    private var arrivalGapsMs: [Double] = [Double](repeating: 0.0, count: 64)
+    private var arrivalGapIdx: Int = 0
+    private var arrivalGapCount: Int = 0
     private var minTotalQueueInWindow: Int = Int.max
     private var pendingTrimFrames: Int = 0
     private var stallsInWindow: Int = 0
@@ -679,15 +1131,18 @@ private final class BeamStreamWorker: @unchecked Sendable {
         self.virtualInput.playerIdx = min(3, assignedPlayer)
         self.stats.streamFPS = max(30, min(120, initialFPS))
         if tunnelURL != nil {
-            self.targetQueueDepth = 8
+            self.minTargetQueueDepth = 3
+            self.targetQueueDepth = 6
             self.maxTargetQueueDepth = 20
             self.hardMaxTotalQueue = 36
-            self.stats.targetDepth = 8
+            self.stats.targetDepth = 6
         } else {
-            self.targetQueueDepth = 6
+            // 64-sample P95 adaptive LAN pacer: starts at 2 and relaxes to 1 on clean LAN UDP (cutting ~66 ms latency)
+            self.minTargetQueueDepth = 1
+            self.targetQueueDepth = 2
             self.maxTargetQueueDepth = 14
             self.hardMaxTotalQueue = 28
-            self.stats.targetDepth = 6
+            self.stats.targetDepth = 2
         }
     }
 
@@ -761,6 +1216,10 @@ private final class BeamStreamWorker: @unchecked Sendable {
             compressedQueue.removeAll()
             videoDrainScheduled = false
             decodedRing.removeAll()
+            prevDisplayedPB = nil
+            currDisplayedPB = nil
+            arrivalGapIdx = 0
+            arrivalGapCount = 0
             isPrimed = false
             firstQueuedTime = 0
             lastBurstArrivalTime = 0
@@ -775,12 +1234,23 @@ private final class BeamStreamWorker: @unchecked Sendable {
         closeSocket()
     }
 
-    func consumeNextFrame(targetTimestamp: CFTimeInterval) -> (UInt32, SendablePixelBuffer)? {
+    struct PacedFrame {
+        let frameID: UInt32?
+        let prevPB: SendablePixelBuffer?
+        let currPB: SendablePixelBuffer
+        let oversampleAlpha: Float
+    }
+
+    func consumeNextFramePaced(targetTimestamp: CFTimeInterval) -> PacedFrame? {
         let now = CFAbsoluteTimeGetCurrent()
-        let (result, shouldWakeDecoder): ((UInt32, SendablePixelBuffer)?, Bool) = lock.withLock {
+        let (result, shouldWakeDecoder): (PacedFrame?, Bool) = lock.withLock {
             let basePeriod = 1.0 / Double(max(30, stats.streamFPS))
-            // Drift-free hardware vsync divider: fires every tick at 60 Hz and strictly every 2nd tick if UIKit boosts to 120 Hz.
+            // On 120 Hz ProMotion intermediate ticks, emit a fractional dual-frame oversample blend instead of dropping the tick.
             if lastPresentTargetTS > 0 && (targetTimestamp - lastPresentTargetTS) < (basePeriod * 0.72) {
+                if let curr = currDisplayedPB, let prev = prevDisplayedPB {
+                    let frac = Float(min(0.5, max(0.0, (targetTimestamp - lastPresentTargetTS) / basePeriod)))
+                    return (PacedFrame(frameID: nil, prevPB: prev, currPB: curr, oversampleAlpha: frac), false)
+                }
                 return (nil, false)
             }
 
@@ -793,7 +1263,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
                     videoDrainScheduled = true
                     wake = true
                 }
-                if decodedRing.count >= min(2, targetQueueDepth) && (totalQueued >= targetQueueDepth || waited >= 0.260) {
+                if decodedRing.count >= min(2, targetQueueDepth) && (totalQueued >= targetQueueDepth || waited >= 0.200) {
                     isPrimed = true
                     minTotalQueueInWindow = totalQueued
                 } else {
@@ -830,6 +1300,9 @@ private final class BeamStreamWorker: @unchecked Sendable {
             }
 
             let frame = decodedRing.removeFirst()
+            let prev = currDisplayedPB
+            prevDisplayedPB = prev
+            currDisplayedPB = frame.pb
             lastPresentTargetTS = targetTimestamp
             lastFrameID = frame.frameID
             stats.queueDepth = compressedQueue.count + decodedRing.count
@@ -840,7 +1313,7 @@ private final class BeamStreamWorker: @unchecked Sendable {
                 videoDrainScheduled = true
                 wake = true
             }
-            return ((frame.frameID, frame.pb), wake)
+            return (PacedFrame(frameID: frame.frameID, prevPB: prev, currPB: frame.pb, oversampleAlpha: 0.0), wake)
         }
         if shouldWakeDecoder {
             videoQueue.async { [weak self] in
@@ -879,21 +1352,30 @@ private final class BeamStreamWorker: @unchecked Sendable {
         return lock.withLock {
             if now - lastJitterEvalTime >= 2.0 {
                 let framePeriodMs = 1000.0 / Double(max(30, stats.streamFPS))
-                let jitterMs = max(0.0, maxGapMsInWindow - framePeriodMs)
+                let p95GapMs: Double
+                if arrivalGapCount >= 4 {
+                    var copy = Array(arrivalGapsMs[0..<arrivalGapCount])
+                    copy.sort()
+                    p95GapMs = copy[Int(Double(copy.count - 1) * 0.95)]
+                } else {
+                    p95GapMs = maxGapMsInWindow
+                }
+                let jitterMs = max(0.0, p95GapMs - framePeriodMs)
                 stats.jitterUs = UInt32(min(Double(UInt32.max), jitterMs * 1000.0))
                 stats.stallsInLastWindow = stallsInWindow
-                let needed = min(maxTargetQueueDepth, max(3, Int(ceil(jitterMs / framePeriodMs)) + 2))
+                let headroom = isTunnelMode ? 2 : 1
+                let needed = min(maxTargetQueueDepth, max(minTargetQueueDepth, Int(ceil(jitterMs / framePeriodMs)) + headroom))
                 if needed > targetQueueDepth {
                     targetQueueDepth = needed
                     quietSeconds = 0
                 } else if starveCountInWindow == 0 && stallsInWindow == 0 {
                     let curTotal = compressedQueue.count + decodedRing.count
-                    if minTotalQueueInWindow != Int.max && minTotalQueueInWindow > 3 && curTotal > targetQueueDepth + 1 {
+                    if minTotalQueueInWindow != Int.max && minTotalQueueInWindow > minTargetQueueDepth && curTotal > targetQueueDepth + 1 {
                         pendingTrimFrames = 1
                     }
                     if needed < targetQueueDepth {
                         quietSeconds += 2
-                        if quietSeconds >= 8 && targetQueueDepth > 3 {
+                        if quietSeconds >= 4 && targetQueueDepth > minTargetQueueDepth {
                             targetQueueDepth -= 1
                             quietSeconds = 0
                         }
@@ -1721,13 +2203,17 @@ private final class BeamStreamWorker: @unchecked Sendable {
             // Measure true network frame arrival jitter BEFORE VTDecompressionSession so decoder backpressure never pollutes it.
             if lastBurstArrivalTime > 0 {
                 let gapMs = (now - lastBurstArrivalTime) * 1000.0
-                if gapMs >= 3.0 {
-                    if gapMs > maxGapMsInWindow && gapMs < 1000.0 {
+                if gapMs >= 3.0 && gapMs < 1000.0 {
+                    arrivalGapsMs[arrivalGapIdx] = gapMs
+                    arrivalGapIdx = (arrivalGapIdx + 1) & 63
+                    if arrivalGapCount < 64 { arrivalGapCount += 1 }
+                    if gapMs > maxGapMsInWindow {
                         maxGapMsInWindow = gapMs
                     }
                     let framePeriodMs = 1000.0 / Double(max(30, stats.streamFPS))
-                    if gapMs > framePeriodMs * 1.8 && gapMs < 500.0 {
-                        let needed = min(maxTargetQueueDepth, max(3, Int(ceil((gapMs - framePeriodMs) / framePeriodMs)) + 2))
+                    if gapMs > framePeriodMs * 2.0 && gapMs < 500.0 {
+                        let headroom = isTunnelMode ? 2 : 1
+                        let needed = min(maxTargetQueueDepth, max(minTargetQueueDepth, Int(ceil((gapMs - framePeriodMs) / framePeriodMs)) + headroom))
                         if needed > targetQueueDepth {
                             targetQueueDepth = needed
                             quietSeconds = 0

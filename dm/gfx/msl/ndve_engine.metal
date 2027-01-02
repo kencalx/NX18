@@ -362,3 +362,104 @@ kernel void unpack_ane_out(texture2d<float, access::read> rgba_cur [[texture(0)]
         dst.write(cur[s] + d * gate, p);
     }
 }
+
+// ArtCNN C4F16 Luma-1ch ANE (3.01 ms on ANE, 0% GPU): pack 2x2-averaged BT.709 luma into [1, 1, 540, 960] FP16
+kernel void pack_artcnn_luma(texture2d<float, access::read> img [[texture(0)]],
+                             device half *y_out [[buffer(1)]],
+                             constant LayerArgs &a [[buffer(4)]],
+                             uint2 g [[thread_position_in_grid]]) {
+    if (g.x >= a.W || g.y >= a.H) return;
+    float y_sum = 0.0f;
+    for (uint s = 0u; s < 4u; s++) {
+        const float3 rgb = img.read(uint2(2u * g.x + (s & 1u), 2u * g.y + (s >> 1u))).rgb;
+        y_sum += dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    }
+    y_out[(ulong)g.y * (ulong)a.W + (ulong)g.x] = half(y_sum * 0.25f);
+}
+
+// ArtCNN C4F16 Luma-1ch ANE unpack: fuse [1, 1, 1080, 1920] FP16 SR luma with source chroma + scene-cut coherence gate
+kernel void unpack_artcnn_luma(texture2d<float, access::read> rgba_cur [[texture(0)]],
+                               texture2d<float, access::read> rgba_ref [[texture(1)]],
+                               texture2d<float, access::write> dst [[texture(2)]],
+                               device const half *y_sr_buf [[buffer(0)]],
+                               constant uint &flags [[buffer(1)]],
+                               uint2 g [[thread_position_in_grid]]) {
+    const uint w = rgba_cur.get_width(), h = rgba_cur.get_height();
+    if (g.x >= w || g.y >= h) return;
+    const float4 cur = rgba_cur.read(g);
+    float gate = 1.0f;
+    if ((flags & 1u) == 0u) {
+        const float3 diff = abs(cur.rgb - rgba_ref.read(g).rgb);
+        const float md = max(diff.x, max(diff.y, diff.z));
+        gate = clamp(1.0f - 8.0f * md, 0.0f, 1.0f);
+    }
+    const float y_cur = dot(cur.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    const float y_sr = clamp(float(y_sr_buf[(ulong)g.y * (ulong)w + (ulong)g.x]), 0.0f, 1.0f);
+    const float dy = (y_sr - y_cur) * gate;
+    dst.write(float4(clamp(cur.rgb + dy, 0.0f, 1.0f), cur.a), g);
+}
+
+// Qualcomm SGSR v1 (BSD-3-Clause) 1-pass movie spatial scale (1920x1080 -> 2560x1440 / 2048x1152) with optional vertical flip
+struct NdveSgsrParams { uint2 src_size; uint2 dst_size; uint flip; uint pad; };
+static inline float ndve_sgsr_l2(float x) {
+    float wa = x - 4.0f;
+    float wb = x * wa - wa;
+    wa *= wa;
+    return wb * wa;
+}
+static inline float2 ndve_sgsr_wy(float dx, float dy, float c, float std_v) {
+    float x = ((dx * dx) + (dy * dy)) * 0.55f + clamp(fabs(c) * std_v, 0.0f, 1.0f);
+    float w = ndve_sgsr_l2(x);
+    return float2(w, w * c);
+}
+kernel void ndve_sgsr1_scale(texture2d<float, access::sample> src [[texture(0)]],
+                             texture2d<float, access::write> dst [[texture(1)]],
+                             constant NdveSgsrParams &p [[buffer(0)]],
+                             uint2 g [[thread_position_in_grid]]) {
+    if (g.x >= p.dst_size.x || g.y >= p.dst_size.y) return;
+    constexpr sampler s_lin(coord::normalized, filter::linear, address::clamp_to_edge);
+    constexpr sampler s_pt(coord::normalized, filter::nearest, address::clamp_to_edge);
+    float2 inv_src = 1.0f / float2(p.src_size);
+    float2 uv = (float2(g) + 0.5f) / float2(p.dst_size);
+    if (p.flip != 0u) uv.y = 1.0f - uv.y;
+    float4 color = src.sample(s_lin, uv, level(0.0f));
+    float2 img_coord = uv * float2(p.src_size) + float2(-0.5f, 0.5f);
+    float2 img_px = floor(img_coord);
+    float2 pl = img_coord - img_px;
+    float2 base_uv = img_px * inv_src;
+    float4 left = src.gather(s_pt, base_uv, int2(0, 0), component::y);
+    float edge_vote = fabs(left.z - left.y) + fabs(color.y - left.y) + fabs(color.y - left.z);
+    if (edge_vote > (8.0f / 255.0f)) {
+        float2 c2 = (img_px + float2(1.0f, 0.0f)) * inv_src;
+        float4 right = src.gather(s_pt, c2 + float2(inv_src.x, 0.0f), int2(0, 0), component::y);
+        float4 up_down;
+        up_down.xy = src.gather(s_pt, c2 + float2(0.0f, -inv_src.y), int2(0, 0), component::y).wz;
+        up_down.zw = src.gather(s_pt, c2 + float2(0.0f,  inv_src.y), int2(0, 0), component::y).yx;
+        float mean = (left.y + left.z + right.x + right.w) * 0.25f;
+        left -= mean; right -= mean; up_down -= mean;
+        float cw = color.y - mean;
+        float sum = fabs(left.x) + fabs(left.y) + fabs(left.z) + fabs(left.w)
+                  + fabs(right.x) + fabs(right.y) + fabs(right.z) + fabs(right.w)
+                  + fabs(up_down.x) + fabs(up_down.y) + fabs(up_down.z) + fabs(up_down.w);
+        float std_v = 2.181818f / max(sum, 1.0e-5f);
+        float2 awy = ndve_sgsr_wy(pl.x,        pl.y + 1.0f, up_down.x, std_v);
+        awy += ndve_sgsr_wy(pl.x - 1.0f, pl.y + 1.0f, up_down.y, std_v);
+        awy += ndve_sgsr_wy(pl.x - 1.0f, pl.y - 2.0f, up_down.z, std_v);
+        awy += ndve_sgsr_wy(pl.x,        pl.y - 2.0f, up_down.w, std_v);
+        awy += ndve_sgsr_wy(pl.x + 1.0f, pl.y - 1.0f, left.x,    std_v);
+        awy += ndve_sgsr_wy(pl.x,        pl.y - 1.0f, left.y,    std_v);
+        awy += ndve_sgsr_wy(pl.x,        pl.y,        left.z,    std_v);
+        awy += ndve_sgsr_wy(pl.x + 1.0f, pl.y,        left.w,    std_v);
+        awy += ndve_sgsr_wy(pl.x - 1.0f, pl.y - 1.0f, right.x,   std_v);
+        awy += ndve_sgsr_wy(pl.x - 2.0f, pl.y - 1.0f, right.y,   std_v);
+        awy += ndve_sgsr_wy(pl.x - 2.0f, pl.y,        right.z,   std_v);
+        awy += ndve_sgsr_wy(pl.x - 1.0f, pl.y,        right.w,   std_v);
+        float final_y = awy.y / max(awy.x, 1.0e-5f);
+        float max_y = max(max(left.y, left.z), max(right.x, right.w));
+        float min_y = min(min(left.y, left.z), min(right.x, right.w));
+        final_y = clamp(2.0f * final_y, min_y, max_y);
+        float delta_y = clamp(final_y - cw, -23.0f / 255.0f, 23.0f / 255.0f);
+        color.rgb = clamp(color.rgb + delta_y, 0.0f, 1.0f);
+    }
+    dst.write(float4(color.rgb, 1.0f), g);
+}

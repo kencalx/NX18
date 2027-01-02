@@ -62,6 +62,12 @@ static int ane_resolve_classes(void) {
 #else
 #define NVN_ANE_HAVE_NDVE_TPL 0
 #endif
+#if __has_include("nvn_artcnn_ane_tpl.h")
+#include "nvn_artcnn_ane_tpl.h"
+#define NVN_ANE_HAVE_ARTCNN_TPL 1
+#else
+#define NVN_ANE_HAVE_ARTCNN_TPL 0
+#endif
 
 enum { NVN_ANE_SLOT_CACHE = 4 };
 
@@ -472,6 +478,77 @@ nvn_ane_model_t *nvn_ane_compile_ndve(const void *nvn_w_0x3c320,
         if (!cached_on_disk) {
             [fm removeItemAtURL:load_url error:nil];
         }
+        return ane_wrap_model(model);
+    }
+#endif
+}
+
+nvn_ane_model_t *nvn_ane_compile_artcnn_luma(int *out_cache_hit) {
+    if (out_cache_hit) *out_cache_hit = 0;
+#if !NVN_ANE_HAVE_ARTCNN_TPL
+    return NULL;
+#else
+    @autoreleasepool {
+        if (!nvn_ane_available()) return NULL;
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *cache_name = [NSString stringWithFormat:@"nx18_artcnn_ane_%s.mlmodelc", ARTCNN_ANE_TPL_HASH];
+        NSString *cache_path = [ane_temp_dir_canonical() stringByAppendingPathComponent:cache_name];
+        NSString *sentinel = [cache_path stringByAppendingPathComponent:@"coremldata.bin"];
+
+        if ([fm fileExistsAtPath:sentinel]) {
+            NSError *e = nil;
+            MLModel *cached = ane_load_url([NSURL fileURLWithPath:cache_path isDirectory:YES], &e);
+            if (cached) {
+                if (out_cache_hit) *out_cache_hit = 1;
+                return ane_wrap_model(cached);
+            }
+            [fm removeItemAtPath:cache_path error:nil];
+        }
+
+        NSString *pkg_path = [NSString stringWithFormat:@"%@/nx18_artcnn_pkg_%s_%d_%llu.mlpackage",
+                              ane_temp_dir_canonical(), ARTCNN_ANE_TPL_HASH, (int)getpid(), (unsigned long long)ane_stamp_ns()];
+        NSError *e = nil;
+        BOOL ok = [fm createDirectoryAtPath:pkg_path withIntermediateDirectories:YES attributes:nil error:&e];
+        for (unsigned int i = 0; ok && i < ARTCNN_ANE_TPL_FILE_COUNT; i++) {
+            NSString *rel = [NSString stringWithUTF8String:k_artcnn_ane_tpl_files[i].rel_path];
+            NSString *full = [pkg_path stringByAppendingPathComponent:rel];
+            NSString *parent = [full stringByDeletingLastPathComponent];
+            ok = [fm createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:&e];
+            if (ok) {
+                NSData *d = [NSData dataWithBytesNoCopy:(void *)k_artcnn_ane_tpl_files[i].data
+                                                 length:k_artcnn_ane_tpl_files[i].len
+                                           freeWhenDone:NO];
+                ok = [d writeToFile:full options:0 error:&e];
+            }
+        }
+        if (!ok) { [fm removeItemAtPath:pkg_path error:nil]; return NULL; }
+
+        __block NSURL *compiled_url = nil;
+        __block NSError *comp_err = nil;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [(id<NvnAneMLModelMeta>)g_cls_MLModel compileModelAtURL:[NSURL fileURLWithPath:pkg_path isDirectory:YES]
+                 completionHandler:^(NSURL *url, NSError *err) {
+                     compiled_url = url;
+                     comp_err = err;
+                     dispatch_semaphore_signal(sem);
+                 }];
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        [fm removeItemAtPath:pkg_path error:nil];
+        if (!compiled_url || comp_err) return NULL;
+
+        NSURL *cache_url = [NSURL fileURLWithPath:cache_path isDirectory:YES];
+        NSURL *load_url = compiled_url;
+        int cached_on_disk = 0;
+        if (rename(compiled_url.fileSystemRepresentation, cache_path.fileSystemRepresentation) == 0) {
+            load_url = cache_url;
+            cached_on_disk = 1;
+        } else if ([fm fileExistsAtPath:sentinel]) {
+            [fm removeItemAtURL:compiled_url error:nil];
+            load_url = cache_url;
+            cached_on_disk = 1;
+        }
+        MLModel *model = ane_load_url(load_url, &e);
+        if (!cached_on_disk) [fm removeItemAtURL:load_url error:nil];
         return ane_wrap_model(model);
     }
 #endif

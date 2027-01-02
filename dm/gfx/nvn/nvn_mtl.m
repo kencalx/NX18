@@ -62,6 +62,7 @@ __asm__(".linker_option \"-framework\", \"CoreVideo\"");
 #include "nvn_pso_retry.h"   // when a pipeline the compiler service crashed on is built again (pso_get_)
 #include "nvn_pso_guard.h"   // the crash guard of the pipeline archive bundled with the app (pso_bundle_open)
 #include "nvn_upscale_pick.h"   // the in-game menu's Upscaling (fx_mode)
+#include "nvn_artcnn_weights.h" // ArtCNN C4F16 trained FP16 weights for Metal 4.1 MPP neural SR (UP_ARTCNN)
 #include "nvn_gpu_diag.h"   // the GPU busy time of the Metal 4 queue's command buffers, overlaps merged (g_gpu_busy, gpu_busy_note)
 #include "nvn_crop_area.h"   // the present crop's size line (present_crop_note), logging only
 #include "nvn_pass_alt.h"   // a pass drawn every other frame (profile key pass_alternate, DM_NVN_PASS_ALT)
@@ -40740,6 +40741,14 @@ static void mfx_order(void) {
     atomic_store_explicit(&g_last_end_relaxed, 0, memory_order_relaxed);   // upstream's place for the clear; dlss_eval and up_mfx_encode keep NX 18's own clear after the scaler too (on purpose: the scaler is encoded between)
 }
 static void fg_capture_dlss(const p_dlss *a, id<MTLTexture> dep, id<MTLTexture> mot, NSUInteger iw, NSUInteger ih, NSUInteger ow, NSUInteger oh, int reset);   // frame generation (nvn_framegen.inc)
+static int g_up_mfx_spatial_alg;   // 0=metalfx, 2=sgsr2, 16=sgsr1, 32=catmull5, 64=fsr1 (DM_UPSCALER)
+static int up_mfx_on(void);
+static int up_sgsr2_encode(id<MTLTexture> col, id<MTLTexture> dep, id<MTLTexture> vel, id<MTLTexture> out, id<MTLTexture> react,
+                           const NVNcopyRegion *ir, const NVNcopyRegion *orr, int root, int enc_out, int drev, int reset,
+                           float vsx, float vsy, float jx, float jy, int dep_ox, int dep_oy, int mv_ox, int mv_oy);
+static id<MTLTexture> dlss_auto_reactive_tex(NSUInteger w, NSUInteger h, MTLPixelFormat col_pf, id<MTLTexture> __strong *out_prev);
+static void dlss_auto_reactive_encode(id<MTL4CommandBuffer> cb, id<MTLTexture> col, id<MTLTexture> prev_col, id<MTLTexture> react_out,
+                                      int col_ox, int col_oy, NSUInteger iw, NSUInteger ih, int reset);
 static void dlss_eval(const p_dlss *c) {
     rp_flush();   // the passes before it land first: they write its inputs
     if (c->tex[DLSS_DEPTH] && c->tex[DLSS_DEPTH]->serial) lsy_prof_disq(c->tex[DLSS_DEPTH]->serial);
@@ -40830,7 +40839,10 @@ static void dlss_eval(const p_dlss *c) {
     // Diagnostic DM_NVN_DLSS_BILINEAR=1 (off by default): every evaluation takes the bilinear stand-in below, to tell MetalFX's part in a GPU fault or stall
     static int bilinear = -1; if (bilinear < 0) { const char *be = getenv("DM_NVN_DLSS_BILINEAR"); bilinear = be && atoi(be); if (bilinear) MLOG("DM_NVN_DLSS_BILINEAR: DLSS drawn bilinear (diagnostic)"); }
     p_dlss a = uc;
+    (void)up_mfx_on();
     dlss_scaler *e = NULL;
+    int used_auto_react = 0;
+    id<MTLTexture> auto_react_prev = nil;
     if (dep && mot && !bilinear) {
         int dep_ok = a.base[DLSS_DEPTH][0] >= 0 && a.base[DLSS_DEPTH][1] >= 0 && (NSUInteger)a.base[DLSS_DEPTH][0] + iw <= dep.width && (NSUInteger)a.base[DLSS_DEPTH][1] + ih <= dep.height;
         int mx = a.base[DLSS_MOTION][0], my = a.base[DLSS_MOTION][1];
@@ -40850,7 +40862,27 @@ static void dlss_eval(const p_dlss *c) {
                                                (unsigned long)dep.width, (unsigned long)dep.height, a.base[DLSS_DEPTH][0], a.base[DLSS_DEPTH][1],
                                                (unsigned long)mot.width, (unsigned long)mot.height, mx, my, (unsigned long)iw, (unsigned long)ih, (unsigned long)mw, (unsigned long)mh);
         } else {
+            // Opt-in Qualcomm SGSR v2 2-pass TBDR TAAU (DM_UPSCALER=sgsr2): 7.7x faster than MetalFX Temporal when depth+motion are valid
+            if (g_up_mfx_spatial_alg == 2 && (a.flags & DLSS_F_MV_LOW_RES) &&
+                (col.usage & MTLTextureUsageShaderRead) && (dep.usage & MTLTextureUsageShaderRead) && (mot.usage & MTLTextureUsageShaderRead) &&
+                (out.usage & MTLTextureUsageShaderWrite) && pf_srgb_linear(out.pixelFormat) == MTLPixelFormatInvalid) {
+                if (fg_on()) fg_capture_dlss(&a, dep, mot, iw, ih, ow, oh, a.reset);
+                NVNcopyRegion s_ir = {a.base[DLSS_COLOR][0], a.base[DLSS_COLOR][1], 0, (int)iw, (int)ih, 1};
+                NVNcopyRegion s_or = {a.base[DLSS_OUTPUT][0], a.base[DLSS_OUTPUT][1], 0, (int)ow, (int)oh, 1};
+                int dlss_full_s = !a.base[DLSS_OUTPUT][0] && !a.base[DLSS_OUTPUT][1] && ow == out.width && oh == out.height;
+                fam_prepare_write(out, dlss_full_s);
+                if (up_sgsr2_encode(col, dep, mot, out, bias, &s_ir, &s_or, 0, 0, (a.flags & DLSS_F_DEPTH_INVERTED) != 0, a.reset,
+                                    a.mv[0], a.mv[1], a.jitter[0], a.jitter[1], a.base[DLSS_DEPTH][0], a.base[DLSS_DEPTH][1], mx, my)) {
+                    nx_fg_note_upscale_out(out);
+                    return;
+                }
+            }
+            if (!bias && (col.usage & MTLTextureUsageShaderRead) && !tex_lossy(col) && col.textureType == MTLTextureType2D) {
+                id<MTLTexture> ar = dlss_auto_reactive_tex(iw, ih, col.pixelFormat, &auto_react_prev);
+                if (ar) { bias = ar; used_auto_react = 1; }
+            }
             e = dlss_scaler_for_ex(&a, col, dep, mot, out, bias, iw, ih, ow, oh);
+            if (!e || !e->mask) { used_auto_react = 0; auto_react_prev = nil; }
         }
     }
     int keep_alpha = (mtl_pf_chmask(out.pixelFormat) & 8) != 0;
@@ -40872,8 +40904,8 @@ static void dlss_eval(const p_dlss *c) {
     MTLTextureUsage mot_use = sc.motionTextureUsage | (fg_on() && !(a.flags & DLSS_F_MV_LOW_RES) ? MTLTextureUsageShaderRead : 0);
     if ((mot.usage & mot_use) != mot_use) mot = tex_upgrade(c->tex[DLSS_MOTION], mot, mot_use, mot.pixelFormat);
     if ((out.usage & out_use) != out_use || tex_lossy(out)) out = tex_upgrade(c->tex[DLSS_OUTPUT], out, out_use, out.pixelFormat);
-    if (!e->mask) bias = nil;
-    if (bias && (bias.usage & sc.reactiveMaskTextureUsage) != sc.reactiveMaskTextureUsage) bias = tex_upgrade(c->tex[DLSS_BIAS], bias, sc.reactiveMaskTextureUsage, bias.pixelFormat);
+    if (!e->mask) { bias = nil; used_auto_react = 0; }
+    if (bias && !used_auto_react && (bias.usage & sc.reactiveMaskTextureUsage) != sc.reactiveMaskTextureUsage) bias = tex_upgrade(c->tex[DLSS_BIAS], bias, sc.reactiveMaskTextureUsage, bias.pixelFormat);
     id<MTLTexture> expo = c->tex[DLSS_EXPOSURE] ? tex_mtl(c->tex[DLSS_EXPOSURE]) : nil;
     if (fg_on()) fg_capture_dlss(&a, dep, mot, iw, ih, ow, oh, a.reset || e->fresh);   // frame generation's depth and motion (copies/resamples, so the game may reuse its textures)
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }   // a usage upgrade copies through it
@@ -40904,12 +40936,15 @@ static void dlss_eval(const p_dlss *c) {
     const int need_ane_guard = (e->ane_wh != wh_key);
     e->ane_wh = wh_key;
     rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {
+        if (used_auto_react && bias && auto_react_prev) {
+            dlss_auto_reactive_encode(cb, col, auto_react_prev, bias, a.base[DLSS_COLOR][0], a.base[DLSS_COLOR][1], iw, ih, reset);
+        }
         sc.colorTexture = col; sc.depthTexture = dep; sc.motionTexture = mot; sc.outputTexture = out; sc.exposureTexture = expo; sc.reactiveMaskTexture = bias;
         sc.inputContentWidth = iw; sc.inputContentHeight = ih;
         sc.colorContentOffsetX = (NSUInteger)a.base[DLSS_COLOR][0]; sc.colorContentOffsetY = (NSUInteger)a.base[DLSS_COLOR][1];   // the rectangles' corners
         sc.depthContentOffsetX = (NSUInteger)a.base[DLSS_DEPTH][0]; sc.depthContentOffsetY = (NSUInteger)a.base[DLSS_DEPTH][1];
         sc.motionContentOffsetX = (NSUInteger)a.base[DLSS_MOTION][0]; sc.motionContentOffsetY = (NSUInteger)a.base[DLSS_MOTION][1];
-        if (bias) { sc.reactiveMaskContentOffsetX = (NSUInteger)a.base[DLSS_BIAS][0]; sc.reactiveMaskContentOffsetY = (NSUInteger)a.base[DLSS_BIAS][1]; }
+        if (bias) { sc.reactiveMaskContentOffsetX = used_auto_react ? 0 : (NSUInteger)a.base[DLSS_BIAS][0]; sc.reactiveMaskContentOffsetY = used_auto_react ? 0 : (NSUInteger)a.base[DLSS_BIAS][1]; }
         sc.outputOffsetX = (NSUInteger)a.base[DLSS_OUTPUT][0]; sc.outputOffsetY = (NSUInteger)a.base[DLSS_OUTPUT][1];
         sc.motionVectorScaleX = a.mv[0]; sc.motionVectorScaleY = a.mv[1];
         sc.jitterOffsetX = a.jitter[0]; sc.jitterOffsetY = a.jitter[1];
@@ -42677,8 +42712,78 @@ static int present_crop_rect(id<MTLTexture> src, const int crop[4], NSUInteger r
 #define FX_PAD 2   // texels of the crop's edge repeated past it in a texture-sized input (fx_encode)
 // in: the scaler's input, made at the first present that copies the crop into it; with edge smoothing on (aa_encode) the scaler reads the smoothed texture instead and none is
 // made. iw, ih, ipf: the input the scaler was made for
-typedef struct { id<MTL4FXSpatialScaler> sc; id<MTLTexture> in, out; uint64_t made_at; int made; NSUInteger refused[6], iw, ih; MTLPixelFormat ipf, req_pf; uint64_t last_rep_ticket; const void *last_src; NSUInteger last_crop[4]; double last_vp[4]; MTLPixelFormat last_out_pf; int last_mode, last_ready; } fx_state;
+typedef struct { id<MTL4FXSpatialScaler> sc; id<MTLTexture> in, out, fsr_mid; id<MTLBuffer> ac_y, ac_s, ac_a, ac_b, ac_y4; NSUInteger ac_w, ac_h; uint64_t made_at; int made; NSUInteger refused[6], iw, ih; MTLPixelFormat ipf, req_pf; uint64_t last_rep_ticket; const void *last_src; NSUInteger last_crop[4]; double last_vp[4]; MTLPixelFormat last_out_pf; int last_mode, last_ready; } fx_state;
 static fx_state g_fx_present;   // only the present thread encodes or replaces the scaler
+static void fx_free_aux(fx_state *fx) {
+    if (!fx) return;
+    res_remove(fx->fsr_mid); fx->fsr_mid = nil;
+    res_remove(fx->ac_y); res_remove(fx->ac_s); res_remove(fx->ac_a); res_remove(fx->ac_b); res_remove(fx->ac_y4);
+    fx->ac_y = fx->ac_s = fx->ac_a = fx->ac_b = fx->ac_y4 = nil;
+    fx->ac_w = fx->ac_h = 0;
+}
+typedef struct {
+    float crop_rect[4];
+    float clamp_uv[4];
+    float src_size[2];
+    float inv_src[2];
+    uint32_t dst_size[2];
+    float sharpness;
+    uint32_t flags;
+} present_up_p;
+typedef struct {
+    uint32_t w, h;
+    uint32_t w_off, b_off;
+    uint32_t cin, cout;
+    uint32_t relu, pad0;
+    uint32_t crop_off[2];
+    uint32_t dst_size[2];
+} artcnn_p;
+static id<MTLComputePipelineState> g_pup_sgsr1_ps, g_pup_catmull_ps, g_pup_fsr1_easu_ps, g_pup_fsr1_rcas_ps, g_pup_omni_ps;
+static id<MTLComputePipelineState> g_pup_ac_prep_ps, g_pup_ac_c1_ps, g_pup_ac_c16_ps, g_pup_ac_mpp_ps, g_pup_ac_fuse_ps;
+static id<MTL4ArgumentTable> g_pup_at;
+static id<MTLBuffer> g_pup_ring, g_artcnn_w_buf;
+static _Atomic uint32_t g_pup_ring_idx;
+static int g_pup_state;   // 0=uninit, 1=ready, -1=unavailable
+enum { PUP_RING_SLOTS = 1024, PUP_SLOT_BYTES = 64 };
+static int present_up_init(void) {
+    if (g_pup_state) return g_pup_state > 0;
+    NSError *e = nil;
+    id<MTLLibrary> lib = host_lib("present", &e);
+    if (!lib) { g_pup_state = -1; return 0; }
+    g_pup_sgsr1_ps = host_cps(lib, @"present_up_sgsr1", nil, &e);
+    g_pup_catmull_ps = host_cps(lib, @"present_up_catmull5", nil, &e);
+    g_pup_fsr1_easu_ps = host_cps(lib, @"present_up_fsr1_easu", nil, &e);
+    g_pup_fsr1_rcas_ps = host_cps(lib, @"present_up_fsr1_rcas", nil, &e);
+    g_pup_omni_ps = host_cps(lib, @"present_up_omniscale", nil, &e);
+    g_pup_ac_prep_ps = host_cps(lib, @"present_artcnn_prep", nil, &e);
+    g_pup_ac_c1_ps = host_cps(lib, @"present_artcnn_conv_1_to_16", nil, &e);
+    g_pup_ac_c16_ps = host_cps(lib, @"present_artcnn_conv_16_to_c", nil, &e);
+    g_pup_ac_mpp_ps = host_cps(lib, @"present_artcnn_mpp_16_16", nil, &e);
+    g_pup_ac_fuse_ps = host_cps(lib, @"present_artcnn_fuse", nil, &e);
+    MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
+    ad.maxTextureBindCount = 4; ad.maxBufferBindCount = 6; ad.initializeBindings = YES;
+    g_pup_at = [g_dev newArgumentTableWithDescriptor:ad error:&e];
+    g_pup_ring = [g_dev newBufferWithLength:(NSUInteger)PUP_RING_SLOTS * PUP_SLOT_BYTES options:MTLResourceStorageModeShared];
+    if (!g_pup_at || !g_pup_ring || !g_pup_sgsr1_ps) { g_pup_state = -1; return 0; }
+    g_pup_ring.label = @"present custom upscaler params ring";
+    res_add(g_pup_ring); res_commit();
+    g_pup_state = 1;
+    return 1;
+}
+static inline uint64_t pup_ring_push(const void *src, size_t n) {
+    uint32_t slot = atomic_fetch_add_explicit(&g_pup_ring_idx, 1u, memory_order_relaxed) & (PUP_RING_SLOTS - 1u);
+    size_t off = (size_t)slot * PUP_SLOT_BYTES;
+    memcpy((uint8_t *)g_pup_ring.contents + off, src, n);
+    return g_pup_ring.gpuAddress + off;
+}
+static id<MTLBuffer> artcnn_weights_buf(void) {
+    if (g_artcnn_w_buf) return g_artcnn_w_buf;
+    id<MTLBuffer> b = [g_dev newBufferWithBytes:k_artcnn_c4f16_f16 length:ARTCNN_C4F16_F16_BYTES options:MTLResourceStorageModeShared];
+    if (!b) return nil;
+    b.label = @"ArtCNN C4F16 FP16 weights";
+    res_add(b); res_commit();
+    return g_artcnn_w_buf = b;
+}
 static _Atomic int g_fx_mode = -1;   // 1 = metalfx, 0 = off (nvn_upscale_pick.h UP_*); the live present sets it (fx_mode), a capture reads it
 static _Atomic int g_fx_req = -1;    // the in-game menu's Upscaling (mtl_present_upscale_set, main thread) until the live present takes it at its next present; -1 none
 // The front ends' (front.h): the iPhone's and the Mac's copy under their in-game menu's lock (front_ios.m, front_mac.m); this one is for the unit tests, which have no front end
@@ -42705,8 +42810,19 @@ static int fx_mode(int live) {
         char e[256]; v = up_parse(front_env_copy("DM_PRESENT_UPSCALE", e, sizeof e) && *e ? e : DM_GAME_PRESENT_UPSCALE);
         if (v < 0) { MLOG("[RED] DM_PRESENT_UPSCALE=%s: metalfx or off; keeping off", e); v = UP_OFF; }
     }
-    if (v && ![MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev]) { MLOG("present upscaling: this GPU has no Metal 4 MetalFX spatial scaler; the present scales bilinearly"); v = UP_OFF; }
-    if (v != was) MLOG("present upscaling (%s): %s", want >= 0 ? "in-game menu" : "DM_PRESENT_UPSCALE", v == UP_METALFX ? "metalfx, MetalFX's spatial scaler where the picture is shown larger than the game renders it" : "off, bilinear");
+    if (v == UP_METALFX && ![MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev]) { MLOG("present upscaling: this GPU has no Metal 4 MetalFX spatial scaler; the present scales bilinearly"); v = UP_OFF; }
+    if (v != was) {
+        static const char *const nm[] = {
+            "off, bilinear",
+            "metalfx, MetalFX's spatial scaler where the picture is shown larger than the game renders it",
+            "sgsr1, Qualcomm SGSR v1 12-tap edge-directed spatial scaler",
+            "catmull, 5-tap clamped Catmull-Rom bicubic scaler",
+            "fsr1, AMD FSR 1.0 EASU + RCAS spatial scaler",
+            "omniscale, SameBoy OmniScale pixel-art contour scaler",
+            "artcnn, ArtCNN C4F16 Metal 4.1 MPP neural 2x super-resolution"
+        };
+        MLOG("present upscaling (%s): %s", want >= 0 ? "in-game menu" : "DM_PRESENT_UPSCALE", (unsigned)v < sizeof nm / sizeof *nm ? nm[v] : "off");
+    }
     up_set(&g_fx_mode, v);
     return v;
 }
@@ -42798,9 +42914,177 @@ static inline void fx_cache_note(fx_state *fx, int live, id<MTLTexture> raw, con
 // remake_wait: fx is the present thread's, whose textures presents still on the GPU may read: a new scaler waits for them and for FX_REMAKE_PRESENTS presents since the last.
 // ready: raw is edge smoothing's output (aa_encode), the crop at its origin with its edge repeated FX_PAD texels past it: a scaler whose input is that texture's size reads it
 // as it is, so the present makes one copy of the picture with both on, not two
+// Custom spatial (SGSR v1, Catmull-Rom 5-tap, FSR 1.0 EASU+RCAS, OmniScale) and Metal 4.1 MPP Neural SR (ArtCNN C4F16) present upscaler
+static id<MTLTexture> fx_encode_custom(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTexture> raw, const NSUInteger r[4], MTLViewport vp, MTLPixelFormat out_pf, int mode, int live, int remake_wait, int ready) {
+    NSUInteger cw = r[2], ch = r[3], ow = (NSUInteger)vp.width, oh = (NSUInteger)vp.height;
+    if (!present_up_init()) { fx->last_rep_ticket = 0; return nil; }
+    MTLPixelFormat actual_pf = (out_pf == MTLPixelFormatRGBA16Float || out_pf == MTLPixelFormatBGR10A2Unorm || out_pf == MTLPixelFormatBGRA8Unorm) ? out_pf : MTLPixelFormatBGRA8Unorm;
+    if (!fx->out || fx->out.width != ow || fx->out.height != oh || fx->out.pixelFormat != actual_pf || !(fx->out.usage & MTLTextureUsageShaderWrite)) {
+        if (remake_wait) { pthread_mutex_lock(&g_pq_mu); while (g_pq_inflight && !gpu_gone()) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu); }
+        res_remove(fx->in); res_remove(fx->out); fx_free_aux(fx); fx->sc = nil; fx->in = fx->out = nil; fx->last_rep_ticket = 0;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:actual_pf width:ow height:oh mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        fx->out = [g_dev newTextureWithDescriptor:td];
+        if (!fx->out) return nil;
+        fx->out.label = @"present custom upscale output";
+        fx->req_pf = out_pf;
+        res_add(fx->out); res_commit();
+    }
+    present_up_p up = {
+        .crop_rect = {(float)r[0], (float)r[1], (float)cw, (float)ch},
+        .clamp_uv = {((float)r[0] + 0.5f) / (float)raw.width, ((float)r[1] + 0.5f) / (float)raw.height,
+                     ((float)(r[0] + cw) - 0.5f) / (float)raw.width, ((float)(r[1] + ch) - 0.5f) / (float)raw.height},
+        .src_size = {(float)raw.width, (float)raw.height},
+        .inv_src = {1.0f / (float)raw.width, 1.0f / (float)raw.height},
+        .dst_size = {(uint32_t)ow, (uint32_t)oh},
+        .sharpness = 0.70710678f,
+        .flags = 0u
+    };
+    uint64_t up_addr = pup_ring_push(&up, sizeof up);
+    id<MTL4ArgumentTable> at = g_pup_at;
+    if (mode == UP_FSR1 && g_pup_fsr1_easu_ps && g_pup_fsr1_rcas_ps) {
+        if (!fx->fsr_mid || fx->fsr_mid.width != ow || fx->fsr_mid.height != oh || fx->fsr_mid.pixelFormat != actual_pf) {
+            if (remake_wait) { pthread_mutex_lock(&g_pq_mu); while (g_pq_inflight && !gpu_gone()) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu); }
+            res_remove(fx->fsr_mid); fx->fsr_mid = nil;
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:actual_pf width:ow height:oh mipmapped:NO];
+            td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            fx->fsr_mid = [g_dev newTextureWithDescriptor:td];
+            if (!fx->fsr_mid) return nil;
+            fx->fsr_mid.label = @"present FSR1 EASU intermediate";
+            res_add(fx->fsr_mid); res_commit();
+        }
+        id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:present_src_vis(raw)];
+        [ce setComputePipelineState:g_pup_fsr1_easu_ps];
+        [ce setArgumentTable:at];
+        [at setTexture:raw.gpuResourceID atIndex:0];
+        [at setTexture:fx->fsr_mid.gpuResourceID atIndex:1];
+        [at setAddress:up_addr atIndex:0];
+        [ce dispatchThreadgroups:MTLSizeMake((ow + 15) / 16, (oh + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+        [ce barrierAfterStages:MTLStageDispatch beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+        [ce setComputePipelineState:g_pup_fsr1_rcas_ps];
+        [at setTexture:fx->fsr_mid.gpuResourceID atIndex:0];
+        [at setTexture:fx->out.gpuResourceID atIndex:1];
+        [at setAddress:up_addr atIndex:0];
+        [ce dispatchThreadgroups:MTLSizeMake((ow + 15) / 16, (oh + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+        [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+        [ce endEncoding];
+        fx_cache_note(fx, live, raw, r, vp, out_pf, mode, ready);
+        return fx->out;
+    }
+    if (mode == UP_ARTCNN && g_pup_ac_prep_ps && g_pup_ac_c1_ps && g_pup_ac_c16_ps && g_pup_ac_fuse_ps) {
+        id<MTLBuffer> wb = artcnn_weights_buf();
+        if (wb) {
+            if (!fx->ac_y || fx->ac_w != cw || fx->ac_h != ch) {
+                if (remake_wait) { pthread_mutex_lock(&g_pq_mu); while (g_pq_inflight && !gpu_gone()) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu); }
+                res_remove(fx->ac_y); res_remove(fx->ac_s); res_remove(fx->ac_a); res_remove(fx->ac_b); res_remove(fx->ac_y4);
+                fx->ac_y = fx->ac_s = fx->ac_a = fx->ac_b = fx->ac_y4 = nil;
+                NSUInteger npx = cw * ch;
+                fx->ac_y  = [g_dev newBufferWithLength:npx * 2 options:MTLResourceStorageModePrivate];
+                fx->ac_s  = [g_dev newBufferWithLength:npx * 16 * 2 options:MTLResourceStorageModePrivate];
+                fx->ac_a  = [g_dev newBufferWithLength:npx * 16 * 2 options:MTLResourceStorageModePrivate];
+                fx->ac_b  = [g_dev newBufferWithLength:npx * 16 * 2 options:MTLResourceStorageModePrivate];
+                fx->ac_y4 = [g_dev newBufferWithLength:npx * 4 * 2 options:MTLResourceStorageModePrivate];
+                if (!fx->ac_y || !fx->ac_s || !fx->ac_a || !fx->ac_b || !fx->ac_y4) {
+                    fx_free_aux(fx);
+                    return nil;
+                }
+                fx->ac_w = cw; fx->ac_h = ch;
+                res_add(fx->ac_y); res_add(fx->ac_s); res_add(fx->ac_a); res_add(fx->ac_b); res_add(fx->ac_y4); res_commit();
+            }
+            id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+            [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:present_src_vis(raw)];
+            [ce setArgumentTable:at];
+            // Prep: extract BT.709 FP16 luma
+            artcnn_p ap = {(uint32_t)cw, (uint32_t)ch, 0, 0, 1, 16, 1, 0, {(uint32_t)r[0], (uint32_t)r[1]}, {(uint32_t)ow, (uint32_t)oh}};
+            uint64_t ap_addr = pup_ring_push(&ap, sizeof ap);
+            [ce setComputePipelineState:g_pup_ac_prep_ps];
+            [at setTexture:raw.gpuResourceID atIndex:0];
+            [at setAddress:fx->ac_y.gpuAddress atIndex:0];
+            [at setAddress:ap_addr atIndex:1];
+            [ce dispatchThreadgroups:MTLSizeMake((cw + 15) / 16, (ch + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            [ce barrierAfterStages:MTLStageDispatch beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+            // Layer 0: 1 -> 16 (linear, no ReLU) -> ac_s (global residual skip)
+            ap.w_off = k_artcnn_w_off[0]; ap.b_off = k_artcnn_b_off[0]; ap.cin = 1; ap.cout = 16; ap.relu = 0;
+            ap_addr = pup_ring_push(&ap, sizeof ap);
+            [ce setComputePipelineState:g_pup_ac_c1_ps];
+            [at setAddress:fx->ac_y.gpuAddress atIndex:0];
+            [at setAddress:fx->ac_s.gpuAddress atIndex:1];
+            [at setAddress:wb.gpuAddress atIndex:2];
+            [at setAddress:ap_addr atIndex:3];
+            [ce dispatchThreadgroups:MTLSizeMake((cw + 15) / 16, (ch + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            [ce barrierAfterStages:MTLStageDispatch beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+            // Layers 1..5: 16 -> 16 (Metal 4.1 MPPTensorOpsConvolution2d preferred, TG-SRAM fallback)
+            id<MTLBuffer> cur_in = fx->ac_s, cur_out = fx->ac_b;
+            for (int l = 1; l <= 5; l++) {
+                ap.w_off = k_artcnn_w_off[l]; ap.b_off = k_artcnn_b_off[l]; ap.cin = 16; ap.cout = 16; ap.relu = (l < 5) ? 1u : 0u;
+                ap_addr = pup_ring_push(&ap, sizeof ap);
+                if (g_pup_ac_mpp_ps) {
+                    [ce setComputePipelineState:g_pup_ac_mpp_ps];
+                    [at setAddress:cur_in.gpuAddress atIndex:0];
+                    [at setAddress:cur_out.gpuAddress atIndex:1];
+                    [at setAddress:wb.gpuAddress atIndex:2];
+                    [at setAddress:ap_addr atIndex:3];
+                    [ce dispatchThreadgroups:MTLSizeMake((cw + 7) / 8, (ch + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [ce setComputePipelineState:g_pup_ac_c16_ps];
+                    [at setAddress:cur_in.gpuAddress atIndex:0];
+                    [at setAddress:fx->ac_s.gpuAddress atIndex:1];
+                    [at setAddress:cur_out.gpuAddress atIndex:2];
+                    [at setAddress:wb.gpuAddress atIndex:3];
+                    [at setAddress:ap_addr atIndex:4];
+                    [ce dispatchThreadgroups:MTLSizeMake((cw + 7) / 8, (ch + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                }
+                [ce barrierAfterStages:MTLStageDispatch beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+                cur_in = cur_out;
+                cur_out = (cur_in == fx->ac_b) ? fx->ac_a : fx->ac_b;
+            }
+            // Layer 6: (cur_in + ac_s) -> 4 subpixel luma channels (relu=3 enables skip add)
+            ap.w_off = k_artcnn_w_off[6]; ap.b_off = k_artcnn_b_off[6]; ap.cin = 16; ap.cout = 4; ap.relu = 3;
+            ap_addr = pup_ring_push(&ap, sizeof ap);
+            [ce setComputePipelineState:g_pup_ac_c16_ps];
+            [at setAddress:cur_in.gpuAddress atIndex:0];
+            [at setAddress:fx->ac_s.gpuAddress atIndex:1];
+            [at setAddress:fx->ac_y4.gpuAddress atIndex:2];
+            [at setAddress:wb.gpuAddress atIndex:3];
+            [at setAddress:ap_addr atIndex:4];
+            [ce dispatchThreadgroups:MTLSizeMake((cw + 7) / 8, (ch + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            [ce barrierAfterStages:MTLStageDispatch beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+            // Fuse: 2x depth-to-space luma + 5-tap Catmull-Rom chroma merge into fx->out
+            [ce setComputePipelineState:g_pup_ac_fuse_ps];
+            [at setTexture:raw.gpuResourceID atIndex:0];
+            [at setTexture:fx->out.gpuResourceID atIndex:1];
+            [at setAddress:fx->ac_y4.gpuAddress atIndex:0];
+            [at setAddress:up_addr atIndex:1];
+            [at setAddress:ap_addr atIndex:2];
+            [ce dispatchThreadgroups:MTLSizeMake((ow + 15) / 16, (oh + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+            [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+            [ce endEncoding];
+            fx_cache_note(fx, live, raw, r, vp, out_pf, mode, ready);
+            return fx->out;
+        }
+    }
+    id<MTLComputePipelineState> ps = mode == UP_CATMULL ? g_pup_catmull_ps
+                                   : mode == UP_OMNISCALE ? g_pup_omni_ps
+                                   : g_pup_sgsr1_ps;
+    if (!ps) return nil;
+    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:present_src_vis(raw)];
+    [ce setComputePipelineState:ps];
+    [ce setArgumentTable:at];
+    [at setTexture:raw.gpuResourceID atIndex:0];
+    [at setTexture:fx->out.gpuResourceID atIndex:1];
+    [at setAddress:up_addr atIndex:0];
+    [ce dispatchThreadgroups:MTLSizeMake((ow + 15) / 16, (oh + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+    [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+    [ce endEncoding];
+    fx_cache_note(fx, live, raw, r, vp, out_pf, mode, ready);
+    return fx->out;
+}
 static id<MTLTexture> fx_encode(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTexture> raw, const NSUInteger r[4], MTLViewport vp, MTLPixelFormat out_pf, int remake_wait, int ready) {
     NSUInteger cw = r[2], ch = r[3], ow = (NSUInteger)vp.width, oh = (NSUInteger)vp.height, iw, ih;
     int live = fx == &g_fx_present, mode = fx_mode(live), why = mode != UP_METALFX ? DM_FX_OFF : fx_why(vp, cw, ch);   // a capture (present_offscreen_m4, its own fx_state) takes no pick
+    if (mode > UP_METALFX) why = fx_why(vp, cw, ch);
     // The live present's outcome for the in-game menu: upscaled from here on, unless MetalFX makes no scaler for this size (below). The FX_REMAKE_PRESENTS wait for a new
     // scaler stays "upscaled": it lasts half a second, and the scaler comes after it
     if (live) atomic_store_explicit(&g_fx_why, why, memory_order_relaxed);
@@ -42816,6 +43100,7 @@ static id<MTLTexture> fx_encode(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTe
         fx->last_vp[2] == vp.width && fx->last_vp[3] == vp.height) {
         return fx->out;
     }
+    if (mode > UP_METALFX) return fx_encode_custom(fx, cb, raw, r, vp, out_pf, mode, live, remake_wait, ready);
     fx_input_size(raw.width, raw.height, cw, ch, ow, oh, &iw, &ih);
     if (!fx->sc || fx->iw != iw || fx->ih != ih || fx->ipf != raw.pixelFormat || fx->out.width != ow || fx->out.height != oh ||
         (fx->out.pixelFormat != out_pf && !(fx->req_pf == out_pf && fx->out.pixelFormat == MTLPixelFormatBGRA8Unorm))) {
@@ -42823,7 +43108,7 @@ static id<MTLTexture> fx_encode(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTe
         if (!memcmp(key, fx->refused, sizeof key)) { fx->last_rep_ticket = 0; if (live) atomic_store_explicit(&g_fx_why, DM_FX_REFUSED, memory_order_relaxed); return nil; }
         if (remake_wait && fx->made && g_present_n < fx->made_at + FX_REMAKE_PRESENTS) { fx->last_rep_ticket = 0; return nil; }
         if (remake_wait) { pthread_mutex_lock(&g_pq_mu); while (g_pq_inflight && !gpu_gone()) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu); }
-        res_remove(fx->in); res_remove(fx->out); fx->sc = nil; fx->in = fx->out = nil; fx->last_rep_ticket = 0;
+        res_remove(fx->in); res_remove(fx->out); fx_free_aux(fx); fx->sc = nil; fx->in = fx->out = nil; fx->last_rep_ticket = 0;
         uint64_t t0 = now_ns(); id<MTL4Compiler> comp = mtl_comp4();   // the host's one compiler (g_comp4)
         MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
         d.colorTextureFormat = raw.pixelFormat; d.outputTextureFormat = out_pf; d.inputWidth = iw; d.inputHeight = ih; d.outputWidth = ow; d.outputHeight = oh;
@@ -42974,9 +43259,14 @@ static int up_mfx_temporal_on(void) {
     if (now == f && v >= 0) return v;
     f = now;
     char eb[32]; int has_e = front_env_copy("DM_NVN_UP_TEMPORAL", eb, sizeof eb) && eb[0];
-    int nv = has_e && !strcmp(eb, "1");
+    int nv = 0;
+    if (has_e) {
+        if (!strcmp(eb, "2") || !strcasecmp(eb, "sgsr2")) nv = 2;
+        else if (!strcmp(eb, "1")) nv = 1;
+    }
     if (nv != v) {
-        if (nv) MLOG("upscaler (DM_NVN_UP_TEMPORAL=1): opt-in MetalFX temporal scaler active when matching render-res depth and float 2D velocity are present");
+        if (nv == 1) MLOG("upscaler (DM_NVN_UP_TEMPORAL=1): opt-in MetalFX temporal scaler active when matching render-res depth and float 2D velocity are present");
+        else if (nv == 2) MLOG("upscaler (DM_NVN_UP_TEMPORAL=2): opt-in Qualcomm SGSR v2 2-pass TBDR temporal scaler active");
         v = nv;
     }
     return v;
@@ -42988,15 +43278,22 @@ static int up_mfx_on(void) {
     static int v = -1;
     if (v >= 0) return v;
     const char *e = getenv("DM_UPSCALER");
+    g_up_mfx_spatial_alg = 0;
     if (!e || !*e) g_up_mfx_mode = 1;
     else if (!strncmp(e, "ab", 2)) g_up_mfx_mode = sw_mode("DM_UPSCALER", 0);
     else if (!strcmp(e, "metalfx")) g_up_mfx_mode = 1;
+    else if (!strcmp(e, "sgsr") || !strcmp(e, "sgsr1")) { g_up_mfx_mode = 1; g_up_mfx_spatial_alg = 16; }
+    else if (!strcmp(e, "catmull") || !strcmp(e, "bicubic")) { g_up_mfx_mode = 1; g_up_mfx_spatial_alg = 32; }
+    else if (!strcmp(e, "fsr") || !strcmp(e, "fsr1")) { g_up_mfx_mode = 1; g_up_mfx_spatial_alg = 64; }
+    else if (!strcmp(e, "sgsr2")) { g_up_mfx_mode = 1; g_up_mfx_spatial_alg = 2; }
     else g_up_mfx_mode = 0;
     v = g_up_mfx_mode != 0;
-    if (e && *e && strcmp(e, "metalfx") && strcmp(e, "game") && strncmp(e, "ab", 2)) MLOG("[RED] DM_UPSCALER=%s: metalfx or game; keeping the game's", e);
-    if (v && ![MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev]) { MLOG("upscaler: this GPU has no Metal 4 MetalFX spatial scaler; the game's own upscaler draws"); v = 0; g_up_mfx_mode = 0; }
-    if (v) MLOG("upscaler (DM_UPSCALER): %s, the game's upscaler shaders (%d, from the shader map%s) are drawn by MetalFX's spatial scaler%s",
-                e && *e ? e : "metalfx (default)", DM_GAME_UPSCALER_N, up_mfx_auto_on() ? " + structural auto-detect" : "", g_up_mfx_mode >= 2 ? " in the DM_AB phases it is on" : "");
+    if (e && *e && !v && strcmp(e, "game")) MLOG("[RED] DM_UPSCALER=%s: metalfx, sgsr1, sgsr2, catmull, fsr1, or game; keeping the game's", e);
+    if (v && !g_up_mfx_spatial_alg && ![MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev]) { MLOG("upscaler: this GPU has no Metal 4 MetalFX spatial scaler; the game's own upscaler draws"); v = 0; g_up_mfx_mode = 0; }
+    if (v) MLOG("upscaler (DM_UPSCALER): %s, the game's upscaler shaders (%d, from the shader map%s) are drawn by %s%s",
+                e && *e ? e : "metalfx (default)", DM_GAME_UPSCALER_N, up_mfx_auto_on() ? " + structural auto-detect" : "",
+                g_up_mfx_spatial_alg == 16 ? "Qualcomm SGSR v1" : g_up_mfx_spatial_alg == 32 ? "5-tap Catmull-Rom" : g_up_mfx_spatial_alg == 64 ? "AMD FSR 1.0 EASU" : g_up_mfx_spatial_alg == 2 ? "Qualcomm SGSR v2" : "MetalFX's spatial scaler",
+                g_up_mfx_mode >= 2 ? " in the DM_AB phases it is on" : "");
     return v;
 }
 // The colour a variant of the network takes and writes, from the sRGB curves in its code (their constants are immediates, whole bytes in the code). The variants differ inside a pack, so this is the shader's and not the game's:
@@ -43197,12 +43494,33 @@ static id<MTLTexture> up_mfx_scratch(up_mfx_scaler *e, int output) {
 }
 // Fused zero-render-pass compute pipelines for NDSR pre/post/single passes (dm/gfx/msl/copy.metal), used inside rec_cb_block on the real command buffer
 static id<MTLComputePipelineState> g_ndsr_pre_ps, g_ndsr_post_ps, g_ndsr_single_ps;
-static id<MTL4ArgumentTable> g_ndsr_at;
+static id<MTLComputePipelineState> g_sgsr2_conv_ps, g_sgsr2_up_ps, g_ffx_react_ps;
+static id<MTL4ArgumentTable> g_ndsr_at, g_sgsr2_at;
 static int g_ndsr_cs_state;   // 0 uninitialized, 1 ready, -1 unavailable
-static uint64_t g_up_mfx_pre_cs_n, g_up_mfx_post_cs_n, g_up_tmfx_n;
+static uint64_t g_up_mfx_pre_cs_n, g_up_mfx_post_cs_n, g_up_tmfx_n, g_up_sgsr2_n;
 typedef struct { uint32_t src_off[2], content[2], dst_size[2], flags, pad; } ndsr_pre_p;
 typedef struct { uint32_t dst_off[2], size[2], flags, pad; } ndsr_post_p;
 typedef struct { float src_step[4], clamp_uv[4], inv_src[2], sharpness; uint32_t flags, dst_off[2], dst_size[2]; } ndsr_single_p;
+typedef struct {
+    uint32_t render_size[2], display_size[2];
+    uint32_t col_off[2], dep_off[2], mv_off[2], dst_off[2];
+    float inv_render[2], inv_display[2], jitter[2], mv_scale[2];
+    uint32_t flags; float reactive_scale;
+} sgsr2_p;
+typedef struct {
+    id<MTLTexture> mdca, ycocg, hist[2], dummy_react;
+    NSUInteger rw, rh, dw, dh;
+    uint64_t last_frame;
+    int flip, fresh;
+} up_sgsr2_state;
+static up_sgsr2_state g_up_sgsr2;
+typedef struct {
+    id<MTLTexture> prev_col, react_out;
+    NSUInteger w, h;
+    MTLPixelFormat pf;
+    int valid;
+} dlss_react_state;
+static dlss_react_state g_dlss_react;
 static int ndsr_compute_init(void) {
     if (g_ndsr_cs_state) return g_ndsr_cs_state > 0;
     NSError *e = nil;
@@ -43211,9 +43529,15 @@ static int ndsr_compute_init(void) {
     g_ndsr_pre_ps = host_cps(lib, @"copy_ndsr_pre", nil, &e);
     g_ndsr_post_ps = g_ndsr_pre_ps ? host_cps(lib, @"copy_ndsr_post", nil, &e) : nil;
     g_ndsr_single_ps = g_ndsr_post_ps ? host_cps(lib, @"copy_ndsr_single", nil, &e) : nil;
+    g_sgsr2_conv_ps = host_cps(lib, @"sgsr2_convert", nil, &e);
+    g_sgsr2_up_ps = host_cps(lib, @"sgsr2_upscale", nil, &e);
+    g_ffx_react_ps = host_cps(lib, @"ffx_auto_reactive", nil, &e);
     MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
     ad.maxTextureBindCount = 2; ad.maxBufferBindCount = 1; ad.initializeBindings = YES;
     g_ndsr_at = g_ndsr_single_ps ? [g_dev newArgumentTableWithDescriptor:ad error:&e] : nil;
+    MTL4ArgumentTableDescriptor *sad = [MTL4ArgumentTableDescriptor new];
+    sad.maxTextureBindCount = 6; sad.maxBufferBindCount = 1; sad.initializeBindings = YES;
+    g_sgsr2_at = (g_sgsr2_conv_ps && g_sgsr2_up_ps) ? [g_dev newArgumentTableWithDescriptor:sad error:&e] : nil;
     if (!g_ndsr_at) {
         g_ndsr_pre_ps = g_ndsr_post_ps = g_ndsr_single_ps = nil;
         g_ndsr_cs_state = -1;
@@ -43223,6 +43547,153 @@ static int ndsr_compute_init(void) {
     g_ndsr_cs_state = 1;
     return 1;
 }
+static id<MTLTexture> dlss_auto_reactive_tex(NSUInteger w, NSUInteger h, MTLPixelFormat col_pf, id<MTLTexture> __strong *out_prev) {
+    if (out_prev) *out_prev = nil;
+    if (!ndsr_compute_init() || !g_ffx_react_ps || !g_sgsr2_at || !w || !h) return nil;
+    if (!g_dlss_react.react_out || g_dlss_react.w != w || g_dlss_react.h != h || g_dlss_react.pf != col_pf) {
+        if (g_dlss_react.prev_col) defer_obj_release(g_dlss_react.prev_col);
+        if (g_dlss_react.react_out) defer_obj_release(g_dlss_react.react_out);
+        g_dlss_react = (dlss_react_state){0};
+        MTLTextureDescriptor *pd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:col_pf width:w height:h mipmapped:NO];
+        pd.storageMode = MTLStorageModePrivate; pd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        MTLTextureDescriptor *rd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:w height:h mipmapped:NO];
+        rd.storageMode = MTLStorageModePrivate; rd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        g_dlss_react.prev_col = [g_dev newTextureWithDescriptor:pd];
+        g_dlss_react.react_out = [g_dev newTextureWithDescriptor:rd];
+        if (!g_dlss_react.prev_col || !g_dlss_react.react_out) {
+            if (g_dlss_react.prev_col) defer_obj_release(g_dlss_react.prev_col);
+            if (g_dlss_react.react_out) defer_obj_release(g_dlss_react.react_out);
+            g_dlss_react = (dlss_react_state){0};
+            return nil;
+        }
+        g_dlss_react.prev_col.label = @"DLSS FFX auto-reactive prev color";
+        g_dlss_react.react_out.label = @"DLSS FFX auto-reactive mask";
+        res_add(g_dlss_react.prev_col); res_add(g_dlss_react.react_out); res_commit();
+        g_dlss_react.w = w; g_dlss_react.h = h; g_dlss_react.pf = col_pf; g_dlss_react.valid = 0;
+    }
+    if (out_prev) *out_prev = g_dlss_react.prev_col;
+    return g_dlss_react.react_out;
+}
+static void dlss_auto_reactive_encode(id<MTL4CommandBuffer> cb, id<MTLTexture> col, id<MTLTexture> prev_col, id<MTLTexture> react_out,
+                                      int col_ox, int col_oy, NSUInteger iw, NSUInteger ih, int reset) {
+    if (!g_ffx_react_ps || !g_sgsr2_at || !col || !prev_col || !react_out) return;
+    id<MTLBuffer> pb = nil; size_t po = arena_alloc(sizeof(sgsr2_p), &pb);
+    if (!pb) return;
+    int first = reset || !g_dlss_react.valid;
+    g_dlss_react.valid = 1;
+    sgsr2_p *qp = (sgsr2_p *)((uint8_t *)pb.contents + po);
+    memset(qp, 0, sizeof *qp);
+    qp->render_size[0] = (uint32_t)iw; qp->render_size[1] = (uint32_t)ih;
+    qp->col_off[0] = (uint32_t)col_ox; qp->col_off[1] = (uint32_t)col_oy;
+    qp->reactive_scale = first ? 0.0f : 2.6f;
+    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:resource_vis()];
+    [ce setComputePipelineState:g_ffx_react_ps];
+    [ce setArgumentTable:g_sgsr2_at];
+    [g_sgsr2_at setTexture:(first ? col : prev_col).gpuResourceID atIndex:0];
+    [g_sgsr2_at setTexture:col.gpuResourceID atIndex:1];
+    [g_sgsr2_at setTexture:react_out.gpuResourceID atIndex:2];
+    [g_sgsr2_at setAddress:pb.gpuAddress + po atIndex:0];
+    [ce dispatchThreadgroups:MTLSizeMake((iw + 15) / 16, (ih + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+    [ce barrierAfterStages:MTLStageDispatch beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    [ce copyFromTexture:col sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake((NSUInteger)col_ox, (NSUInteger)col_oy, 0)
+             sourceSize:MTLSizeMake(iw, ih, 1) toTexture:prev_col destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [ce barrierAfterStages:MTLStageBlit | MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+    [ce endEncoding];
+}
+static int up_sgsr2_encode(id<MTLTexture> col, id<MTLTexture> dep, id<MTLTexture> vel, id<MTLTexture> out, id<MTLTexture> react,
+                           const NVNcopyRegion *ir, const NVNcopyRegion *orr, int root, int enc_out, int drev, int reset,
+                           float vsx, float vsy, float jx, float jy, int dep_ox, int dep_oy, int mv_ox, int mv_oy) {
+    if (!ndsr_compute_init() || !g_sgsr2_conv_ps || !g_sgsr2_up_ps || !g_sgsr2_at) return 0;
+    if (!(col.usage & MTLTextureUsageShaderRead) || !(dep.usage & MTLTextureUsageShaderRead) ||
+        !(vel.usage & MTLTextureUsageShaderRead) || !(out.usage & MTLTextureUsageShaderWrite) ||
+        pf_srgb_linear(out.pixelFormat) != MTLPixelFormatInvalid) return 0;
+    NSUInteger rw = (NSUInteger)ir->width, rh = (NSUInteger)ir->height;
+    NSUInteger dw = (NSUInteger)orr->width, dh = (NSUInteger)orr->height;
+    if (!rw || !rh || !dw || !dh) return 0;
+    if (!g_up_sgsr2.mdca || g_up_sgsr2.rw != rw || g_up_sgsr2.rh != rh || g_up_sgsr2.dw != dw || g_up_sgsr2.dh != dh) {
+        if (g_up_sgsr2.mdca) defer_obj_release(g_up_sgsr2.mdca);
+        if (g_up_sgsr2.ycocg) defer_obj_release(g_up_sgsr2.ycocg);
+        if (g_up_sgsr2.hist[0]) defer_obj_release(g_up_sgsr2.hist[0]);
+        if (g_up_sgsr2.hist[1]) defer_obj_release(g_up_sgsr2.hist[1]);
+        if (g_up_sgsr2.dummy_react) defer_obj_release(g_up_sgsr2.dummy_react);
+        g_up_sgsr2 = (up_sgsr2_state){.fresh = 1};
+        MTLTextureDescriptor *rd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:rw height:rh mipmapped:NO];
+        rd.storageMode = MTLStorageModePrivate; rd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        MTLTextureDescriptor *hd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:dw height:dh mipmapped:NO];
+        hd.storageMode = MTLStorageModePrivate; hd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:1 height:1 mipmapped:NO];
+        dd.storageMode = MTLStorageModePrivate; dd.usage = MTLTextureUsageShaderRead;
+        g_up_sgsr2.mdca = [g_dev newTextureWithDescriptor:rd];
+        g_up_sgsr2.ycocg = [g_dev newTextureWithDescriptor:rd];
+        g_up_sgsr2.hist[0] = [g_dev newTextureWithDescriptor:hd];
+        g_up_sgsr2.hist[1] = [g_dev newTextureWithDescriptor:hd];
+        g_up_sgsr2.dummy_react = [g_dev newTextureWithDescriptor:dd];
+        if (!g_up_sgsr2.mdca || !g_up_sgsr2.ycocg || !g_up_sgsr2.hist[0] || !g_up_sgsr2.hist[1] || !g_up_sgsr2.dummy_react) return 0;
+        g_up_sgsr2.mdca.label = @"SGSR2 MDCA"; g_up_sgsr2.ycocg.label = @"SGSR2 YCoCg";
+        g_up_sgsr2.hist[0].label = @"SGSR2 hist 0"; g_up_sgsr2.hist[1].label = @"SGSR2 hist 1";
+        g_up_sgsr2.dummy_react.label = @"SGSR2 dummy reactive";
+        res_add(g_up_sgsr2.mdca); res_add(g_up_sgsr2.ycocg); res_add(g_up_sgsr2.hist[0]); res_add(g_up_sgsr2.hist[1]); res_add(g_up_sgsr2.dummy_react); res_commit();
+        g_up_sgsr2.rw = rw; g_up_sgsr2.rh = rh; g_up_sgsr2.dw = dw; g_up_sgsr2.dh = dh;
+    }
+    uint64_t cur_f = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
+    int do_reset = reset || g_up_sgsr2.fresh || (g_up_sgsr2.last_frame && cur_f > g_up_sgsr2.last_frame + 1);
+    g_up_sgsr2.fresh = 0; g_up_sgsr2.last_frame = cur_f;
+    id<MTLTexture> hist_in = g_up_sgsr2.hist[g_up_sgsr2.flip & 1];
+    id<MTLTexture> hist_out = g_up_sgsr2.hist[(g_up_sgsr2.flip ^ 1) & 1];
+    g_up_sgsr2.flip ^= 1;
+    id<MTLTexture> mdca = g_up_sgsr2.mdca, ycocg = g_up_sgsr2.ycocg;
+    id<MTLTexture> rtex = (react && (react.usage & MTLTextureUsageShaderRead)) ? react : g_up_sgsr2.dummy_react;
+    int has_react = (react && rtex == react) ? 1 : 0;
+    rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    ubd_land_compute();
+    id<MTLBuffer> pb = nil; size_t po = arena_alloc(sizeof(sgsr2_p), &pb);
+    if (!pb) return 0;
+    sgsr2_p *qp = (sgsr2_p *)((uint8_t *)pb.contents + po);
+    qp->render_size[0] = (uint32_t)rw; qp->render_size[1] = (uint32_t)rh;
+    qp->display_size[0] = (uint32_t)dw; qp->display_size[1] = (uint32_t)dh;
+    qp->col_off[0] = (uint32_t)ir->xoffset; qp->col_off[1] = (uint32_t)ir->yoffset;
+    qp->dep_off[0] = (uint32_t)dep_ox; qp->dep_off[1] = (uint32_t)dep_oy;
+    qp->mv_off[0] = (uint32_t)mv_ox; qp->mv_off[1] = (uint32_t)mv_oy;
+    qp->dst_off[0] = (uint32_t)orr->xoffset; qp->dst_off[1] = (uint32_t)orr->yoffset;
+    qp->inv_render[0] = 1.0f / (float)rw; qp->inv_render[1] = 1.0f / (float)rh;
+    qp->inv_display[0] = 1.0f / (float)dw; qp->inv_display[1] = 1.0f / (float)dh;
+    qp->jitter[0] = jx; qp->jitter[1] = jy;
+    qp->mv_scale[0] = vsx; qp->mv_scale[1] = vsy;
+    qp->flags = (do_reset ? 1u : 0u) | (drev ? 2u : 0u) | (root ? 4u : 0u) | (enc_out ? 8u : 0u) | (has_react ? 16u : 0u);
+    qp->reactive_scale = 2.6f;
+    uint64_t paddr = pb.gpuAddress + po;
+    rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {
+        (void)pb;
+        id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:resource_vis()];
+        [ce setComputePipelineState:g_sgsr2_conv_ps];
+        [ce setArgumentTable:g_sgsr2_at];
+        [g_sgsr2_at setTexture:col.gpuResourceID atIndex:0];
+        [g_sgsr2_at setTexture:dep.gpuResourceID atIndex:1];
+        [g_sgsr2_at setTexture:vel.gpuResourceID atIndex:2];
+        [g_sgsr2_at setTexture:mdca.gpuResourceID atIndex:3];
+        [g_sgsr2_at setTexture:ycocg.gpuResourceID atIndex:4];
+        [g_sgsr2_at setAddress:paddr atIndex:0];
+        [ce dispatchThreadgroups:MTLSizeMake((rw + 15) / 16, (rh + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+        [ce barrierAfterStages:MTLStageDispatch beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+        [ce setComputePipelineState:g_sgsr2_up_ps];
+        [g_sgsr2_at setTexture:ycocg.gpuResourceID atIndex:0];
+        [g_sgsr2_at setTexture:mdca.gpuResourceID atIndex:1];
+        [g_sgsr2_at setTexture:hist_in.gpuResourceID atIndex:2];
+        [g_sgsr2_at setTexture:rtex.gpuResourceID atIndex:3];
+        [g_sgsr2_at setTexture:hist_out.gpuResourceID atIndex:4];
+        [g_sgsr2_at setTexture:out.gpuResourceID atIndex:5];
+        [g_sgsr2_at setAddress:paddr atIndex:0];
+        [ce dispatchThreadgroups:MTLSizeMake((dw + 15) / 16, (dh + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+        [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
+        [ce endEncoding];
+    });
+    atomic_store_explicit(&g_last_end_relaxed, 0, memory_order_relaxed);
+    args_dirty_w(5, AW_HOST_DRAW);
+    g_up_sgsr2_n++;
+    return 1;
+}
 static inline uint32_t up_mfx_single_flags(int color, int rcas) {
     uint32_t f = rcas ? 8u : 0u;
     if (color == UP_COLOR_ROOT || color == UP_COLOR_ROOT_TO_SRGB) f |= 1u;
@@ -43230,9 +43701,9 @@ static inline uint32_t up_mfx_single_flags(int color, int rcas) {
     if (color == UP_COLOR_LIN_TO_SRGB || color == UP_COLOR_ROOT_TO_SRGB) f |= 4u;
     return f;
 }
-// Single-pass bilinear or RCAS upscale directly into out via copy_ndsr_single (compute), falling back to copy_t2t_draw if out lacks MTLTextureUsageShaderWrite
-static int up_mfx_single_pass(id<MTLTexture> in, id<MTLTexture> out, const NVNcopyRegion *ir, const NVNcopyRegion *orr, int color, int rcas) {
-    uint32_t flags = up_mfx_single_flags(color, rcas);
+// Single-pass bilinear, RCAS, SGSR v1 (alg=16), Catmull-Rom (alg=32), or FSR 1.0 EASU (alg=64) directly into out via copy_ndsr_single
+static int up_mfx_single_pass_ex(id<MTLTexture> in, id<MTLTexture> out, const NVNcopyRegion *ir, const NVNcopyRegion *orr, int color, int rcas, uint32_t alg_flags) {
+    uint32_t flags = up_mfx_single_flags(color, rcas) | alg_flags;
     if ((out.usage & MTLTextureUsageShaderWrite) && pf_srgb_linear(out.pixelFormat) == MTLPixelFormatInvalid && (in.usage & MTLTextureUsageShaderRead) && ndsr_compute_init()) {
         rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
         ubd_land_compute();
@@ -43267,11 +43738,14 @@ static int up_mfx_single_pass(id<MTLTexture> in, id<MTLTexture> out, const NVNco
         args_dirty_w(5, AW_HOST_DRAW);
         return 1;
     }
-    if (out.usage & MTLTextureUsageRenderTarget) {
+    if (!alg_flags && (out.usage & MTLTextureUsageRenderTarget)) {
         int cf = (flags & 1u ? COPY_T2T_SQUARE : 0) | (flags & 2u ? COPY_T2T_SRGB_DEC : 0) | (flags & 4u ? COPY_T2T_SRGB_ENC : 0) | (flags & 8u ? COPY_T2T_RCAS : 0);
         return copy_t2t_draw(in, out, 0, 0, 0, 0, ir, orr, 1, cf);
     }
     return 0;
+}
+static int up_mfx_single_pass(id<MTLTexture> in, id<MTLTexture> out, const NVNcopyRegion *ir, const NVNcopyRegion *orr, int color, int rcas) {
+    return up_mfx_single_pass_ex(in, out, ir, orr, color, rcas, 0u);
 }
 // Opt-in MTL4FXTemporalScaler cache for DM_NVN_UP_TEMPORAL=1 (retired by up_mfx_trim)
 typedef struct {
@@ -43304,6 +43778,16 @@ static uint64_t up_mfx_trim(int level, uint64_t fence) {
         if (g_up_tmfx.sc) { if (use_cur) defer_obj_release(g_up_tmfx.sc); else defer_obj_at(g_up_tmfx.sc, 0, fence); }
         g_up_tmfx = (up_mfx_temp_scaler){0};
     }
+    if (g_up_sgsr2.mdca || g_up_sgsr2.ycocg || g_up_sgsr2.hist[0] || g_up_sgsr2.hist[1] || g_up_sgsr2.dummy_react) {
+        id<MTLTexture> ts[5] = {g_up_sgsr2.mdca, g_up_sgsr2.ycocg, g_up_sgsr2.hist[0], g_up_sgsr2.hist[1], g_up_sgsr2.dummy_react};
+        for (int i = 0; i < 5; i++) if (ts[i]) { bytes += ts[i].allocatedSize; if (use_cur) defer_obj_release(ts[i]); else defer_obj_at(ts[i], 0, fence); }
+        g_up_sgsr2 = (up_sgsr2_state){0};
+    }
+    if (g_dlss_react.prev_col || g_dlss_react.react_out) {
+        if (g_dlss_react.prev_col) { bytes += g_dlss_react.prev_col.allocatedSize; if (use_cur) defer_obj_release(g_dlss_react.prev_col); else defer_obj_at(g_dlss_react.prev_col, 0, fence); }
+        if (g_dlss_react.react_out) { bytes += g_dlss_react.react_out.allocatedSize; if (use_cur) defer_obj_release(g_dlss_react.react_out); else defer_obj_at(g_dlss_react.react_out, 0, fence); }
+        g_dlss_react = (dlss_react_state){0};
+    }
     return bytes;
 }
 // Bowser Tier 1 (TRIM_FOOT): keep the single most-recently-used spatial scaler slot alive and retire all other populated slots behind fence.
@@ -43332,10 +43816,26 @@ static uint64_t up_mfx_trim_lru(uint64_t fence) {
 }
 // Opt-in temporal MetalFX upscale (DM_NVN_UP_TEMPORAL=1) when matching render-res depth and float 2D velocity are present; returns 1 on success, 0 to fall back to spatial scaler
 static int up_mfx_temp_try(id<MTLTexture> in, id<MTLTexture> out, const NVNcopyRegion *ir, const NVNcopyRegion *orr, int root, int enc_out, double isx, double isy) {
-    if (!up_mfx_temporal_on() || ![MTLFXTemporalScalerDescriptor supportsMetal4FX:g_dev]) return 0;
+    int tmode = up_mfx_temporal_on();
+    if (g_up_mfx_spatial_alg == 2) tmode = 2;
+    if (!tmode) return 0;
     id<MTLTexture> dep = nil, vel = nil; int drev = 0;
     if (!fg_find_ndsr_depth_vel(ir, &dep, &vel, &drev)) return 0;
     if (!dep || !vel || tex_lossy(dep) || tex_lossy(vel)) return 0;
+    if (tmode == 2) {
+        float vsx = 1.0f, vsy = 1.0f;
+        fg_vel_scale(&vsx, &vsy);
+        if (fabs(isx - 1.0) > 0.01) vsx *= (float)isx;
+        if (fabs(isy - 1.0) > 0.01) vsy *= (float)isy;
+        if (up_sgsr2_encode(in, dep, vel, out, nil, ir, orr, root, enc_out, drev, 0, vsx, vsy, 0.0f, 0.0f, ir->xoffset, ir->yoffset, ir->xoffset, ir->yoffset)) {
+            g_up_tmfx_n++; g_up_mfx_n++;
+            atomic_store_explicit(&g_up_mfx_drawn, 1, memory_order_relaxed);
+            nx_fg_note_upscale_out(out);
+            return 1;
+        }
+        return 0;
+    }
+    if (![MTLFXTemporalScalerDescriptor supportsMetal4FX:g_dev]) return 0;
     NSUInteger cw = (NSUInteger)ir->width, ch = (NSUInteger)ir->height, ow = (NSUInteger)orr->width, oh = (NSUInteger)orr->height;
     NSUInteger kw = dep.width, kh = dep.height;
     static float tmin_s, tmax_s;
@@ -43633,7 +44133,15 @@ static int up_mfx_encode(NvShader *cs) {
         }
         if (!g_up_rcas_kept++) MLOG("[RED] upscaler %s: single-pass RCAS cannot draw into the image (format %lu, usage %#lx); MetalFX draws it", cs->key, (unsigned long)out.pixelFormat, (unsigned long)out.usage);
     }
-    // Opt-in MTL4FXTemporalScaler (DM_NVN_UP_TEMPORAL=1) for linear/HDR/root/lin_to_srgb/root_to_srgb/float-same when matching render-res depth and float 2D velocity are available
+    if (g_up_mfx_spatial_alg >= 16) {   // DM_UPSCALER=sgsr1|catmull|fsr1: single-pass HDR-safe spatial compute upscale
+        if (up_mfx_single_pass_ex(in, out, &ir, &orr, cs->up_color, 0, (uint32_t)g_up_mfx_spatial_alg)) {
+            g_up_mfx_n++;
+            atomic_store_explicit(&g_up_mfx_drawn, 1, memory_order_relaxed);
+            nx_fg_note_upscale_out(out);
+            return 1;
+        }
+    }
+    // Opt-in MTL4FXTemporalScaler (DM_NVN_UP_TEMPORAL=1) or SGSR v2 (DM_NVN_UP_TEMPORAL=2 / DM_UPSCALER=sgsr2) for linear/HDR/root/lin_to_srgb/root_to_srgb/float-same when matching render-res depth and float 2D velocity are available
     if (!srgb && !same_unorm && up_mfx_temp_try(in, out, &ir, &orr, root, enc_out, isx, isy)) return 1;
     // Each side is the game's own texture when MetalFX can take it as it is: the rectangle is the whole texture (MetalFX reads and writes from the origin) and the format is not sRGB.
     // The input in any format MetalFX takes unless square-rooted. The output in RGBA16F (or RGBA8Unorm for perceptual sRGB / UNORM UP_COLOR_SAME); sRGB-decode and sRGB-encode outputs always go through copy_ndsr_post.
@@ -44439,7 +44947,7 @@ static int present_encode_m4_ex(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id
         int fxm = fx ? fx_mode(live) : UP_OFF;
         int movie = movie_now;
         int want_aa = !heat_fx_off && !is_hdr_src && aa && aam != AA_OFF && !movie;
-        int fxw = !fx ? DM_FX_OFF : fxm != UP_METALFX ? DM_FX_OFF : (is_hdr_src || heat_fx_off) ? DM_FX_REFUSED : fx_why(vp, r[2], r[3]);
+        int fxw = !fx ? DM_FX_OFF : fxm == UP_OFF ? DM_FX_OFF : (is_hdr_src || heat_fx_off) ? DM_FX_REFUSED : fx_why(vp, r[2], r[3]);
         int want_fx = !heat_fx_off && !is_hdr_src && fx && fxw == DM_FX_UPSCALED;
         if (!want_aa && !want_fx && !want_pfx) {
             if (aa) {
@@ -44637,12 +45145,13 @@ static int present_offscreen_m4(id<MTLTexture> src, const int crop[4], id<MTLTex
 #ifdef NX_AUTOHDR_OFFSCREEN_GUARD
         if (ah_off_tracked) autohdr_neural_offscreen_end();
 #endif
-        res_remove(out); if (!pooled) res_remove(uvb); res_remove(fx.in); res_remove(fx.out); aa_free(&aa); postfx_off_free(&pfx_off); res_commit();
+        res_remove(out); if (!pooled) res_remove(uvb); res_remove(fx.in); res_remove(fx.out); fx_free_aux(&fx); aa_free(&aa); postfx_off_free(&pfx_off); res_commit();
         if (pooled) atomic_store_explicit(&g_present_off_busy, 0, memory_order_release);
         return 0;
     }
     MTL4CommitOptions *options = [MTL4CommitOptions new];
     id<MTLTexture> aa_tex = aa.tex, aa_raw = aa.raw; id<MTLBuffer> aa_work = aa.work, aa_ctl = aa.is_mpp ? nil : aa.ctl; id<MTL4ArgumentTable> aa_at = aa.at;
+    id<MTLTexture> fx_mid = fx.fsr_mid; id<MTLBuffer> fx_acy = fx.ac_y, fx_acs = fx.ac_s, fx_aca = fx.ac_a, fx_acb = fx.ac_b, fx_acy4 = fx.ac_y4;
     id<MTLTexture> pfx_tex = pfx_off.tex; id<MTLBuffer> pfx_ub = pfx_off.ub;
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
         fb_in("offscreen present");
@@ -44651,7 +45160,7 @@ static int present_offscreen_m4(id<MTLTexture> src, const int crop[4], id<MTLTex
 #ifdef NX_AUTOHDR_OFFSCREEN_GUARD
         if (ah_off_tracked) autohdr_neural_offscreen_end();
 #endif
-        res_remove(out); if (!pooled) res_remove(uvb); res_remove(fx.in); res_remove(fx.out); res_remove(aa_tex); res_remove(aa_work); res_remove(aa_ctl); res_remove(pfx_tex); res_remove(pfx_ub); res_commit_async(nil);
+        res_remove(out); if (!pooled) res_remove(uvb); res_remove(fx.in); res_remove(fx.out); res_remove(fx_mid); res_remove(fx_acy); res_remove(fx_acs); res_remove(fx_aca); res_remove(fx_acb); res_remove(fx_acy4); res_remove(aa_tex); res_remove(aa_work); res_remove(aa_ctl); res_remove(pfx_tex); res_remove(pfx_ub); res_commit_async(nil);
         if (aa_ctl && !f.error) aa_note(aa_ctl);
         gpu_busy_note(f.GPUStartTime, f.GPUEndTime);
         if (f.error) { MLOG("[RED] offscreen present: %s", f.error.description.UTF8String); victim_note(f.error, "offscreen present", 0); gpu_lost_check(f.error, "offscreen present"); }
@@ -44664,7 +45173,7 @@ static int present_offscreen_m4(id<MTLTexture> src, const int crop[4], id<MTLTex
 #ifdef NX_AUTOHDR_OFFSCREEN_GUARD
         if (ah_off_tracked) autohdr_neural_offscreen_end();
 #endif
-        res_remove(out); if (!pooled) res_remove(uvb); res_remove(fx.in); res_remove(fx.out); aa_free(&aa); postfx_off_free(&pfx_off); res_commit();
+        res_remove(out); if (!pooled) res_remove(uvb); res_remove(fx.in); res_remove(fx.out); fx_free_aux(&fx); aa_free(&aa); postfx_off_free(&pfx_off); res_commit();
         if (pooled) atomic_store_explicit(&g_present_off_busy, 0, memory_order_release);
         gpu_gone_skip();
         return 0;
@@ -44957,9 +45466,9 @@ static void present_fx_idle(int kind, uint64_t ticket, int alloc_i) {
         atomic_fetch_add(&g_present_fx_freed, 1); atomic_fetch_add(&g_present_fx_freed_bytes, z);
         MLOG("present edge smoothing: off for %llu presents, CMAA2's texture and lists released (%.1f MB)%s", (unsigned long long)g_aa_idle, z / 1048576.0, req ? ", for a memory trim" : "");
     }
-    if ((fx->sc || fx->in || fx->out) && g_fx_idle >= wait && (!g_fx_ran || present_ticket_done(g_fx_last_alloc, g_fx_last_ticket)) && !fx_gen) {
-        uint64_t z = fx->in.allocatedSize + fx->out.allocatedSize;
-        res_remove(fx->in); res_remove(fx->out); fx->sc = nil; fx->in = fx->out = nil; fx->last_rep_ticket = 0; res_commit(); g_fx_ran = 0;
+    if ((fx->sc || fx->in || fx->out || fx->fsr_mid || fx->ac_y) && g_fx_idle >= wait && (!g_fx_ran || present_ticket_done(g_fx_last_alloc, g_fx_last_ticket)) && !fx_gen) {
+        uint64_t z = fx->in.allocatedSize + fx->out.allocatedSize + fx->fsr_mid.allocatedSize + fx->ac_y.allocatedSize + fx->ac_s.allocatedSize + fx->ac_a.allocatedSize + fx->ac_b.allocatedSize + fx->ac_y4.allocatedSize;
+        res_remove(fx->in); res_remove(fx->out); fx_free_aux(fx); fx->sc = nil; fx->in = fx->out = nil; fx->last_rep_ticket = 0; res_commit(); g_fx_ran = 0;
         atomic_fetch_add(&g_present_fx_freed, 1); atomic_fetch_add(&g_present_fx_freed_bytes, z);
         MLOG("present upscaling: MetalFX not run for %llu presents, its scaler and textures released (%.1f MB)%s", (unsigned long long)g_fx_idle, z / 1048576.0, req ? ", for a memory trim" : "");
     }

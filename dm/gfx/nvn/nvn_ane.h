@@ -28,6 +28,8 @@ nvn_ane_model_t *nvn_ane_compile_ndve(const void *nvn_w_0x3c320,
                                       size_t len,
                                       int *out_cache_hit) __attribute__((weak));
 
+nvn_ane_model_t *nvn_ane_compile_artcnn_luma(int *out_cache_hit) __attribute__((weak));
+
 int nvn_ane_eval_f16(nvn_ane_model_t *m,
                      const void *in_f16,
                      const int in_shape[4],

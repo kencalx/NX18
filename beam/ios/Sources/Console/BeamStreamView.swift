@@ -20,7 +20,7 @@ struct BeamStreamView: View {
     @State private var hudFocusIndex = 0
     @State private var hudAutoHideGen = 0
 
-    private let hudItemCount = 5   // 0: Exit to Overview, 1: End Stream, 2: Stats, 3: Touch-Only, 4: Hide
+    private let hudItemCount = 6   // 0: Exit to Overview, 1: End Stream, 2: FX Mode, 3: Stats, 4: Touch-Only, 5: Hide
 
     var body: some View {
         ZStack {
@@ -305,6 +305,29 @@ struct BeamStreamView: View {
             }
 
             Button {
+                client.cycleStreamFX()
+                armHUDAutoHide()
+            } label: {
+                if showControlLabels {
+                    Label(client.streamFXLabel, systemImage: "sparkles")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .lineLimit(1)
+                } else {
+                    Text(client.streamFXLabel)
+                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                }
+            }
+            .buttonStyle(.bordered)
+            .tint(client.streamFXMode == 3 ? .white.opacity(0.7) : .purple)
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityLabel("Cycle Stream Upscaler (\(client.streamFXLabel))")
+            .overlay {
+                if hudNavActive && hudFocusIndex == 2 {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
+                }
+            }
+
+            Button {
                 showStats.toggle()
                 armHUDAutoHide()
             } label: {
@@ -321,7 +344,7 @@ struct BeamStreamView: View {
             .fixedSize(horizontal: true, vertical: false)
             .accessibilityLabel(showStats ? "Hide Stream Stats" : "Show Stream Stats")
             .overlay {
-                if hudNavActive && hudFocusIndex == 2 {
+                if hudNavActive && hudFocusIndex == 3 {
                     RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
                 }
             }
@@ -346,7 +369,7 @@ struct BeamStreamView: View {
             .fixedSize(horizontal: true, vertical: false)
             .accessibilityLabel(client.touchModeEnabled ? "Touch-Only Mode On (Tap to show Virtual Gamepad)" : "Virtual Gamepad On (Tap for Touch-Only Mode)")
             .overlay {
-                if hudNavActive && hudFocusIndex == 3 {
+                if hudNavActive && hudFocusIndex == 4 {
                     RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
                 }
             }
@@ -367,7 +390,7 @@ struct BeamStreamView: View {
             .fixedSize(horizontal: true, vertical: false)
             .accessibilityLabel("Hide HUD")
             .overlay {
-                if hudNavActive && hudFocusIndex == 4 {
+                if hudNavActive && hudFocusIndex == 5 {
                     RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(AngularGradient(gradient: Gradient(colors: GateColor.ringGradient), center: .center), lineWidth: 2.5)
                 }
             }
@@ -431,8 +454,10 @@ struct BeamStreamView: View {
             case 0: exitToOverview()
             case 1: stopAndClose()
             case 2:
-                showStats.toggle()
+                client.cycleStreamFX()
             case 3:
+                showStats.toggle()
+            case 4:
                 client.touchModeEnabled.toggle()
                 if client.touchModeEnabled {
                     client.resetVirtualInput()

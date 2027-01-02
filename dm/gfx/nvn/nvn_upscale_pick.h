@@ -7,12 +7,18 @@
 #include <stdatomic.h>
 #include <string.h>
 
-enum { UP_OFF = 0, UP_METALFX = 1 };
+enum { UP_OFF = 0, UP_METALFX = 1, UP_SGSR1 = 2, UP_CATMULL = 3, UP_FSR1 = 4, UP_OMNISCALE = 5, UP_ARTCNN = 6 };
 
-// DM_PRESENT_UPSCALE's values: metalfx (or 1), off (or 0, empty, unset); -1 for anything else
+// DM_PRESENT_UPSCALE's values: metalfx (or 1), sgsr/sgsr1, catmull/bicubic, fsr/fsr1, omniscale/pixel, artcnn/neural, off (or 0, empty, unset); -1 for anything else
 static inline int up_parse(const char *e) {
     if (!e || !*e || !strcmp(e, "off") || !strcmp(e, "0")) return UP_OFF;
-    return !strcmp(e, "metalfx") || !strcmp(e, "1") ? UP_METALFX : -1;
+    if (!strcmp(e, "metalfx") || !strcmp(e, "1")) return UP_METALFX;
+    if (!strcmp(e, "sgsr") || !strcmp(e, "sgsr1")) return UP_SGSR1;
+    if (!strcmp(e, "catmull") || !strcmp(e, "bicubic")) return UP_CATMULL;
+    if (!strcmp(e, "fsr") || !strcmp(e, "fsr1")) return UP_FSR1;
+    if (!strcmp(e, "omniscale") || !strcmp(e, "pixel")) return UP_OMNISCALE;
+    if (!strcmp(e, "artcnn") || !strcmp(e, "neural")) return UP_ARTCNN;
+    return -1;
 }
 // DM_PRESENT_SHARPEN's values, the levels of the settings row: 0 off, 1 low, 2 medium, 3 high; -1 for anything else. Unset or empty is the caller's to decide (the
 // profile's present_sharpen)

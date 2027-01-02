@@ -33,6 +33,11 @@ static void *present_thread(void *unused) {   // presents until the main thread'
 
 int main(void) {
     EXPECT("metalfx", UP_METALFX, up_parse("metalfx")); EXPECT("1 is metalfx", UP_METALFX, up_parse("1"));
+    EXPECT("sgsr", UP_SGSR1, up_parse("sgsr")); EXPECT("sgsr1", UP_SGSR1, up_parse("sgsr1"));
+    EXPECT("catmull", UP_CATMULL, up_parse("catmull")); EXPECT("bicubic", UP_CATMULL, up_parse("bicubic"));
+    EXPECT("fsr", UP_FSR1, up_parse("fsr")); EXPECT("fsr1", UP_FSR1, up_parse("fsr1"));
+    EXPECT("omniscale", UP_OMNISCALE, up_parse("omniscale")); EXPECT("pixel", UP_OMNISCALE, up_parse("pixel"));
+    EXPECT("artcnn", UP_ARTCNN, up_parse("artcnn")); EXPECT("neural", UP_ARTCNN, up_parse("neural"));
     EXPECT("off", UP_OFF, up_parse("off")); EXPECT("0 is off", UP_OFF, up_parse("0"));
     EXPECT("unset is off", UP_OFF, up_parse(NULL)); EXPECT("empty is off", UP_OFF, up_parse(""));
     EXPECT("anything else is not a mode", -1, up_parse("sharp")); EXPECT("letter case counts, as before", -1, up_parse("MetalFX"));

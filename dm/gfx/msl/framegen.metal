@@ -136,8 +136,21 @@ static inline float fg_sad3x3_tg(
   } else {
     fg_load3x3(prev, p, w, h, p0, p1, p2);
   }
+  // Hybrid 3x3 SAD + zero-mean ZSAD + Fixstars libSGM 4-pair symmetric Census (0 extra loads, 0 on identical patches)
   half3 d = abs(r0 - p0) + abs(r1 - p1) + abs(r2 - p2);
-  return float(d.x + d.y + d.z) * (1.0f / 9.0f);
+  float sad = float(d.x + d.y + d.z) * (1.0f / 9.0f);
+  half mr = (r0.x + r0.y + r0.z + r1.x + r1.y + r1.z + r2.x + r2.y + r2.z) * half(0.11111111h);
+  half mp = (p0.x + p0.y + p0.z + p1.x + p1.y + p1.z + p2.x + p2.y + p2.z) * half(0.11111111h);
+  half dm = mr - mp;
+  half3 zd = abs((r0 - p0) - dm) + abs((r1 - p1) - dm) + abs((r2 - p2) - dm);
+  float zsad = float(zd.x + zd.y + zd.z) * (1.0f / 9.0f);
+  const half eps = half(0.008h);
+  uint cb = ((r0.x > r2.z + eps) ? 1u : 0u) | ((r0.y > r2.y + eps) ? 2u : 0u)
+          | ((r0.z > r2.x + eps) ? 4u : 0u) | ((r1.x > r1.z + eps) ? 8u : 0u);
+  uint pb = ((p0.x > p2.z + eps) ? 1u : 0u) | ((p0.y > p2.y + eps) ? 2u : 0u)
+          | ((p0.z > p2.x + eps) ? 4u : 0u) | ((p1.x > p1.z + eps) ? 8u : 0u);
+  float census_pen = float(popcount(cb ^ pb)) * 0.015f;
+  return fma(0.75f, sad, fma(0.25f, zsad, census_pen));
 }
 
 constant int2 k_fg_card_offs[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
@@ -2229,4 +2242,142 @@ fragment FgDepDsOut fg_ds_dep_fs(
   o.depth = (p.rev != 0u) ? max(max(g.x, g.y), max(g.z, g.w))
                           : min(min(g.x, g.y), min(g.z, g.w));
   return o;
+}
+
+// ---- OpenFG Static-UI Persistence Mask (MIT) & MetalFG SMFG 1.3 Bidirectional Midpoint Warp (MIT) ----
+struct FgSmfgParams {
+  uint   w, h;
+  float2 inv_full;
+  float2 mv_scale;   // motion vector scale from mot texture into full-res pixels
+  float  disocc_thr; // luma-diff disocclusion threshold (~0.12f)
+  uint   flags;      // bit 0: reset UI persist, bit 1: use UI mask
+};
+
+kernel void fg_openfg_ui_mask(
+    texture2d<float, access::read> cur [[texture(0)]],
+    texture2d<float, access::read> prev [[texture(1)]],
+    texture2d<half, access::read> prev_persist [[texture(2)]],
+    texture2d<half, access::write> out_persist [[texture(3)]],
+    constant FgSmfgParams &p [[buffer(0)]],
+    uint2 b [[thread_position_in_grid]]) {
+  uint mw = out_persist.get_width(), mh = out_persist.get_height();
+  if (b.x >= mw || b.y >= mh) return;
+  int2 full = int2(int(p.w), int(p.h));
+  int2 origin = int2(b * 8u);
+  auto ui_hit = [&](int2 pt) -> bool {
+    int2 pc = clamp(pt, int2(0), full - 1);
+    int2 px = clamp(pt + int2(1, 0), int2(0), full - 1);
+    int2 py = clamp(pt + int2(0, 1), int2(0), full - 1);
+    float3 a = cur.read(uint2(pc)).rgb;
+    float3 c = prev.read(uint2(pc)).rgb;
+    float la = dot(a, float3(0.299f, 0.587f, 0.114f));
+    float lax = dot(cur.read(uint2(px)).rgb, float3(0.299f, 0.587f, 0.114f));
+    float lay = dot(cur.read(uint2(py)).rgb, float3(0.299f, 0.587f, 0.114f));
+    return length(a - c) < 0.045f && max(fabs(la - lax), fabs(la - lay)) > 0.06f;
+  };
+  int sparse = 0;
+  for (int j = 0; j < 8; j += 2) {
+    for (int i = 0; i < 8; i += 2) {
+      if (ui_hit(origin + int2(i, j))) sparse++;
+    }
+  }
+  float instant = 0.0f;
+  if (sparse > 0) {
+    int hits = 0;
+    for (int j = 0; j < 8; j++) {
+      for (int i = 0; i < 8; i++) {
+        if (ui_hit(origin + int2(i, j))) hits++;
+      }
+    }
+    instant = (hits >= 4) ? 1.0f : 0.0f;
+  }
+  float old_p = (p.flags & 1u) != 0u ? 0.0f : float(prev_persist.read(b).x);
+  float next_p = saturate(mix(old_p, instant, instant > old_p ? 0.45f : 0.20f));
+  out_persist.write(half4(half(next_p), 0.0h, 0.0h, 0.0h), b);
+}
+
+static inline float fg_smfg_luma_diff(float3 a, float3 b) {
+  float3 d = fabs(a - b);
+  return dot(d, float3(0.299f, 0.587f, 0.114f)) * 0.65f + max(d.r, max(d.g, d.b)) * 0.35f;
+}
+
+static inline float4 fg_smfg_sample_sharp(texture2d<float, access::sample> tex,
+                                          sampler s, float2 uv, float2 texel_sz, float pace) {
+  float4 center = tex.sample(s, uv, level(0));
+  float sharp_scale = 1.0f - smoothstep(0.006f, 0.016f, pace);
+  if (sharp_scale <= 0.02f) return center;
+  float3 n0 = tex.sample(s, uv + float2(-texel_sz.x, 0.0f), level(0)).rgb;
+  float3 n1 = tex.sample(s, uv + float2( texel_sz.x, 0.0f), level(0)).rgb;
+  float3 n2 = tex.sample(s, uv + float2(0.0f, -texel_sz.y), level(0)).rgb;
+  float3 n3 = tex.sample(s, uv + float2(0.0f,  texel_sz.y), level(0)).rgb;
+  float3 mn = min(center.rgb, min(min(n0, n1), min(n2, n3)));
+  float3 mx = max(center.rgb, max(max(n0, n1), max(n2, n3)));
+  float3 mean_cross = (n0 + n1 + n2 + n3) * 0.25f;
+  float3 sharp = center.rgb + (center.rgb - mean_cross) * (0.35f * sharp_scale);
+  return float4(clamp(sharp, max(mn, float3(0.0f)), mx), center.a);
+}
+
+static inline float4 fg_smfg_eval(texture2d<float, access::sample> prev_tex,
+                                  texture2d<float, access::sample> curr_tex,
+                                  texture2d<half, access::sample> mv_tex,
+                                  texture2d<half, access::sample> ui_mask,
+                                  constant FgSmfgParams &p,
+                                  float2 uv) {
+  constexpr sampler s_lin(coord::normalized, filter::linear, address::clamp_to_edge);
+  float4 curr_c = curr_tex.sample(s_lin, uv, level(0));
+  if ((p.flags & 2u) != 0u) {
+    float ui = float(ui_mask.sample(s_lin, uv, level(0)).x);
+    if (ui > 0.55f) return curr_c;
+  }
+  float2 mv = -float2(mv_tex.sample(s_lin, uv, level(0)).xy) * p.mv_scale * p.inv_full;
+  float t = 0.5f;
+  float2 mv_fwd  = -float2(mv_tex.sample(s_lin, clamp(uv + mv * t, float2(0.001f), float2(0.999f)), level(0)).xy) * p.mv_scale * p.inv_full;
+  float2 mv_back = -float2(mv_tex.sample(s_lin, clamp(uv - mv * t, float2(0.001f), float2(0.999f)), level(0)).xy) * p.mv_scale * p.inv_full;
+  float2 eff_mv = mv;
+  if (dot(mv_fwd, mv_fwd) > dot(eff_mv, eff_mv) * 1.15f) eff_mv = mv_fwd;
+  if (dot(mv_back, mv_back) > dot(eff_mv, eff_mv) * 1.15f) eff_mv = mv_back;
+  if (distance(mv_fwd, mv) < 0.0012f && distance(mv_back, mv) < 0.0012f) {
+    eff_mv = 0.5f * mv + 0.25f * (mv_fwd + mv_back);
+  }
+  float pace = length(eff_mv);
+  if (pace < 0.0002f) return curr_c;
+  float2 uv_curr = clamp(uv + eff_mv * t, float2(0.001f), float2(0.999f));
+  float2 uv_prev = clamp(uv - eff_mv * t, float2(0.001f), float2(0.999f));
+  float4 sc = fg_smfg_sample_sharp(curr_tex, s_lin, uv_curr, p.inv_full, pace);
+  float4 sp = fg_smfg_sample_sharp(prev_tex, s_lin, uv_prev, p.inv_full, pace);
+  float diff = fg_smfg_luma_diff(sc.rgb, sp.rgb);
+  float thr = max(p.disocc_thr, 0.04f);
+  float conf = smoothstep(thr * 1.35f, thr * 0.35f, diff);
+  return mix(sc, sp, 0.5f * conf);
+}
+
+kernel void fg_smfg_warp(
+    texture2d<float, access::sample> prev_tex [[texture(0)]],
+    texture2d<float, access::sample> curr_tex [[texture(1)]],
+    texture2d<half, access::sample> mv_tex [[texture(2)]],
+    texture2d<half, access::sample> ui_mask [[texture(3)]],
+    texture2d<float, access::write> out_tex [[texture(4)]],
+    constant FgSmfgParams &p [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.w || gid.y >= p.h) return;
+  float2 uv = (float2(gid) + 0.5f) * p.inv_full;
+  out_tex.write(fg_smfg_eval(prev_tex, curr_tex, mv_tex, ui_mask, p, uv), gid);
+}
+
+vertex FgDepDsVOut fg_smfg_vs(uint vid [[vertex_id]]) {
+  float2 uv = float2((vid << 1u) & 2u, vid & 2u);
+  FgDepDsVOut o;
+  o.pos = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 0.0f, 1.0f);
+  o.uv = uv;
+  return o;
+}
+
+fragment float4 fg_smfg_fs(
+    FgDepDsVOut in [[stage_in]],
+    texture2d<float, access::sample> prev_tex [[texture(0)]],
+    texture2d<float, access::sample> curr_tex [[texture(1)]],
+    texture2d<half, access::sample> mv_tex [[texture(2)]],
+    texture2d<half, access::sample> ui_mask [[texture(3)]],
+    constant FgSmfgParams &p [[buffer(0)]]) {
+  return fg_smfg_eval(prev_tex, curr_tex, mv_tex, ui_mask, p, in.uv);
 }

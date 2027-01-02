@@ -1412,3 +1412,573 @@ kernel void cv_nv12_to_rgba(
     int b = clamp((l + p.c_bu * u_i + 32768) >> 16, 0, 255);
     dst[out_idx] = uchar4(uchar(r), uchar(g), uchar(b), uchar(255));
 }
+
+// ---- Project-Wide Spatial Upscalers & Metal 4.1 MPP ArtCNN C4F16 (DM_PRESENT_UPSCALE=sgsr1|catmull|fsr1|omniscale|artcnn) ----
+struct PresentUpParams {
+    float4 crop_rect;   // xy = origin in px, zw = content size in px
+    float4 clamp_uv;    // xy = min texel center UV, zw = max texel center UV
+    float2 src_size;    // full texture width, height
+    float2 inv_src;     // 1/tw, 1/th
+    uint2  dst_size;    // output width, height
+    float  sharpness;   // RCAS linear sharpness exp2(-stops)
+    uint   flags;       // bit 0: flip Y
+};
+
+// 5-Tap Fast Catmull-Rom Bicubic (MIT, anti-ringing clamped to 4-tap neighborhood min/max)
+static inline float4 present_catmull5_sample(texture2d<float, access::sample> src,
+                                             sampler s, float2 uv, constant PresentUpParams &p) {
+    float2 sample_pos = uv * p.src_size;
+    float2 tex_pos1 = floor(sample_pos - 0.5f) + 0.5f;
+    float2 f = sample_pos - tex_pos1;
+    float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f));
+    float2 w1 = 1.0f + f * f * (-2.5f + 1.5f * f);
+    float2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));
+    float2 w3 = f * f * (-0.5f + 0.5f * f);
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / max(w12, float2(1.0e-5f));
+    float2 t0 = clamp((tex_pos1 - 1.0f) * p.inv_src, p.clamp_uv.xy, p.clamp_uv.zw);
+    float2 t3 = clamp((tex_pos1 + 2.0f) * p.inv_src, p.clamp_uv.xy, p.clamp_uv.zw);
+    float2 t12 = clamp((tex_pos1 + offset12) * p.inv_src, p.clamp_uv.xy, p.clamp_uv.zw);
+    float4 c0 = src.sample(s, float2(t12.x, t0.y), level(0));
+    float4 c1 = src.sample(s, float2(t0.x, t12.y), level(0));
+    float4 c2 = src.sample(s, float2(t12.x, t12.y), level(0));
+    float4 c3 = src.sample(s, float2(t3.x, t12.y), level(0));
+    float4 c4 = src.sample(s, float2(t12.x, t3.y), level(0));
+    float4 acc = c0 * (w12.x * w0.y) + c1 * (w0.x * w12.y) + c2 * (w12.x * w12.y)
+               + c3 * (w3.x * w12.y) + c4 * (w12.x * w3.y);
+    float wsum = (w12.x * w0.y) + (w0.x * w12.y) + (w12.x * w12.y) + (w3.x * w12.y) + (w12.x * w3.y);
+    float4 res = acc / max(wsum, 1.0e-5f);
+    float3 mn = min(min(c0.rgb, c1.rgb), min(c2.rgb, min(c3.rgb, c4.rgb)));
+    float3 mx = max(max(c0.rgb, c1.rgb), max(c2.rgb, max(c3.rgb, c4.rgb)));
+    return float4(clamp(res.rgb, mn, mx), c2.a);
+}
+
+kernel void present_up_catmull5(texture2d<float, access::sample> src [[texture(0)]],
+                                texture2d<float, access::write> dst [[texture(1)]],
+                                constant PresentUpParams &p [[buffer(0)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= p.dst_size.x || gid.y >= p.dst_size.y) return;
+    constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);
+    float2 out_uv = (float2(gid) + 0.5f) / float2(p.dst_size);
+    float2 uv = (p.crop_rect.xy + out_uv * p.crop_rect.zw) * p.inv_src;
+    dst.write(saturate(present_catmull5_sample(src, s, uv, p)), gid);
+}
+
+// Qualcomm SGSR v1 (BSD-3-Clause, Copyright (c) 2023 Qualcomm Technologies, Inc.)
+static inline float p_sgsr1_lanczos2(float x) {
+    float wa = x - 4.0f;
+    float wb = x * wa - wa;
+    wa *= wa;
+    return wb * wa;
+}
+static inline float2 p_sgsr1_wy(float dx, float dy, float c, float std_v) {
+    float x = ((dx * dx) + (dy * dy)) * 0.55f + clamp(fabs(c) * std_v, 0.0f, 1.0f);
+    float w = p_sgsr1_lanczos2(x);
+    return float2(w, w * c);
+}
+kernel void present_up_sgsr1(texture2d<float, access::sample> src [[texture(0)]],
+                             texture2d<float, access::write> dst [[texture(1)]],
+                             constant PresentUpParams &p [[buffer(0)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= p.dst_size.x || gid.y >= p.dst_size.y) return;
+    constexpr sampler s_lin(coord::normalized, filter::linear, address::clamp_to_edge);
+    constexpr sampler s_pt(coord::normalized, filter::nearest, address::clamp_to_edge);
+    float2 out_uv = (float2(gid) + 0.5f) / float2(p.dst_size);
+    float2 uv = clamp((p.crop_rect.xy + out_uv * p.crop_rect.zw) * p.inv_src, p.clamp_uv.xy, p.clamp_uv.zw);
+    float4 color = src.sample(s_lin, uv, level(0));
+    float2 img_coord = uv * p.src_size + float2(-0.5f, 0.5f);
+    float2 img_px = floor(img_coord);
+    float2 pl = img_coord - img_px;
+    float2 base_uv = clamp(img_px * p.inv_src, p.clamp_uv.xy, p.clamp_uv.zw);
+    float4 left = src.gather(s_pt, base_uv, int2(0, 0), component::y);
+    float edge_vote = fabs(left.z - left.y) + fabs(color.y - left.y) + fabs(color.y - left.z);
+    if (edge_vote > (8.0f / 255.0f)) {
+        float2 c2 = clamp((img_px + float2(1.0f, 0.0f)) * p.inv_src, p.clamp_uv.xy, p.clamp_uv.zw);
+        float4 right = src.gather(s_pt, clamp(c2 + float2(p.inv_src.x, 0.0f), p.clamp_uv.xy, p.clamp_uv.zw), int2(0, 0), component::y);
+        float4 up_down;
+        up_down.xy = src.gather(s_pt, clamp(c2 + float2(0.0f, -p.inv_src.y), p.clamp_uv.xy, p.clamp_uv.zw), int2(0, 0), component::y).wz;
+        up_down.zw = src.gather(s_pt, clamp(c2 + float2(0.0f,  p.inv_src.y), p.clamp_uv.xy, p.clamp_uv.zw), int2(0, 0), component::y).yx;
+        float mean = (left.y + left.z + right.x + right.w) * 0.25f;
+        left -= mean;
+        right -= mean;
+        up_down -= mean;
+        float cw = color.y - mean;
+        float sum = fabs(left.x) + fabs(left.y) + fabs(left.z) + fabs(left.w)
+                  + fabs(right.x) + fabs(right.y) + fabs(right.z) + fabs(right.w)
+                  + fabs(up_down.x) + fabs(up_down.y) + fabs(up_down.z) + fabs(up_down.w);
+        float std_v = 2.181818f / max(sum, 1.0e-5f);
+        float2 awy = p_sgsr1_wy(pl.x,        pl.y + 1.0f, up_down.x, std_v);
+        awy += p_sgsr1_wy(pl.x - 1.0f, pl.y + 1.0f, up_down.y, std_v);
+        awy += p_sgsr1_wy(pl.x - 1.0f, pl.y - 2.0f, up_down.z, std_v);
+        awy += p_sgsr1_wy(pl.x,        pl.y - 2.0f, up_down.w, std_v);
+        awy += p_sgsr1_wy(pl.x + 1.0f, pl.y - 1.0f, left.x,    std_v);
+        awy += p_sgsr1_wy(pl.x,        pl.y - 1.0f, left.y,    std_v);
+        awy += p_sgsr1_wy(pl.x,        pl.y,        left.z,    std_v);
+        awy += p_sgsr1_wy(pl.x + 1.0f, pl.y,        left.w,    std_v);
+        awy += p_sgsr1_wy(pl.x - 1.0f, pl.y - 1.0f, right.x,   std_v);
+        awy += p_sgsr1_wy(pl.x - 2.0f, pl.y - 1.0f, right.y,   std_v);
+        awy += p_sgsr1_wy(pl.x - 2.0f, pl.y,        right.z,   std_v);
+        awy += p_sgsr1_wy(pl.x - 1.0f, pl.y,        right.w,   std_v);
+        float final_y = awy.y / max(awy.x, 1.0e-5f);
+        float max_y = max(max(left.y, left.z), max(right.x, right.w));
+        float min_y = min(min(left.y, left.z), min(right.x, right.w));
+        final_y = clamp(2.0f * final_y, min_y, max_y);
+        float delta_y = clamp(final_y - cw, -23.0f / 255.0f, 23.0f / 255.0f);
+        color.rgb = saturate(color.rgb + delta_y);
+    }
+    dst.write(float4(color.rgb, color.a), gid);
+}
+
+// AMD FidelityFX FSR 1.0 EASU + RCAS (MIT, Copyright (c) 2021 Advanced Micro Devices, Inc.)
+static inline void p_easu_set(thread float2 &dir, thread float &len, float2 pp,
+                              bool biS, bool biT, bool biU, bool biV,
+                              float lA, float lB, float lC, float lD, float lE) {
+    float w = 0.0f;
+    if (biS) w = (1.0f - pp.x) * (1.0f - pp.y);
+    if (biT) w = pp.x * (1.0f - pp.y);
+    if (biU) w = (1.0f - pp.x) * pp.y;
+    if (biV) w = pp.x * pp.y;
+    float dc = lD - lC;
+    float cb = lC - lB;
+    float lenX = max(fabs(dc), fabs(cb));
+    lenX = lenX > 1.0e-5f ? (1.0f / lenX) : 0.0f;
+    float dirX = lD - lB;
+    dir.x += dirX * w;
+    lenX = saturate(fabs(dirX) * lenX);
+    lenX *= lenX;
+    len += lenX * w;
+    float ec = lE - lC;
+    float ca = lC - lA;
+    float lenY = max(fabs(ec), fabs(ca));
+    lenY = lenY > 1.0e-5f ? (1.0f / lenY) : 0.0f;
+    float dirY = lE - lA;
+    dir.y += dirY * w;
+    lenY = saturate(fabs(dirY) * lenY);
+    lenY *= lenY;
+    len += lenY * w;
+}
+static inline void p_easu_tap(thread float3 &aC, thread float &aW, float2 off, float2 dir, float2 len,
+                              float lob, float clp, float3 c) {
+    float2 v;
+    v.x = (off.x * dir.x) + (off.y * dir.y);
+    v.y = (off.x * (-dir.y)) + (off.y * dir.x);
+    v *= len;
+    float d2 = min(v.x * v.x + v.y * v.y, clp);
+    float wB = (2.0f / 5.0f) * d2 - 1.0f;
+    float wA = lob * d2 - 1.0f;
+    wB *= wB;
+    wA *= wA;
+    wB = (25.0f / 16.0f) * wB - (25.0f / 16.0f - 1.0f);
+    float w = wB * wA;
+    aC += c * w;
+    aW += w;
+}
+kernel void present_up_fsr1_easu(texture2d<float, access::read> src [[texture(0)]],
+                                 texture2d<float, access::write> dst [[texture(1)]],
+                                 constant PresentUpParams &p [[buffer(0)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= p.dst_size.x || gid.y >= p.dst_size.y) return;
+    int2 cmin = int2(p.crop_rect.xy);
+    int2 cmax = max(cmin, int2(p.crop_rect.xy + p.crop_rect.zw) - 1);
+    float2 pp = p.crop_rect.xy + (float2(gid) + 0.5f) * (p.crop_rect.zw / float2(p.dst_size)) - 0.5f;
+    float2 fp = floor(pp);
+    pp -= fp;
+    int2 base = int2(fp);
+    auto rd = [&](int dx, int dy) -> float3 {
+        return src.read(uint2(clamp(base + int2(dx, dy), cmin, cmax))).rgb;
+    };
+    float3 b = rd(0, -1), c = rd(1, -1);
+    float3 e = rd(-1, 0), f = rd(0, 0), g = rd(1, 0), h = rd(2, 0);
+    float3 i = rd(-1, 1), j = rd(0, 1), k = rd(1, 1), l = rd(2, 1);
+    float3 n = rd(0, 2),  o = rd(1, 2);
+    auto lum = [](float3 v) -> float { return v.b * 0.5f + (v.r * 0.5f + v.g); };
+    float bL = lum(b), cL = lum(c), eL = lum(e), fL = lum(f), gL = lum(g), hL = lum(h);
+    float iL = lum(i), jL = lum(j), kL = lum(k), lL = lum(l), nL = lum(n), oL = lum(o);
+    float2 dir = float2(0.0f);
+    float len = 0.0f;
+    p_easu_set(dir, len, pp, true, false, false, false, bL, eL, fL, gL, jL);
+    p_easu_set(dir, len, pp, false, true, false, false, cL, fL, gL, hL, kL);
+    p_easu_set(dir, len, pp, false, false, true, false, fL, iL, jL, kL, nL);
+    p_easu_set(dir, len, pp, false, false, false, true, gL, jL, kL, lL, oL);
+    float2 dir2 = dir * dir;
+    float dirR = dir2.x + dir2.y;
+    bool zro = dirR < (1.0f / 32768.0f);
+    dirR = zro ? 1.0f : rsqrt(dirR);
+    dir = zro ? float2(1.0f, 0.0f) : (dir * dirR);
+    len = len * 0.5f;
+    len *= len;
+    float stretch = (dir.x * dir.x + dir.y * dir.y) / max(fabs(dir.x), fabs(dir.y));
+    float2 len2 = float2(1.0f + (stretch - 1.0f) * len, 1.0f - 0.5f * len);
+    float lob = 0.5f + ((1.0f / 4.0f - 0.04f) - 0.5f) * len;
+    float clp = 1.0f / lob;
+    float3 min4 = min(min(f, g), min(j, k));
+    float3 max4 = max(max(f, g), max(j, k));
+    float3 aC = float3(0.0f);
+    float aW = 0.0f;
+    p_easu_tap(aC, aW, float2( 0.0f, -1.0f) - pp, dir, len2, lob, clp, b);
+    p_easu_tap(aC, aW, float2( 1.0f, -1.0f) - pp, dir, len2, lob, clp, c);
+    p_easu_tap(aC, aW, float2(-1.0f,  1.0f) - pp, dir, len2, lob, clp, i);
+    p_easu_tap(aC, aW, float2( 0.0f,  1.0f) - pp, dir, len2, lob, clp, j);
+    p_easu_tap(aC, aW, float2( 0.0f,  0.0f) - pp, dir, len2, lob, clp, f);
+    p_easu_tap(aC, aW, float2(-1.0f,  0.0f) - pp, dir, len2, lob, clp, e);
+    p_easu_tap(aC, aW, float2( 1.0f,  1.0f) - pp, dir, len2, lob, clp, k);
+    p_easu_tap(aC, aW, float2( 2.0f,  1.0f) - pp, dir, len2, lob, clp, l);
+    p_easu_tap(aC, aW, float2( 2.0f,  0.0f) - pp, dir, len2, lob, clp, h);
+    p_easu_tap(aC, aW, float2( 1.0f,  0.0f) - pp, dir, len2, lob, clp, g);
+    p_easu_tap(aC, aW, float2( 1.0f,  2.0f) - pp, dir, len2, lob, clp, o);
+    p_easu_tap(aC, aW, float2( 0.0f,  2.0f) - pp, dir, len2, lob, clp, n);
+    float3 pix = clamp(aC / max(aW, 1.0e-5f), min4, max4);
+    dst.write(float4(saturate(pix), 1.0f), gid);
+}
+
+kernel void present_up_fsr1_rcas(texture2d<float, access::read> src [[texture(0)]],
+                                 texture2d<float, access::write> dst [[texture(1)]],
+                                 constant PresentUpParams &p [[buffer(0)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= p.dst_size.x || gid.y >= p.dst_size.y) return;
+    uint xm = gid.x > 0u ? gid.x - 1u : 0u;
+    uint xp = min(gid.x + 1u, p.dst_size.x - 1u);
+    uint ym = gid.y > 0u ? gid.y - 1u : 0u;
+    uint yp = min(gid.y + 1u, p.dst_size.y - 1u);
+    float4 ee = src.read(gid);
+    half3 e = half3(ee.rgb);
+    half3 b = half3(src.read(uint2(gid.x, ym)).rgb);
+    half3 h = half3(src.read(uint2(gid.x, yp)).rgb);
+    half3 d = half3(src.read(uint2(xm, gid.y)).rgb);
+    half3 f = half3(src.read(uint2(xp, gid.y)).rgb);
+    half3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));
+    half3 hitMin = min(mn4, e) / fma(4.0h, mx4, 1.0e-4h);
+    half3 hitMax = (1.0h - max(mx4, e)) / fma(4.0h, mn4, -4.0h - 1.0e-4h);
+    half3 lobe3 = max(-hitMin, hitMax);
+    half lobe = max(half(-FSR_RCAS_LIMIT), min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0h)) * half(p.sharpness);
+    half inv_den = 1.0h / fma(4.0h, lobe, 1.0h);
+    half3 out_rgb = fma(lobe, b + d + f + h, e) * inv_den;
+    dst.write(float4(float3(saturate(out_rgb)), ee.a), gid);
+}
+
+// SameBoy OmniScale (MIT/Expat, pixel-art contour upscaler)
+static inline float3 p_omni_hq(float4 rgb) {
+    return float3(0.250f * rgb.r + 0.250f * rgb.g + 0.250f * rgb.b,
+                  0.250f * rgb.r - 0.250f * rgb.b,
+                 -0.125f * rgb.r + 0.250f * rgb.g - 0.125f * rgb.b);
+}
+static inline bool p_omni_diff(float4 a, float4 b) {
+    float3 d = fabs(p_omni_hq(a) - p_omni_hq(b));
+    return d.x > 0.018f || d.y > 0.002f || d.z > 0.005f;
+}
+#define P_OMNI_P(m, r) ((pattern & (m)) == (r))
+kernel void present_up_omniscale(texture2d<float, access::read> src [[texture(0)]],
+                                 texture2d<float, access::write> dst [[texture(1)]],
+                                 constant PresentUpParams &p [[buffer(0)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= p.dst_size.x || gid.y >= p.dst_size.y) return;
+    int2 cmin = int2(p.crop_rect.xy);
+    int2 cmax = max(cmin, int2(p.crop_rect.xy + p.crop_rect.zw) - 1);
+    float2 out_uv = (float2(gid) + 0.5f) / float2(p.dst_size);
+    float2 sp = p.crop_rect.xy + out_uv * p.crop_rect.zw;
+    int2 base = int2(floor(sp));
+    float2 pf = fract(sp);
+    int2 o = int2(1, 1);
+    if (pf.x > 0.5f) { o.x = -1; pf.x = 1.0f - pf.x; }
+    if (pf.y > 0.5f) { o.y = -1; pf.y = 1.0f - pf.y; }
+    auto rd = [&](int dx, int dy) -> float4 {
+        return src.read(uint2(clamp(base + int2(dx, dy), cmin, cmax)));
+    };
+    float4 w0 = rd(-o.x, -o.y), w1 = rd(0, -o.y), w2 = rd(o.x, -o.y);
+    float4 w3 = rd(-o.x, 0),    w4 = rd(0, 0),    w5 = rd(o.x, 0);
+    float4 w6 = rd(-o.x, o.y),  w7 = rd(0, o.y),  w8 = rd(o.x, o.y);
+    int pattern = 0;
+    if (p_omni_diff(w0, w4)) pattern |= 1 << 0;
+    if (p_omni_diff(w1, w4)) pattern |= 1 << 1;
+    if (p_omni_diff(w2, w4)) pattern |= 1 << 2;
+    if (p_omni_diff(w3, w4)) pattern |= 1 << 3;
+    if (p_omni_diff(w5, w4)) pattern |= 1 << 4;
+    if (p_omni_diff(w6, w4)) pattern |= 1 << 5;
+    if (p_omni_diff(w7, w4)) pattern |= 1 << 6;
+    if (p_omni_diff(w8, w4)) pattern |= 1 << 7;
+    float px_sz = length(p.crop_rect.zw / float2(p.dst_size));
+    float4 out_c = w4;
+    if ((P_OMNI_P(0xBF,0x37) || P_OMNI_P(0xDB,0x13)) && p_omni_diff(w1, w5)) {
+        out_c = mix(w4, w3, 0.5f - pf.x);
+    } else if ((P_OMNI_P(0xDB,0x49) || P_OMNI_P(0xEF,0x6D)) && p_omni_diff(w7, w3)) {
+        out_c = mix(w4, w1, 0.5f - pf.y);
+    } else if ((P_OMNI_P(0x0B,0x0B) || P_OMNI_P(0xFE,0x4A) || P_OMNI_P(0xFE,0x1A)) && p_omni_diff(w3, w1)) {
+        out_c = w4;
+    } else if ((P_OMNI_P(0x6F,0x2A) || P_OMNI_P(0x5B,0x0A) || P_OMNI_P(0xBF,0x3A) || P_OMNI_P(0xDF,0x5A) ||
+                P_OMNI_P(0x9F,0x8A) || P_OMNI_P(0xCF,0x8A) || P_OMNI_P(0xEF,0x4E) || P_OMNI_P(0x3F,0x0E) ||
+                P_OMNI_P(0xFB,0x5A) || P_OMNI_P(0xBB,0x8A) || P_OMNI_P(0x7F,0x5A) || P_OMNI_P(0xAF,0x8A) ||
+                P_OMNI_P(0xEB,0x8A)) && p_omni_diff(w3, w1)) {
+        out_c = mix(w4, mix(w4, w0, 0.5f - pf.x), 0.5f - pf.y);
+    } else if (P_OMNI_P(0x0B,0x08)) {
+        out_c = mix(mix(w0 * 0.375f + w1 * 0.25f + w4 * 0.375f, w4 * 0.5f + w1 * 0.5f, pf.x * 2.0f), w4, pf.y * 2.0f);
+    } else if (P_OMNI_P(0x0B,0x02)) {
+        out_c = mix(mix(w0 * 0.375f + w3 * 0.25f + w4 * 0.375f, w4 * 0.5f + w3 * 0.5f, pf.y * 2.0f), w4, pf.x * 2.0f);
+    } else if (P_OMNI_P(0x2F,0x2F)) {
+        float dist = length(pf - float2(0.5f));
+        if (dist < 0.5f - px_sz * 0.5f) out_c = w4;
+        else {
+            float4 r = (p_omni_diff(w0, w1) || p_omni_diff(w0, w3)) ? mix(w1, w3, pf.y - pf.x + 0.5f)
+                     : mix(mix(w1 * 0.375f + w0 * 0.25f + w3 * 0.375f, w3, pf.y * 2.0f), w1, pf.x * 2.0f);
+            out_c = dist > 0.5f + px_sz * 0.5f ? r : mix(w4, r, (dist - 0.5f + px_sz * 0.5f) / max(px_sz, 1.0e-5f));
+        }
+    } else if (P_OMNI_P(0xBF,0x37) || P_OMNI_P(0xDB,0x13)) {
+        float dist = pf.x - 2.0f * pf.y, psz = px_sz * sqrt(5.0f);
+        float4 r = mix(w3, w4, pf.x + 0.5f);
+        out_c = dist > psz * 0.5f ? w1 : (dist < -psz * 0.5f ? r : mix(r, w1, (dist + psz * 0.5f) / max(psz, 1.0e-5f)));
+    } else if (P_OMNI_P(0xDB,0x49) || P_OMNI_P(0xEF,0x6D)) {
+        float dist = pf.y - 2.0f * pf.x, psz = px_sz * sqrt(5.0f);
+        float4 r = mix(w1, w4, pf.x + 0.5f);
+        out_c = dist > psz * 0.5f ? w3 : (dist < -psz * 0.5f ? r : mix(r, w3, (dist + psz * 0.5f) / max(psz, 1.0e-5f)));
+    } else if (P_OMNI_P(0xBF,0x8F) || P_OMNI_P(0x7E,0x0E)) {
+        float dist = pf.x + 2.0f * pf.y, psz = px_sz * sqrt(5.0f);
+        if (dist > 1.0f + psz * 0.5f) out_c = w4;
+        else {
+            float4 r = (p_omni_diff(w0, w1) || p_omni_diff(w0, w3)) ? mix(w1, w3, pf.y - pf.x + 0.5f)
+                     : mix(mix(w1 * 0.375f + w0 * 0.25f + w3 * 0.375f, w3, pf.y * 2.0f), w1, pf.x * 2.0f);
+            out_c = dist < 1.0f - psz * 0.5f ? r : mix(r, w4, (dist + psz * 0.5f - 1.0f) / max(psz, 1.0e-5f));
+        }
+    } else if (P_OMNI_P(0x7E,0x2A) || P_OMNI_P(0xEF,0xAB)) {
+        float dist = pf.y + 2.0f * pf.x, psz = px_sz * sqrt(5.0f);
+        if (dist > 1.0f + psz * 0.5f) out_c = w4;
+        else {
+            float4 r = (p_omni_diff(w0, w1) || p_omni_diff(w0, w3)) ? mix(w1, w3, pf.y - pf.x + 0.5f)
+                     : mix(mix(w1 * 0.375f + w0 * 0.25f + w3 * 0.375f, w3, pf.y * 2.0f), w1, pf.x * 2.0f);
+            out_c = dist < 1.0f - psz * 0.5f ? r : mix(r, w4, (dist + psz * 0.5f - 1.0f) / max(psz, 1.0e-5f));
+        }
+    } else if (P_OMNI_P(0x1B,0x03) || P_OMNI_P(0x4F,0x43) || P_OMNI_P(0x8B,0x83) || P_OMNI_P(0x6B,0x43)) {
+        out_c = mix(w4, w3, 0.5f - pf.x);
+    } else if (P_OMNI_P(0x4B,0x09) || P_OMNI_P(0x8B,0x89) || P_OMNI_P(0x1F,0x19) || P_OMNI_P(0x3B,0x19)) {
+        out_c = mix(w4, w1, 0.5f - pf.y);
+    } else if (P_OMNI_P(0xFB,0x6A) || P_OMNI_P(0x6F,0x6E) || P_OMNI_P(0x3F,0x3E) || P_OMNI_P(0xFB,0xFA) ||
+               P_OMNI_P(0xDF,0xDE) || P_OMNI_P(0xDF,0x1E)) {
+        out_c = mix(w4, w0, (1.0f - pf.x - pf.y) * 0.5f);
+    } else if (P_OMNI_P(0x4F,0x4B) || P_OMNI_P(0x9F,0x1B) || P_OMNI_P(0x2F,0x0B) ||
+               P_OMNI_P(0xBE,0x0A) || P_OMNI_P(0xEE,0x0A) || P_OMNI_P(0x7E,0x0A) || P_OMNI_P(0xEB,0x4B) ||
+               P_OMNI_P(0x3B,0x1B)) {
+        float dist = pf.x + pf.y;
+        if (dist > 0.5f + px_sz * 0.5f) out_c = w4;
+        else {
+            float4 r = (p_omni_diff(w0, w1) || p_omni_diff(w0, w3)) ? mix(w1, w3, pf.y - pf.x + 0.5f)
+                     : mix(mix(w1 * 0.375f + w0 * 0.25f + w3 * 0.375f, w3, pf.y * 2.0f), w1, pf.x * 2.0f);
+            out_c = dist < 0.5f - px_sz * 0.5f ? r : mix(r, w4, (dist + px_sz * 0.5f - 0.5f) / max(px_sz, 1.0e-5f));
+        }
+    } else if (P_OMNI_P(0x0B,0x01)) {
+        out_c = mix(mix(w4, w3, 0.5f - pf.x), mix(w1, (w1 + w3) * 0.5f, 0.5f - pf.x), 0.5f - pf.y);
+    } else if (P_OMNI_P(0x0B,0x00)) {
+        out_c = mix(mix(w4, w3, 0.5f - pf.x), mix(w1, w0, 0.5f - pf.x), 0.5f - pf.y);
+    } else {
+        float dist = pf.x + pf.y;
+        if (dist <= 0.5f + px_sz * 0.5f) {
+            if (p_omni_diff(rd(-o.x * 2, -o.y * 2), w4)) pattern |= 1 << 8;
+            if (p_omni_diff(rd(-o.x,     -o.y * 2), w4)) pattern |= 1 << 9;
+            if (p_omni_diff(rd(0,        -o.y * 2), w4)) pattern |= 1 << 10;
+            if (p_omni_diff(rd(o.x,      -o.y * 2), w4)) pattern |= 1 << 11;
+            if (p_omni_diff(rd(-o.x * 2, -o.y    ), w4)) pattern |= 1 << 12;
+            if (p_omni_diff(rd(-o.x * 2, 0       ), w4)) pattern |= 1 << 13;
+            if (p_omni_diff(rd(-o.x * 2, o.y     ), w4)) pattern |= 1 << 14;
+            int diagonal_bias = -7 + int(popcount(uint(pattern)));
+            if (diagonal_bias <= 0) {
+                float4 r = mix(w1, w3, pf.y - pf.x + 0.5f);
+                out_c = dist < 0.5f - px_sz * 0.5f ? r : mix(r, w4, (dist + px_sz * 0.5f - 0.5f) / max(px_sz, 1.0e-5f));
+            }
+        }
+    }
+    dst.write(float4(out_c.rgb, w4.a), gid);
+}
+#undef P_OMNI_P
+
+// ArtCNN C4F16 (MIT) Neural 2x Luma Super-Resolution with Metal 4.1 MPPTensorOpsConvolution2d
+struct ArtCnnParams {
+    uint w, h;
+    uint w_off, b_off;
+    uint cin, cout;
+    uint relu, pad0;
+    uint2 crop_off;
+    uint2 dst_size;
+};
+
+kernel void present_artcnn_prep(texture2d<float, access::read> src [[texture(0)]],
+                                device half *y_out [[buffer(0)]],
+                                constant ArtCnnParams &p [[buffer(1)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= p.w || gid.y >= p.h) return;
+    float3 rgb = src.read(p.crop_off + gid).rgb;
+    float y = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    y_out[ulong(gid.y) * p.w + gid.x] = half(y);
+}
+
+kernel void present_artcnn_conv_1_to_16(device const half *inp [[buffer(0)]],
+                                        device half *out [[buffer(1)]],
+                                        device const half *wbuf [[buffer(2)]],
+                                        constant ArtCnnParams &p [[buffer(3)]],
+                                        uint2 gid [[thread_position_in_grid]],
+                                        uint2 tg [[threadgroup_position_in_grid]],
+                                        uint2 lid [[thread_position_in_threadgroup]],
+                                        uint li [[thread_index_in_threadgroup]]) {
+    threadgroup half sh[18][18];
+    int iw = int(p.w), ih = int(p.h);
+    int bx = int(tg.x * 16u) - 1, by = int(tg.y * 16u) - 1;
+    for (uint idx = li; idx < 324u; idx += 256u) {
+        uint ly = idx / 18u, lx = idx - ly * 18u;
+        uint sx = uint(clamp(bx + int(lx), 0, iw - 1));
+        uint sy = uint(clamp(by + int(ly), 0, ih - 1));
+        sh[ly][lx] = inp[ulong(sy) * p.w + sx];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid.x >= p.w || gid.y >= p.h) return;
+    device const half *W = wbuf + p.w_off;
+    device const half *B = wbuf + p.b_off;
+    device half *dst = out + (ulong(gid.y) * p.w + gid.x) * 16u;
+    for (uint oc = 0u; oc < 16u; oc++) {
+        float acc = float(B[oc]);
+        for (uint ky = 0u; ky < 3u; ky++) {
+            for (uint kx = 0u; kx < 3u; kx++) {
+                acc = fma(float(sh[lid.y + ky][lid.x + kx]), float(W[(ky * 3u + kx) * 16u + oc]), acc);
+            }
+        }
+        if (p.relu == 1u) acc = max(acc, 0.0f);
+        dst[oc] = half(acc);
+    }
+}
+
+kernel void present_artcnn_conv_16_to_c(device const half *inp [[buffer(0)]],
+                                        device const half *skip_in [[buffer(1)]],
+                                        device half *out [[buffer(2)]],
+                                        device const half *wbuf [[buffer(3)]],
+                                        constant ArtCnnParams &p [[buffer(4)]],
+                                        uint2 gid [[thread_position_in_grid]],
+                                        uint2 tg [[threadgroup_position_in_grid]],
+                                        uint2 lid [[thread_position_in_threadgroup]],
+                                        uint li [[thread_index_in_threadgroup]]) {
+    threadgroup half sh[10][10][16];
+    int iw = int(p.w), ih = int(p.h);
+    int bx = int(tg.x * 8u) - 1, by = int(tg.y * 8u) - 1;
+    bool has_skip = (p.relu == 3u);
+    for (uint idx = li; idx < 100u; idx += 64u) {
+        uint ly = idx / 10u, lx = idx - ly * 10u;
+        uint sx = uint(clamp(bx + int(lx), 0, iw - 1));
+        uint sy = uint(clamp(by + int(ly), 0, ih - 1));
+        ulong off = (ulong(sy) * p.w + sx) * 16u;
+        if (has_skip) {
+            for (uint c = 0u; c < 16u; c += 4u) {
+                half4 v = *(device const half4 *)(inp + off + c) + *(device const half4 *)(skip_in + off + c);
+                *(threadgroup half4 *)(&sh[ly][lx][c]) = v;
+            }
+        } else {
+            for (uint c = 0u; c < 16u; c += 4u) {
+                *(threadgroup half4 *)(&sh[ly][lx][c]) = *(device const half4 *)(inp + off + c);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gid.x >= p.w || gid.y >= p.h) return;
+    device const half *W = wbuf + p.w_off;
+    device const half *B = wbuf + p.b_off;
+    uint cout = p.cout;
+    device half *dst = out + (ulong(gid.y) * p.w + gid.x) * cout;
+    for (uint oc = 0u; oc < cout; oc++) {
+        float acc = float(B[oc]);
+        for (uint ky = 0u; ky < 3u; ky++) {
+            for (uint kx = 0u; kx < 3u; kx++) {
+                uint wbase = (ky * 3u + kx) * 16u * cout + oc;
+                for (uint ic = 0u; ic < 16u; ic++) {
+                    acc = fma(float(sh[lid.y + ky][lid.x + kx][ic]), float(W[wbase + ic * cout]), acc);
+                }
+            }
+        }
+        if (p.relu == 1u) acc = max(acc, 0.0f);
+        dst[oc] = half(acc);
+    }
+}
+
+#if __METAL_VERSION__ >= 400 && __has_include(<MetalPerformancePrimitives/MPPTensorOpsConvolution2d.h>)
+kernel void present_artcnn_mpp_16_16(device const half *inp [[buffer(0)]],
+                                     device half *out [[buffer(1)]],
+                                     device half *wbuf [[buffer(2)]],
+                                     constant ArtCnnParams &p [[buffer(3)]],
+                                     uint2 tg [[threadgroup_position_in_grid]],
+                                     uint li [[thread_index_in_threadgroup]]) {
+    threadgroup half in_tg[16 * 16 * 16];
+    threadgroup half out_tg[8 * 8 * 16];
+    threadgroup half tg_b[16];
+    int iw = int(p.w), ih = int(p.h);
+    int bx = int(tg.x * 8u) - 1, by = int(tg.y * 8u) - 1;
+    if (li < 16u) tg_b[li] = wbuf[p.b_off + li];
+    for (uint idx = li; idx < 16u * 16u; idx += 128u) {
+        uint ly = idx >> 4u, lx = idx & 15u;
+        uint base = idx * 16u;
+        if (lx < 10u && ly < 10u) {
+            uint sx = uint(clamp(bx + int(lx), 0, iw - 1));
+            uint sy = uint(clamp(by + int(ly), 0, ih - 1));
+            ulong soff = (ulong(sy) * p.w + sx) * 16u;
+            for (uint c = 0u; c < 16u; c += 4u) {
+                *(threadgroup half4 *)(in_tg + base + c) = *(device const half4 *)(inp + soff + c);
+            }
+        } else {
+            for (uint c = 0u; c < 16u; c += 4u) *(threadgroup half4 *)(in_tg + base + c) = half4(0.0h);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto t_in = tensor<threadgroup half, dextents<int, 4>, tensor_inline>(in_tg, dextents<int, 4>(16, 16, 16, 1));
+    auto t_w  = tensor<device half, dextents<int, 4>, tensor_inline>(wbuf + p.w_off, dextents<int, 4>(16, 16, 3, 3));
+    auto t_o  = tensor<threadgroup half, dextents<int, 4>, tensor_inline>(out_tg, dextents<int, 4>(16, 8, 8, 1));
+    constexpr auto desc = mpp::tensor_ops::convolution2d_descriptor(
+        int4(16, 8, 8, 1),
+        int4(16, 16, 16, 1),
+        int2(3, 3),
+        mpp::tensor_ops::convolution2d_activation_layout::nhwc,
+        mpp::tensor_ops::convolution2d_weights_layout::hwio,
+        int2(1, 1),
+        int2(1, 1),
+        1,
+        true,
+        mpp::tensor_ops::convolution2d_descriptor::mode::multiply);
+    mpp::tensor_ops::convolution2d<desc, execution_simdgroups<4>> op;
+    op.set_offsets(int2(1, 1));
+    op.run(t_in, t_w, t_o);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = li; idx < 64u * 16u; idx += 128u) {
+        uint pix = idx >> 4u, ch = idx & 15u;
+        uint lx = pix & 7u, ly = pix >> 3u;
+        uint gx = tg.x * 8u + lx, gy = tg.y * 8u + ly;
+        if (gx < p.w && gy < p.h) {
+            half v = out_tg[idx] + tg_b[ch];
+            if (p.relu == 1u) v = max(v, half(0.0h));
+            out[(ulong(gy) * p.w + gx) * 16u + ch] = v;
+        }
+    }
+}
+#endif
+
+// Depth-To-Space 2x luma + 5-tap Catmull-Rom chroma merge into arbitrary output resolution
+kernel void present_artcnn_fuse(device const half *y4_in [[buffer(0)]],
+                                texture2d<float, access::sample> src_rgb [[texture(0)]],
+                                texture2d<float, access::write> dst_rgb [[texture(1)]],
+                                constant PresentUpParams &up [[buffer(1)]],
+                                constant ArtCnnParams &ap [[buffer(2)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= up.dst_size.x || gid.y >= up.dst_size.y) return;
+    constexpr sampler s_lin(coord::normalized, filter::linear, address::clamp_to_edge);
+    float2 out_uv = (float2(gid) + 0.5f) / float2(up.dst_size);
+    float2 sr_pos = out_uv * float2(float(ap.w * 2u), float(ap.h * 2u)) - 0.5f;
+    float2 sr_f = floor(sr_pos);
+    float2 frac_sr = sr_pos - sr_f;
+    int2 lim2 = int2(int(ap.w * 2u) - 1, int(ap.h * 2u) - 1);
+    auto read_y2 = [&](int2 q) -> float {
+        int2 qc = clamp(q, int2(0), lim2);
+        uint sx = uint(qc.x) >> 1u, sy = uint(qc.y) >> 1u;
+        uint sub = ((uint(qc.y) & 1u) << 1u) | (uint(qc.x) & 1u);
+        return saturate(float(y4_in[(ulong(sy) * ap.w + sx) * 4u + sub]));
+    };
+    int2 b0 = int2(sr_f);
+    float y00 = read_y2(b0);
+    float y10 = read_y2(b0 + int2(1, 0));
+    float y01 = read_y2(b0 + int2(0, 1));
+    float y11 = read_y2(b0 + int2(1, 1));
+    float y_sr = mix(mix(y00, y10, frac_sr.x), mix(y01, y11, frac_sr.x), frac_sr.y);
+    float2 src_uv = (up.crop_rect.xy + out_uv * up.crop_rect.zw) * up.inv_src;
+    float4 base_c = present_catmull5_sample(src_rgb, s_lin, src_uv, up);
+    float y_base = dot(base_c.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    float3 out_rgb = saturate(base_c.rgb + (y_sr - y_base));
+    dst_rgb.write(float4(out_rgb, base_c.a), gid);
+}

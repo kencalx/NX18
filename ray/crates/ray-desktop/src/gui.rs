@@ -1196,8 +1196,8 @@ impl RayApp {
                 if let Some(st) = active_stream.as_mut() {
                     st.stats = st.worker.stats();
                     st.frame_queue.update_network_jitter(st.stats.jitter_ms, st.stats.fps);
-                    let (maybe_frame, next_delay) =
-                        st.frame_queue.pop_for_display(Instant::now(), st.stats.fps);
+                    let (maybe_frame, oversample_alpha, next_delay) =
+                        st.frame_queue.pop_for_display_paced(Instant::now(), st.stats.fps);
                     let pfx_mode = RayPostFxMode::from_id(&settings.stream_post_fx);
                     let pfx_available = pfx_mode != RayPostFxMode::Off
                         && gpu_postfx.lock().map(|g| g.is_available()).unwrap_or(false);
@@ -1246,6 +1246,7 @@ impl RayApp {
                                 Arc::clone(gpu_postfx),
                                 draw_rect,
                                 pfx_mode,
+                                oversample_alpha,
                             ));
                         } else if let Some(tex) = &st.texture {
                             ui.painter().image(
@@ -1879,15 +1880,21 @@ impl RayApp {
                     ui.label(egui::RichText::new("Filter (Rust-GPU)").small().color(TEXT_MUTED));
                     let prev_pfx = self.settings.stream_post_fx.clone();
                     let cur_pfx = RayPostFxMode::from_id(&self.settings.stream_post_fx);
+                    let dgpu_active = self.gpu_postfx.lock().ok().and_then(|g| g.is_discrete_gpu_active());
                     egui::ComboBox::from_id_salt("ray_post_fx")
-                        .width(96.0)
+                        .width(156.0)
                         .selected_text(cur_pfx.label())
                         .show_ui(ui, |ui| {
                             for mode in RayPostFxMode::ALL {
+                                let text = if mode == RayPostFxMode::NeuralAcnet && dgpu_active == Some(false) {
+                                    "Neural ACNet (iGPU -> SGSR v1)"
+                                } else {
+                                    mode.label()
+                                };
                                 ui.selectable_value(
                                     &mut self.settings.stream_post_fx,
                                     mode.id().to_string(),
-                                    mode.label(),
+                                    text,
                                 );
                             }
                         });

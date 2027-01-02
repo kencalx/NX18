@@ -170,7 +170,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     private var lastCsdSlot: PacketSlot? = null
 
     // Adaptive jitter pacer state (protected by pacerLock)
-    private var targetDepth = MIN_TARGET_DEPTH
+    private var targetDepth = INITIAL_TARGET_DEPTH
     private var isPrimed = false
     private var firstArrivalNs = 0L
     private var nextDueNs = 0L
@@ -178,6 +178,13 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     private var cleanWindows = 0
     private var lastAdaptNs = 0L
     private var latestJitterMs = 0f
+
+    // 64-sample sliding P95 arrival-jitter ring (protected by pacerLock; zero hot-path allocs)
+    private val arrivalJitterRing = FloatArray(JITTER_WINDOW)
+    private val p95Scratch = FloatArray(JITTER_WINDOW)
+    private var arrivalJitterCount = 0
+    private var arrivalJitterCursor = 0
+    private var lastDecodedArrivalNs = 0L
 
     // Decode latency ring (protected by pacerLock)
     private val ptsRing = LongArray(64) { Long.MIN_VALUE }
@@ -263,7 +270,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     @Volatile var latestDecodeMs: Float = 0f
     @Volatile var decodedFps: Int = 0
     @Volatile var queueDepth: Int = 0
-    @Volatile var targetQueueDepth: Int = MIN_TARGET_DEPTH
+    @Volatile var targetQueueDepth: Int = INITIAL_TARGET_DEPTH
     @Volatile var thermalHeadroom: Float = 0f
 
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
@@ -305,7 +312,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         codecError = null
         decodedFps = 0
         queueDepth = 0
-        targetQueueDepth = MIN_TARGET_DEPTH
+        targetQueueDepth = INITIAL_TARGET_DEPTH
         thermalHeadroom = 0f
         lastThermalPollMs = 0L
         synchronized(adpfLock) {
@@ -330,7 +337,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
             inFlightDecodes = 0
             lastSubmitNs = 0L
             drainScheduled = false
-            targetDepth = MIN_TARGET_DEPTH
+            targetDepth = INITIAL_TARGET_DEPTH
             isPrimed = false
             firstArrivalNs = 0L
             nextDueNs = 0L
@@ -338,6 +345,10 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
             cleanWindows = 0
             lastAdaptNs = System.nanoTime()
             latestJitterMs = 0f
+            arrivalJitterRing.fill(0f)
+            arrivalJitterCount = 0
+            arrivalJitterCursor = 0
+            lastDecodedArrivalNs = 0L
             ptsRing.fill(Long.MIN_VALUE)
             ringCursor = 0
             for (i in 0 until 48) {
@@ -479,6 +490,15 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                         }
                         val decMs = decodeUs / 1000f
                         latestDecodeMs = if (latestDecodeMs <= 0.01f) decMs else latestDecodeMs * 0.8f + decMs * 0.2f
+                        if (lastDecodedArrivalNs > 0L) {
+                            val dtMs = (nowNs - lastDecodedArrivalNs) / 1_000_000f
+                            val expectedMs = 1000f / streamFps.coerceIn(30, 120)
+                            val devMs = kotlin.math.abs(dtMs - expectedMs).coerceAtMost(250f)
+                            arrivalJitterRing[arrivalJitterCursor] = devMs
+                            arrivalJitterCursor = (arrivalJitterCursor + 1) % JITTER_WINDOW
+                            if (arrivalJitterCount < JITTER_WINDOW) arrivalJitterCount++
+                        }
+                        lastDecodedArrivalNs = nowNs
                         if (decodedRing.isEmpty() && !isPrimed && firstArrivalNs == 0L) {
                             firstArrivalNs = nowNs
                         }
@@ -883,6 +903,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
     private fun onVsyncTick(frameTimeNanos: Long) {
         val basePeriodNs = 1_000_000_000L / streamFps.coerceIn(30, 120)
         var renderSlot: DecodedSlot? = null
+        var renderTsNs = frameTimeNanos
         var dropSlot: DecodedSlot? = null
         var needDrain = false
 
@@ -925,6 +946,12 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                 dropSlot = decodedRing.removeFirst()
             }
             renderSlot = decodedRing.removeFirst()
+            // Pin SurfaceFlinger release timestamp to exact VSync phase when ahead within 1 frame period
+            renderTsNs = if (nextDueNs > frameTimeNanos && (nextDueNs - frameTimeNanos) <= basePeriodNs) {
+                nextDueNs
+            } else {
+                frameTimeNanos
+            }
 
             val stepNs = if (totalQueued > targetDepth + 2) {
                 (basePeriodNs * 9L) / 10L
@@ -954,7 +981,7 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
                         val ok = synchronized(pacerLock) { r.codecGen == activeCodecGen }
                         if (ok) {
                             try {
-                                mc.releaseOutputBuffer(r.index, frameTimeNanos)
+                                mc.releaseOutputBuffer(r.index, renderTsNs)
                                 fpsCounter++
                                 val elapsedNs = frameTimeNanos - fpsWindowStartNs
                                 if (elapsedNs >= 1_000_000_000L) {
@@ -974,6 +1001,15 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
         }
     }
 
+    private fun computeP95ArrivalJitterMsLocked(): Float {
+        val n = arrivalJitterCount
+        if (n <= 0) return 0f
+        System.arraycopy(arrivalJitterRing, 0, p95Scratch, 0, n)
+        java.util.Arrays.sort(p95Scratch, 0, n)
+        val idx = ((n - 1) * 95) / 100
+        return p95Scratch[idx]
+    }
+
     private fun updateNetworkJitter(jitterMs: Float) {
         val nowNs = System.nanoTime()
         synchronized(pacerLock) {
@@ -981,8 +1017,15 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
             if ((nowNs - lastAdaptNs) < 1_500_000_000L) return
             val periodMs = 1000f / streamFps.coerceIn(30, 120)
             val thermalExtra = if (thermalHeadroom >= 0.95f) 1 else 0
-            val needed = (kotlin.math.ceil(latestJitterMs / periodMs).toInt() + 1 + thermalExtra)
-                .coerceIn(MIN_TARGET_DEPTH, MAX_TARGET_DEPTH)
+            val p95ArrivalMs = computeP95ArrivalJitterMsLocked()
+            val effectiveJitterMs = maxOf(latestJitterMs, p95ArrivalMs)
+            // Relax to 1-frame queue depth on clean LAN (<4 ms P95 jitter, no underruns, no thermal throttling)
+            val needed = if (effectiveJitterMs < 4.0f && thermalExtra == 0 && underrunsInWindow == 0) {
+                MIN_TARGET_DEPTH
+            } else {
+                (kotlin.math.ceil(effectiveJitterMs / periodMs).toInt() + 1 + thermalExtra)
+                    .coerceIn(INITIAL_TARGET_DEPTH, MAX_TARGET_DEPTH)
+            }
             if (needed > targetDepth || underrunsInWindow > 0) {
                 val bump = if (underrunsInWindow > 0) (targetDepth + 1).coerceAtMost(MAX_TARGET_DEPTH) else targetDepth
                 targetDepth = maxOf(needed, bump)
@@ -1292,7 +1335,9 @@ class AndroidStreamPlayer(private val context: Context) : SensorEventListener {
 
     private companion object {
         const val TAG = "NX18Ray"
-        const val MIN_TARGET_DEPTH = 2
+        const val JITTER_WINDOW = 64
+        const val MIN_TARGET_DEPTH = 1
+        const val INITIAL_TARGET_DEPTH = 2
         const val MAX_TARGET_DEPTH = 8
     }
 }
