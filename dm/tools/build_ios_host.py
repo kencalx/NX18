@@ -147,6 +147,7 @@ def main():
     ios_src_dir = dm_dir / "ios" / "Sources"
     vpx_dir = dm_dir / "third_party" / "libvpx"
     zstd_dir = dm_dir / "third_party" / "zstd"
+    libdeflate_dir = dm_dir / "third_party" / "libdeflate"
 
     out_dir = Path(args.out_dir).resolve()
     gen_dir = out_dir / "gen"
@@ -205,11 +206,13 @@ def main():
         f"-I{ios_src_dir}",
         f"-I{vpx_dir}",
         f"-I{zstd_dir}",
+        f"-I{libdeflate_dir}",
         f"-I{dm_dir / 'third_party' / 'stb_vorbis'}",
     ]
     host_defs = [
         "-DDM_NO_DAV1D",
         "-DDM_ZSTD=1",
+        "-DDM_LIBDEFLATE=1",
         "-DDM_ACCELERATE=1",
         "-DNX18_HAS_BIGSTACK=1",
     ]
@@ -282,6 +285,11 @@ def main():
     # Third-party zstd
     zstd_c = zstd_dir / "zstddeclib.c"
     add_job(zstd_c, "zstd/zstddeclib.c", [*common_target, "-O3", "-g", *WARN_FLAGS, f"-I{zstd_dir}"])
+
+    # Third-party libdeflate (decompressor + checksums + CPU dispatch)
+    for src in sorted((libdeflate_dir / "lib").rglob("*.c")):
+        fl = [*common_target, "-O3", "-g", "-fvisibility=hidden", *WARN_FLAGS, f"-I{libdeflate_dir}"]
+        add_job(src, f"libdeflate/{src.relative_to(libdeflate_dir)}", fl)
 
     rebuilt_any = False
 

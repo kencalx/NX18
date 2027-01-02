@@ -27,6 +27,9 @@ __attribute__((weak)) void dm_clock_poll(uint64_t site, const uint64_t *regs) { 
 #endif
 #include "dm_zstd.h"
 #endif
+#ifdef DM_LIBDEFLATE
+#include "libdeflate.h"
+#endif
 
 // ---------- Unimplemented imports: named stubs (the statically assembled stub table in entry.S, the k-th = movz x9,#k; b unimpl_entry) ----------
 #define MAX_STUB 4096                 // Matches the .rept count in entry.S
@@ -407,8 +410,69 @@ static inline void hle_note_decomp_bytes(uint64_t bytes) {
     }
 }
 
+#ifdef DM_LIBDEFLATE
+static pthread_once_t g_dm_libdeflate_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_dm_libdeflate_key;
+static int g_dm_libdeflate_key_ok;
+
+static void dm_libdeflate_tls_destroy(void *p) {
+    if (p) libdeflate_free_decompressor((struct libdeflate_decompressor *)p);
+}
+
+static void dm_libdeflate_key_init(void) {
+    if (pthread_key_create(&g_dm_libdeflate_key, dm_libdeflate_tls_destroy) == 0) {
+        g_dm_libdeflate_key_ok = 1;
+    }
+}
+
+static struct libdeflate_decompressor *dm_libdeflate_tls_get(void) {
+    pthread_once(&g_dm_libdeflate_once, dm_libdeflate_key_init);
+    if (!g_dm_libdeflate_key_ok) return NULL;
+    struct libdeflate_decompressor *d =
+        (struct libdeflate_decompressor *)pthread_getspecific(g_dm_libdeflate_key);
+    if (!d) {
+        d = libdeflate_alloc_decompressor();
+        if (!d) return NULL;
+        if (pthread_setspecific(g_dm_libdeflate_key, d) != 0) {
+            libdeflate_free_decompressor(d);
+            return NULL;
+        }
+    }
+    return d;
+}
+#endif
+
 static unsigned dm_zlib_decompress_oneshot(void *dst, size_t dstSz, const void *src, size_t srcSz, int wbits) {
     if ((!dst && dstSz) || (!src && srcSz)) return 0;
+#ifdef DM_LIBDEFLATE
+    if (dst && dstSz > 0 && src && srcSz > 0 && (wbits == 15 || wbits == 31 || wbits == -15)) {
+        struct libdeflate_decompressor *d = dm_libdeflate_tls_get();
+        if (d) {
+            dm_guest_write_prepare(dst, dstSz);
+            size_t actual_in = 0, actual_out = 0;
+            enum libdeflate_result res;
+            if (wbits == 15) {
+                res = libdeflate_zlib_decompress_ex(d, src, srcSz, dst, dstSz, &actual_in, &actual_out);
+            } else if (wbits == 31) {
+                res = libdeflate_gzip_decompress_ex(d, src, srcSz, dst, dstSz, &actual_in, &actual_out);
+            } else {
+                res = libdeflate_deflate_decompress_ex(d, src, srcSz, dst, dstSz, &actual_in, &actual_out);
+            }
+            if (res == LIBDEFLATE_SUCCESS && actual_out <= dstSz) {
+                int multi_gzip = 0;
+                if (wbits == 31 && actual_in < srcSz && srcSz - actual_in >= 2) {
+                    const uint8_t *rem = (const uint8_t *)src + actual_in;
+                    if (rem[0] == 0x1f && rem[1] == 0x8b) multi_gzip = 1;
+                }
+                if (!multi_gzip) {
+                    if (actual_out > 0) hle_note_decomp_bytes((uint64_t)actual_out);
+                    return 1u;
+                }
+            }
+            // Fall through to Darwin libz for concatenated multi-member gzip or any edge case.
+        }
+    }
+#endif
     pthread_once(&g_dm_zlib_once, dm_zlib_load);
     if (!g_dm_zlib.ready) return 0;
     if (dst && dstSz) dm_guest_write_prepare(dst, dstSz);
@@ -417,7 +481,7 @@ static unsigned dm_zlib_decompress_oneshot(void *dst, size_t dstSz, const void *
     if (g_dm_zlib.inflateInit2_(&zs, wbits, ZLIB_VERSION, (int)sizeof zs) != Z_OK) return 0;
     const uint8_t *in_p = (const uint8_t *)src;
     uint8_t *out_p = (uint8_t *)dst;
-    size_t in_rem = srcSz, out_rem = dstSz;
+    size_t in_rem = srcSz, out_rem = dstSz, total_produced = 0;
     int rc = Z_OK;
     for (;;) {
         if (zs.avail_in == 0 && in_rem > 0) {
@@ -435,32 +499,68 @@ static unsigned dm_zlib_decompress_oneshot(void *dst, size_t dstSz, const void *
             out_rem -= chunk;
         }
         rc = g_dm_zlib.inflate(&zs, (in_rem == 0 && out_rem == 0) ? Z_FINISH : Z_NO_FLUSH);
-        if (rc == Z_STREAM_END) break;
+        if (rc == Z_STREAM_END) {
+            if (wbits == 31) {
+                size_t rem_total = (size_t)zs.avail_in + in_rem;
+                if (rem_total >= 2) {
+                    uint8_t b0 = zs.avail_in >= 1 ? zs.next_in[0] : in_p[0];
+                    uint8_t b1 = zs.avail_in >= 2 ? zs.next_in[1] : (zs.avail_in == 1 ? in_p[0] : in_p[1]);
+                    if (b0 == 0x1f && b1 == 0x8b && g_dm_zlib.inflateReset(&zs) == Z_OK) {
+                        total_produced += (size_t)zs.total_out;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
         if (rc == Z_BUF_ERROR && (in_rem > 0 || out_rem > 0)) continue;
         if (rc != Z_OK) break;
     }
-    size_t produced = (size_t)zs.total_out;
+    size_t produced = total_produced + (size_t)zs.total_out;
     unsigned ok = (rc == Z_STREAM_END && produced <= dstSz) ? 1u : 0u;
     g_dm_zlib.inflateEnd(&zs);
     if (ok && produced > 0) hle_note_decomp_bytes((uint64_t)produced);
     return ok;
 }
 
-HLE_FORCE_BIG("_ZN2nn4util14DecompressZlibEPvmPKvmS1_m", "native host libz DecompressZlib (windowBits=15) on big host stack",
+HLE_FORCE_BIG("_ZN2nn4util14DecompressZlibEPvmPKvmS1_m", "native host libdeflate/libz DecompressZlib (windowBits=15) on big host stack",
               unsigned, h_util_DecompressZlib, void *dst, size_t dstSz, const void *src, size_t srcSz, void *work, size_t workSz) {
     (void)work; (void)workSz;
     return dm_zlib_decompress_oneshot(dst, dstSz, src, srcSz, 15);
 }
 
-HLE_FORCE_BIG("_ZN2nn4util14DecompressGzipEPvmPKvmS1_m", "native host libz DecompressGzip (windowBits=31) on big host stack",
+HLE_FORCE_BIG("_ZN2nn4util14DecompressGzipEPvmPKvmS1_m", "native host libdeflate/libz DecompressGzip (windowBits=31) on big host stack",
               unsigned, h_util_DecompressGzip, void *dst, size_t dstSz, const void *src, size_t srcSz, void *work, size_t workSz) {
     (void)work; (void)workSz;
     return dm_zlib_decompress_oneshot(dst, dstSz, src, srcSz, 31);
 }
 
-HLE_FORCE_BIG("uncompress", "native host libz uncompress on big host stack",
+HLE_FORCE_BIG("_ZN2nn4util17DecompressDeflateEPvmPKvmS1_m", "native host libdeflate/libz DecompressDeflate (windowBits=-15) on big host stack",
+              unsigned, h_util_DecompressDeflate, void *dst, size_t dstSz, const void *src, size_t srcSz, void *work, size_t workSz) {
+    (void)work; (void)workSz;
+    return dm_zlib_decompress_oneshot(dst, dstSz, src, srcSz, -15);
+}
+
+HLE_FORCE_BIG("uncompress", "native host libdeflate/libz uncompress on big host stack",
               int, h_zlib_uncompress, Bytef *dest, uLongf *destLen, const Bytef *source, uLong sourceLen) {
     if (!destLen) return Z_STREAM_ERROR;
+#ifdef DM_LIBDEFLATE
+    if (dest && *destLen > 0 && source && sourceLen > 0) {
+        struct libdeflate_decompressor *d = dm_libdeflate_tls_get();
+        if (d) {
+            dm_guest_write_prepare(dest, (size_t)*destLen);
+            size_t actual_in = 0, actual_out = 0;
+            enum libdeflate_result res = libdeflate_zlib_decompress_ex(
+                d, source, (size_t)sourceLen, dest, (size_t)*destLen, &actual_in, &actual_out);
+            if (res == LIBDEFLATE_SUCCESS) {
+                *destLen = (uLongf)actual_out;
+                if (actual_out > 0) hle_note_decomp_bytes((uint64_t)actual_out);
+                return Z_OK;
+            }
+            // Fall through to Darwin libz to preserve exact zlib error codes and partial output behavior.
+        }
+    }
+#endif
     pthread_once(&g_dm_zlib_once, dm_zlib_load);
     if (!g_dm_zlib.ready) return Z_MEM_ERROR;
     if (dest && *destLen) dm_guest_write_prepare(dest, (size_t)*destLen);
@@ -469,9 +569,27 @@ HLE_FORCE_BIG("uncompress", "native host libz uncompress on big host stack",
     return rc;
 }
 
-HLE_FORCE_BIG("uncompress2", "native host libz uncompress2 on big host stack",
+HLE_FORCE_BIG("uncompress2", "native host libdeflate/libz uncompress2 on big host stack",
               int, h_zlib_uncompress2, Bytef *dest, uLongf *destLen, const Bytef *source, uLong *sourceLen) {
     if (!destLen || !sourceLen) return Z_STREAM_ERROR;
+#ifdef DM_LIBDEFLATE
+    if (dest && *destLen > 0 && source && *sourceLen > 0) {
+        struct libdeflate_decompressor *d = dm_libdeflate_tls_get();
+        if (d) {
+            dm_guest_write_prepare(dest, (size_t)*destLen);
+            size_t actual_in = 0, actual_out = 0;
+            enum libdeflate_result res = libdeflate_zlib_decompress_ex(
+                d, source, (size_t)*sourceLen, dest, (size_t)*destLen, &actual_in, &actual_out);
+            if (res == LIBDEFLATE_SUCCESS) {
+                *destLen = (uLongf)actual_out;
+                *sourceLen = (uLong)actual_in;
+                if (actual_out > 0) hle_note_decomp_bytes((uint64_t)actual_out);
+                return Z_OK;
+            }
+            // Fall through to Darwin libz to preserve exact zlib error codes and consumed-input count.
+        }
+    }
+#endif
     pthread_once(&g_dm_zlib_once, dm_zlib_load);
     if (!g_dm_zlib.ready) return Z_MEM_ERROR;
     if (dest && *destLen) dm_guest_write_prepare(dest, (size_t)*destLen);

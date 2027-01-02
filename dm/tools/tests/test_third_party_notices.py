@@ -19,12 +19,12 @@ class ThirdPartyNotices(unittest.TestCase):
         text = notices.OUT.read_text(encoding='utf-8')
         names = [c[0] for c in notices.components()]
         # the libraries dm/host/Makefile builds into the host (and the iOS build compiles), the shaders' ports, the code nxnative started from, the glyphs
-        for want in ('nxnative', 'd2r-mobile', 'MacNativeGames', 'dav1d', 'libvpx', 'stb_vorbis', 'nvn.h', 'deko3d', 'CMAA2', 'MiniEngine', 'FidelityFX FSR', 'AstralChain-Dynamic-FPS',
+        for want in ('nxnative', 'd2r-mobile', 'MacNativeGames', 'dav1d', 'libvpx', 'stb_vorbis', 'Zstandard', 'libdeflate', 'nvn.h', 'deko3d', 'CMAA2', 'MiniEngine', 'FidelityFX FSR', 'AstralChain-Dynamic-FPS',
                      'Ryujinx', 'SPIRV-Cross', 'Switch Button Icons and Controls'):
             with self.subTest(component=want):
                 self.assertTrue(any(n.startswith(want) for n in names))
         for want in ('Copyright (c) 2026 seedds', 'Copyright (c) 2026 jhaizhou', 'Copyright (c) 2026 MacNativeGames contributors', 'VideoLAN and dav1d authors',
-                     'The WebM Project authors', 'Additional IP Rights Grant (Patents)', 'Copyright (c) 2017 Sean Barrett', 'Copyright (c) 2020 h1k421',
+                     'The WebM Project authors', 'Additional IP Rights Grant (Patents)', 'Copyright (c) 2017 Sean Barrett', 'Copyright 2016 Eric Biggers', 'Copyright (c) 2020 h1k421',
                      'Copyright (C) 2018-2020 fincs', 'Copyright (c) 2018, Intel Corporation', 'Apache License', 'Copyright (c) 2015 Microsoft',
                      'Copyright (c) 2021 Advanced Micro Devices', 'Copyright (c) 2026 yogesh1239', 'Copyright (c) Ryujinx Team and Contributors',
                      'Button Icons and Controls by Zacksly (CC BY 3.0 Licensed | zacksly.itch.io), modified: recoloured', 'creativecommons.org/licenses/by/3.0'):

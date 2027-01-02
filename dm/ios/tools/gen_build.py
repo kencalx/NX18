@@ -21,10 +21,10 @@ cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=i
 # The host's own commands first (its per-source compiles and its link), then the per-file compile commands of the library it depends on (libvpx: its objects go to gen/vpx):
 # header paths keep this order, so the host's headers are found first
 lines = [shlex.split(l) for l in cmd.splitlines() if l.lstrip().startswith('clang')]
-lines.sort(key=lambda t: any(a.startswith(('gen/vpx/', 'gen/zstd/')) for a in t))
+lines.sort(key=lambda t: any(a.startswith(('gen/vpx/', 'gen/zstd/', 'gen/libdeflate/')) for a in t))
 if any('third_party/dav1d' in a for t in lines for a in t): sys.exit('gen_build: dav1d in the iOS compile commands (dm/host/Makefile NO_DAV1D=1 should leave it out)')
 srcs, incs, defs, fws = [], [], [], []
-tp_units = []   # (abs_src_path, per_file_flags) for third_party/libvpx and third_party/zstd
+tp_units = []   # (abs_src_path, per_file_flags) for third_party/libvpx, third_party/zstd, and third_party/libdeflate
 pgo_gen, pgo_use = False, None   # the Makefile's PGO choice (NX18_PGO): the training build's instrumentation, or the profile its host objects use
 for toks in lines:
     unit_src = None
@@ -54,9 +54,9 @@ for toks in lines:
             if t.startswith(('-O', '-std=', '-f', '-W', '-m')):
                 unit_flags.append(t)
         i += 1
-    if unit_src is not None and any(a.startswith(('gen/vpx/', 'gen/zstd/')) for a in toks):
+    if unit_src is not None and any(a.startswith(('gen/vpx/', 'gen/zstd/', 'gen/libdeflate/')) for a in toks):
         rel = os.path.relpath(unit_src, dm_dir)
-        if rel.startswith(('third_party/libvpx/', 'third_party/zstd/')):
+        if rel.startswith(('third_party/libvpx/', 'third_party/zstd/', 'third_party/libdeflate/')):
             tp_units.append((unit_src, unit_flags))
 assert srcs, 'no source files in the compile command'
 dup = sorted({s for s in srcs if srcs.count(s) > 1})
@@ -81,7 +81,7 @@ def _build_tp_lib(sdk, device):
     clang_ver = subprocess.run([clang_path, '--version'], capture_output=True, text=True, check=True).stdout.strip()
     libtool_path = subprocess.run(['xcrun', '--sdk', 'iphoneos', '-f', 'libtool'], capture_output=True, text=True, check=True).stdout.strip()
     tp_files = []
-    for sub in ('third_party/libvpx', 'third_party/zstd'):
+    for sub in ('third_party/libvpx', 'third_party/zstd', 'third_party/libdeflate'):
         root_dir = Path(dm_dir) / sub
         if root_dir.is_dir():
             for p in sorted(root_dir.rglob('*')):

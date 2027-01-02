@@ -1,0 +1,5 @@
+# libdeflate (DEFLATE / zlib / gzip decompressor)
+
+Eric Biggers's `libdeflate` (`https://github.com/ebiggers/libdeflate`, MIT license), release **v1.27** (commit `d168ceba9e89e6db03f463dfb0b05e1cf5dd2cf3`), unmodified. Contains the whole-buffer decompressor, Adler-32/CRC-32 checksums, and ARM64/x86 CPU feature dispatch (`libdeflate.h`, `common_defs.h`, `COPYING`, and the decompressor/checksum subset of `lib/`, `lib/arm/`, `lib/x86/`).
+
+Used by the host on macOS and iOS (`dm/host/hle.c`, guarded by `DM_LIBDEFLATE`) to accelerate one-shot `nn::util::DecompressZlib`, `nn::util::DecompressGzip`, `nn::util::DecompressDeflate`, `uncompress`, and `uncompress2` with ARM64 NEON, PMULL, CRC32, SHA3, and DotProd dispatch via per-thread cached decompressors, falling back seamlessly to Darwin `libz.1.dylib` on any edge case. Built into `gen/libdeflate/libdeflate.a` by `dm/host/Makefile`, included automatically in standalone iOS builds via `dm/ios/tools/gen_build.py`, and compiled into `libnx18_ios_host.a` by `dm/tools/build_ios_host.py`.

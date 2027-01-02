@@ -1077,6 +1077,242 @@ int main(void) {
             max_diff = max(abs(a - b) for a, b in zip(s_acc, s_std))
             self.assertLessEqual(max_diff, 1, f"Accelerate vs standalone 75-voice max int16 diff={max_diff}")
 
+    def test_libdeflate_oneshot_hle_and_mt_tls(self) -> None:
+        raw_payload = bytes(
+            ((i * 29 + (i >> 5)) & 0xFF) if (i % 11 < 3) else (0x41 + (i % 13))
+            for i in range(192 * 1024)
+        )
+        zlib_stream = zlib.compress(raw_payload, 6)
+        zlib_trailing = zlib_stream + b"\xDE\xAD\xBE\xEF"
+        gzip_single = gzip.compress(raw_payload, compresslevel=6)
+        gzip_a = gzip.compress(raw_payload[:65536], compresslevel=6)
+        gzip_b = gzip.compress(raw_payload[65536:], compresslevel=6)
+        gzip_multi = gzip_a + gzip_b
+        co = zlib.compressobj(6, zlib.DEFLATED, -15)
+        deflate_raw = co.compress(raw_payload) + co.flush()
+        zlib_empty = zlib.compress(b"", 6)
+        libdeflate_dir = REPO / "dm" / "third_party" / "libdeflate"
+        ld_srcs = [
+            libdeflate_dir / "lib" / rel
+            for rel in (
+                "utils.c",
+                "adler32.c",
+                "crc32.c",
+                "deflate_decompress.c",
+                "zlib_decompress.c",
+                "gzip_decompress.c",
+                "arm/cpu_features.c",
+                "x86/cpu_features.c",
+            )
+        ]
+
+        with tempfile.TemporaryDirectory(prefix="w59_libdeflate_") as td:
+            tmp = Path(td)
+            (tmp / "raw.bin").write_bytes(raw_payload)
+            (tmp / "zlib.bin").write_bytes(zlib_stream)
+            (tmp / "zlib_trail.bin").write_bytes(zlib_trailing)
+            (tmp / "gzip_single.bin").write_bytes(gzip_single)
+            (tmp / "gzip_multi.bin").write_bytes(gzip_multi)
+            (tmp / "deflate.bin").write_bytes(deflate_raw)
+            (tmp / "zlib_empty.bin").write_bytes(zlib_empty)
+
+            ld_objs = []
+            for s in ld_srcs:
+                obj = tmp / f"ld_{s.parent.name}_{s.stem}.o"
+                subprocess.run(
+                    [
+                        "clang",
+                        "-O2",
+                        "-g",
+                        "-fvisibility=hidden",
+                        "-fsanitize=address,undefined",
+                        f"-I{libdeflate_dir}",
+                        "-c",
+                        str(s),
+                        "-o",
+                        str(obj),
+                    ],
+                    check=True,
+                )
+                ld_objs.append(obj)
+
+            code = r'''
+#define NX_DM_GOV_STRONG 1
+#include <assert.h>
+#include <mach-o/getsect.h>
+#include <mach-o/ldsyms.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <zlib.h>
+#include "hle.h"
+#include "dm_gov.h"
+
+struct dm_flags g_flag;
+uint64_t g_t0_ns;
+module_t *g_mod;
+int g_nmod;
+pthread_key_t g_key18, g_keytls, g_keytlr, g_keygate;
+__thread _Atomic int dm_host_work;
+uint64_t unimpl_stubs[4096];
+uint64_t now_ns(void) { return 0; }
+uint64_t guest_ticks(void) { return 0; }
+void guest_clock_read_wait(void) {}
+int dm_sdk_ounce(void) { return 0; }
+void *hlecount_wrap(const char *k, const char *n, void *fn) { (void)k; (void)n; return fn; }
+void thr_svc_enter(uint64_t *r, uint64_t a) { (void)r; (void)a; }
+void thr_svc_leave(void) {}
+void dm_spin_wait(uint64_t r, uint64_t a) { (void)r; (void)a; }
+uint64_t svc_dispatch(int n, uint64_t *r, uint64_t a) { (void)n; (void)r; (void)a; return 0; }
+void *guest_sym(const char *name) { (void)name; return NULL; }
+static _Atomic uint64_t g_prep_calls;
+void dm_guest_write_prepare(void *addr, size_t len) { (void)addr; (void)len; atomic_fetch_add(&g_prep_calls, 1); }
+
+static void *swforce_lookup(const char *name) {
+    unsigned long bytes = 0;
+    const hle_force_ent *e = (const hle_force_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swforce", &bytes);
+    assert(e != NULL);
+    for (size_t i = 0; i < bytes / sizeof *e; i++)
+        if (e[i].name && strcmp(e[i].name, name) == 0) return e[i].fn;
+    return NULL;
+}
+
+static uint8_t *slurp(const char *path, size_t *out_n) {
+    FILE *f = fopen(path, "rb");
+    assert(f);
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    assert(sz >= 0);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *b = malloc((size_t)sz + 1);
+    assert(b && fread(b, 1, (size_t)sz, f) == (size_t)sz);
+    fclose(f);
+    *out_n = (size_t)sz;
+    return b;
+}
+
+typedef struct {
+    unsigned (*dzlib)(void *, size_t, const void *, size_t, void *, size_t);
+    const uint8_t *src;
+    size_t src_n;
+    const uint8_t *exp;
+    size_t exp_n;
+} thr_arg;
+
+static void *worker(void *p) {
+    thr_arg *a = (thr_arg *)p;
+    uint8_t *out = malloc(a->exp_n);
+    assert(out != NULL);
+    for (int i = 0; i < 4; i++) {
+        memset(out, 0, a->exp_n);
+        assert(a->dzlib(out, a->exp_n, a->src, a->src_n, NULL, 0) == 1u);
+        assert(memcmp(out, a->exp, a->exp_n) == 0);
+    }
+    free(out);
+    return NULL;
+}
+
+int main(void) {
+    unsigned (*fn_dzlib)(void *, size_t, const void *, size_t, void *, size_t) =
+        swforce_lookup("_ZN2nn4util14DecompressZlibEPvmPKvmS1_m");
+    unsigned (*fn_dgzip)(void *, size_t, const void *, size_t, void *, size_t) =
+        swforce_lookup("_ZN2nn4util14DecompressGzipEPvmPKvmS1_m");
+    unsigned (*fn_ddefl)(void *, size_t, const void *, size_t, void *, size_t) =
+        swforce_lookup("_ZN2nn4util17DecompressDeflateEPvmPKvmS1_m");
+    int (*fn_unc)(Bytef *, uLongf *, const Bytef *, uLong) = swforce_lookup("uncompress");
+    int (*fn_unc2)(Bytef *, uLongf *, const Bytef *, uLong *) = swforce_lookup("uncompress2");
+    assert(fn_dzlib && fn_dgzip && fn_ddefl && fn_unc && fn_unc2);
+
+    size_t n_raw = 0, n_zlb = 0, n_zt = 0, n_gs = 0, n_gm = 0, n_df = 0, n_ze = 0;
+    uint8_t *raw = slurp("raw.bin", &n_raw);
+    uint8_t *zlb = slurp("zlib.bin", &n_zlb);
+    uint8_t *zt = slurp("zlib_trail.bin", &n_zt);
+    uint8_t *gs = slurp("gzip_single.bin", &n_gs);
+    uint8_t *gm = slurp("gzip_multi.bin", &n_gm);
+    uint8_t *df = slurp("deflate.bin", &n_df);
+    uint8_t *ze = slurp("zlib_empty.bin", &n_ze);
+    uint8_t *out = malloc(n_raw + 16);
+    assert(out != NULL);
+
+    // 1. DecompressZlib (normal + trailing bytes)
+    memset(out, 0, n_raw);
+    assert(fn_dzlib(out, n_raw, zlb, n_zlb, NULL, 0) == 1u);
+    assert(memcmp(out, raw, n_raw) == 0);
+    memset(out, 0, n_raw);
+    assert(fn_dzlib(out, n_raw, zt, n_zt, NULL, 0) == 1u);
+    assert(memcmp(out, raw, n_raw) == 0);
+
+    // 2. DecompressGzip (single-member via libdeflate + concatenated multi-member fallback to libz)
+    memset(out, 0, n_raw);
+    assert(fn_dgzip(out, n_raw, gs, n_gs, NULL, 0) == 1u);
+    assert(memcmp(out, raw, n_raw) == 0);
+    memset(out, 0, n_raw);
+    assert(fn_dgzip(out, n_raw, gm, n_gm, NULL, 0) == 1u);
+    assert(memcmp(out, raw, n_raw) == 0);
+
+    // 3. DecompressDeflate (raw deflate)
+    memset(out, 0, n_raw);
+    assert(fn_ddefl(out, n_raw, df, n_df, NULL, 0) == 1u);
+    assert(memcmp(out, raw, n_raw) == 0);
+
+    // 4. uncompress (valid, trailing bytes, empty payload, Z_BUF_ERROR, Z_DATA_ERROR)
+    uLongf dlen = (uLongf)n_raw;
+    memset(out, 0, n_raw);
+    assert(fn_unc(out, &dlen, zlb, (uLong)n_zlb) == Z_OK && dlen == n_raw && memcmp(out, raw, n_raw) == 0);
+    dlen = (uLongf)n_raw;
+    memset(out, 0, n_raw);
+    assert(fn_unc(out, &dlen, zt, (uLong)n_zt) == Z_OK && dlen == n_raw && memcmp(out, raw, n_raw) == 0);
+    dlen = 16;
+    assert(fn_unc(out, &dlen, ze, (uLong)n_ze) == Z_OK && dlen == 0);
+    dlen = (uLongf)(n_raw - 1);
+    assert(fn_unc(out, &dlen, zlb, (uLong)n_zlb) == Z_BUF_ERROR);
+    uint8_t bad[16] = { 0x78, 0x9c, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0 };
+    dlen = 64;
+    assert(fn_unc(out, &dlen, bad, sizeof bad) == Z_DATA_ERROR);
+
+    // 5. uncompress2 (exact destLen and consumed sourceLen with trailing bytes)
+    dlen = (uLongf)n_raw;
+    uLong slen = (uLong)n_zt;
+    memset(out, 0, n_raw);
+    assert(fn_unc2(out, &dlen, zt, &slen) == Z_OK);
+    assert(dlen == n_raw && slen == n_zlb && memcmp(out, raw, n_raw) == 0);
+
+    // 6. Multi-threaded TLS decompressor reuse & destructor cleanup under ASan/UBSan
+    pthread_t th[8];
+    thr_arg arg = { fn_dzlib, zlb, n_zlb, raw, n_raw };
+    for (int i = 0; i < 8; i++) assert(pthread_create(&th[i], NULL, worker, &arg) == 0);
+    for (int i = 0; i < 8; i++) assert(pthread_join(th[i], NULL) == 0);
+
+    assert(atomic_load(&g_prep_calls) >= 8u);
+    free(raw); free(zlb); free(zt); free(gs); free(gm); free(df); free(ze); free(out);
+    puts("PASS: w59_libdeflate_hle");
+    return 0;
+}
+'''
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(tmp)
+                out = _run_c(
+                    tmp,
+                    "t_w59_libdeflate",
+                    code,
+                    extra_srcs=(HLE_C, *ld_objs),
+                    extra_flags=(
+                        "-DDM_LIBDEFLATE=1",
+                        f"-I{libdeflate_dir}",
+                        "-fsanitize=address,undefined",
+                        "-mllvm",
+                        "-asan-globals=0",
+                        "-lpthread",
+                    ),
+                )
+            finally:
+                os.chdir(old_cwd)
+            self.assertIn("PASS: w59_libdeflate_hle", out)
+
 
 if __name__ == "__main__":
     unittest.main()
