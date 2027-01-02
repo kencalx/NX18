@@ -105,6 +105,11 @@ fn may_touch_r18(w: u32) -> bool {
         }
         return true;
     }
+    // FEAT_LS64 (`LD64B`/`ST64B`/`ST64BV`/`ST64BV0`): transfers `Xt..Xt+7`,
+    // which implicitly includes `x18` when `Rt` is even in `12..=16`.
+    if (w & 0xFFE0_8C00) == 0xF820_8000 && matches!(w & 0x1F, 12 | 14 | 16) {
+        return true;
+    }
     false
 }
 
@@ -112,12 +117,13 @@ fn may_touch_r18(w: u32) -> bool {
 /// Returns serialized `ScanResult` JSON bytes matching `cmd_nso_scan`.
 pub fn scan_nso_ranges_to_json(img: &[u8], ranges: &[(u32, u32)]) -> Result<Vec<u8>> {
     // Split into 256 KiB chunks for parallel scanning across all cores
+    let img_len = u32::try_from(img.len()).unwrap_or(u32::MAX);
     let mut chunks: Vec<(u32, u32)> = Vec::new();
     for &(s, e) in ranges {
-        let clamped_e = e.min(img.len() as u32);
+        let clamped_e = e.min(img_len);
         let mut lo = s;
         while lo < clamped_e {
-            let hi = (lo + 0x4_0000).min(clamped_e);
+            let hi = lo.saturating_add(0x4_0000).min(clamped_e);
             chunks.push((lo, hi));
             lo = hi;
         }
@@ -133,27 +139,33 @@ pub fn scan_nso_ranges_to_json(img: &[u8], ranges: &[(u32, u32)]) -> Result<Vec<
         let mut cntpct = Vec::new();
         let mut cntvct = Vec::new();
 
-        let mut o = lo;
-        while o + 4 <= hi {
-            let idx = o as usize;
-            let w = u32::from_le_bytes([img[idx], img[idx + 1], img[idx + 2], img[idx + 3]]);
-            if may_touch_r18(w) {
-                x18.push(o);
+        if hi >= 4 {
+            let limit = hi - 4;
+            let mut o = lo;
+            while o <= limit {
+                let idx = o as usize;
+                let w = u32::from_le_bytes([img[idx], img[idx + 1], img[idx + 2], img[idx + 3]]);
+                if may_touch_r18(w) && crate::arm64_tools::word_touches_gpr18_conservative(w) {
+                    x18.push(o);
+                }
+                if (w & 0xFFE0_001F) == 0xD400_0001 {
+                    svc.push((o, (w >> 5) & 0xFFFF));
+                } else if (w & 0xFFFF_FFE0) == 0xD53B_D040 {
+                    tpidr_r.push(o);
+                } else if (w & 0xFFFF_FFE0) == 0xD51B_D040 {
+                    tpidr_w.push(o);
+                } else if (w & 0xFFFF_FFE0) == 0xD53B_D060 {
+                    tpidrro_r.push(o);
+                } else if (w & 0xFFFF_FFE0) == 0xD53B_E020 {
+                    cntpct.push((o, w & 31));
+                } else if (w & 0xFFFF_FFE0) == 0xD53B_E040 {
+                    cntvct.push((o, w & 31));
+                }
+                match o.checked_add(4) {
+                    Some(next) => o = next,
+                    None => break,
+                }
             }
-            if (w & 0xFFE0_001F) == 0xD400_0001 {
-                svc.push((o, (w >> 5) & 0xFFFF));
-            } else if (w & 0xFFFF_FFE0) == 0xD53B_D040 {
-                tpidr_r.push(o);
-            } else if (w & 0xFFFF_FFE0) == 0xD51B_D040 {
-                tpidr_w.push(o);
-            } else if (w & 0xFFFF_FFE0) == 0xD53B_D060 {
-                tpidrro_r.push(o);
-            } else if (w & 0xFFFF_FFE0) == 0xD53B_E020 {
-                cntpct.push((o, w & 31));
-            } else if (w & 0xFFFF_FFE0) == 0xD53B_E040 {
-                cntvct.push((o, w & 31));
-            }
-            o += 4;
         }
         (x18, svc, tpidr_r, tpidr_w, tpidrro_r, cntpct, cntvct)
     });
@@ -250,6 +262,11 @@ mod tests {
         assert!(may_touch_r18(0x9b01_4800));
         // ldp w1, w18, [x18, #0x20]
         assert!(may_touch_r18(0x2944_4a41));
+        // FEAT_LS64 implicit x18 transfers (Rt in {12, 14, 16}):
+        assert!(may_touch_r18(0xf83f_d00c)); // ld64b x12, [x0]
+        assert!(may_touch_r18(0xf83f_900e)); // st64b x14, [x0]
+        assert!(may_touch_r18(0xf820_b030)); // st64bv x0, x16, [x1]
+        assert!(may_touch_r18(0xf820_a02c)); // st64bv0 x0, x12, [x1]
         // Negative checks on single-GPR immediate instructions:
         // adrp x0, #0x12000 (18 in imm field, not Rd)
         assert!(!may_touch_r18(0x9000_0090));
@@ -259,5 +276,54 @@ mod tests {
         assert!(!may_touch_r18(0x3700_0240));
         // movz x0, #0x12
         assert!(!may_touch_r18(0xd280_0240));
+    }
+
+    #[test]
+    fn nso_scan_farm64_eliminates_simd18_and_imm18_false_positives() {
+        let words: [u32; 8] = [
+            0x8b01_0012, // 0: add x18, x0, x1 -> KEEP
+            0x1e21_2812, // 4: fadd s18, s0, s1 -> REJECT
+            0xfd40_0012, // 8: ldr d18, [x0] -> REJECT
+            0xad00_4ff2, // 12: stp q18, q19, [sp] -> REJECT
+            0x4e21_cc12, // 16: fmla v18.4s, v0.4s, v1.4s -> REJECT
+            0xa949_07e0, // 20: ldp x0, x1, [sp, #0x90] (imm7=18) -> REJECT
+            0xd352_fc20, // 24: lsr x0, x1, #18 -> REJECT
+            0x4c00_7240, // 28: st1 {v0.16b}, [x18] -> KEEP
+        ];
+        let mut raw = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            raw.extend_from_slice(&w.to_le_bytes());
+        }
+        let json = scan_nso_ranges_to_json(&raw, &[(0, raw.len() as u32)]).unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let cands: Vec<u64> = val["x18_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        assert_eq!(cands, vec![0, 28]);
+
+        // Also ensure SYS/GCS Rt=18 and FEAT_LS64 implicit x18 survive the combined filter:
+        let extra_words: [u32; 4] = [
+            0xd508_9712, // 0: tlbi vmalle1nxs (Rt=18) -> KEEP
+            0xd508_7792, // 4: gcspushx (Rt=18) -> KEEP
+            0xf83f_d00c, // 8: ld64b x12, [x0] (implicit x18) -> KEEP
+            0xf820_a02c, // 12: st64bv0 x0, x12, [x1] (implicit x18) -> KEEP
+        ];
+        let mut extra_raw = Vec::with_capacity(extra_words.len() * 4);
+        for w in extra_words {
+            extra_raw.extend_from_slice(&w.to_le_bytes());
+        }
+        let extra_json =
+            scan_nso_ranges_to_json(&extra_raw, &[(0, extra_raw.len() as u32)]).unwrap();
+        let extra_val: serde_json::Value = serde_json::from_slice(&extra_json).unwrap();
+        let extra_cands: Vec<u64> = extra_val["x18_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        assert_eq!(extra_cands, vec![0, 4, 8, 12]);
     }
 }

@@ -316,6 +316,118 @@ int nx18_nso_scan_in_process(const uint8_t *text_bytes,
 }
 
 __attribute__((weak))
+int nx18_spv_single_lane_in_process(const uint8_t *spv_bytes,
+                                    size_t spv_len,
+                                    uint8_t **out_spv_buf,
+                                    size_t *out_spv_len,
+                                    int *out_changed,
+                                    char *err_buf,
+                                    size_t err_cap) {
+    (void)spv_bytes;
+    (void)spv_len;
+    if (out_spv_buf) *out_spv_buf = NULL;
+    if (out_spv_len) *out_spv_len = 0;
+    if (out_changed) *out_changed = 0;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
+int nx18_spv_flatten_sets_in_process(const uint8_t *spv_bytes,
+                                     size_t spv_len,
+                                     uint8_t **out_spv_buf,
+                                     size_t *out_spv_len,
+                                     char *err_buf,
+                                     size_t err_cap) {
+    (void)spv_bytes;
+    (void)spv_len;
+    if (out_spv_buf) *out_spv_buf = NULL;
+    if (out_spv_len) *out_spv_len = 0;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
+int nx18_spv_dce_in_process(const uint8_t *spv_bytes,
+                            size_t spv_len,
+                            uint8_t **out_spv_buf,
+                            size_t *out_spv_len,
+                            char *err_buf,
+                            size_t err_cap) {
+    (void)spv_bytes;
+    (void)spv_len;
+    if (out_spv_buf) *out_spv_buf = NULL;
+    if (out_spv_len) *out_spv_len = 0;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
+int nx18_mesh_optimize_u16_in_process(const uint8_t *idx_bytes,
+                                      size_t idx_byte_len,
+                                      size_t vertex_count,
+                                      uint8_t **out_idx_buf,
+                                      size_t *out_idx_len,
+                                      char *err_buf,
+                                      size_t err_cap) {
+    (void)idx_bytes;
+    (void)idx_byte_len;
+    (void)vertex_count;
+    if (out_idx_buf) *out_idx_buf = NULL;
+    if (out_idx_len) *out_idx_len = 0;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
+int nx18_mesh_unstripify_u32_in_process(const uint8_t *strip_bytes,
+                                        size_t strip_byte_len,
+                                        uint32_t restart_index,
+                                        uint8_t **out_tri_buf,
+                                        size_t *out_tri_len,
+                                        char *err_buf,
+                                        size_t err_cap) {
+    (void)strip_bytes;
+    (void)strip_byte_len;
+    (void)restart_index;
+    if (out_tri_buf) *out_tri_buf = NULL;
+    if (out_tri_len) *out_tri_len = 0;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
+int nx18_arm64_disasm_in_process(const uint8_t *code_bytes,
+                                 size_t code_len,
+                                 uint64_t base_addr,
+                                 uint8_t **out_json_buf,
+                                 size_t *out_json_len,
+                                 char *err_buf,
+                                 size_t err_cap) {
+    (void)code_bytes;
+    (void)code_len;
+    (void)base_addr;
+    if (out_json_buf) *out_json_buf = NULL;
+    if (out_json_len) *out_json_len = 0;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
+int nx18_arm64_rename_x18_word(uint32_t word,
+                               uint8_t new_reg_index,
+                               uint32_t *out_word,
+                               int *out_changed,
+                               char *err_buf,
+                               size_t err_cap) {
+    (void)new_reg_index;
+    if (out_word) *out_word = word;
+    if (out_changed) *out_changed = 0;
+    write_err(err_buf, err_cap, "libnx18_ios_core.a is not linked in this standalone preview build.");
+    return -1;
+}
+
+__attribute__((weak))
 void nx18_free_bytes(uint8_t *ptr, size_t len) {
     (void)ptr;
     (void)len;

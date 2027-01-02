@@ -831,6 +831,448 @@ class IosCanonicalAndPsoSeedTests(unittest.TestCase):
             else:
                 sys.modules['_nx18_native'] = prev
 
+    def test_rspirv_native_backend_parity_with_python_fallback(self):
+        core_dylib = Path(
+            os.environ.get(
+                'NX18_IOS_CORE_DYLIB',
+                '/Volumes/LaCie/tools/cargo-target/nx18_ios_core/macosx/libnx18_ios_core.dylib',
+            )
+        )
+        if not core_dylib.is_file() or not XLATE_DYLIB.is_file() or not SPVC_DYLIB.is_file():
+            self.skipTest('macOS native dylibs not built')
+
+        def _inst(op: int, *args: int) -> list[int]:
+            return [((len(args) + 1) << 16) | op, *args]
+
+        def _str_words(s: str) -> list[int]:
+            b = s.encode('utf-8') + b'\x00'
+            while len(b) % 4:
+                b += b'\x00'
+            return list(struct.unpack(f'<{len(b) // 4}I', b))
+
+        words = [0x07230203, 0x00010300, 0, 20, 0]
+        words += _inst(17, 1)
+        words += _inst(17, 61)
+        words += _inst(17, 63)
+        words += _inst(14, 0, 1)
+        words += _inst(15, 0, 5, *_str_words('main'), 8)
+        words += _inst(71, 8, 11, 4416)  # SubgroupEqMask
+        words += _inst(19, 1)
+        words += _inst(33, 2, 1)
+        words += _inst(21, 3, 32, 0)
+        words += _inst(20, 4)
+        words += _inst(23, 6, 3, 4)
+        words += _inst(32, 7, 1, 6)
+        words += _inst(32, 15, 1, 3)
+        words += _inst(59, 7, 8, 1)
+        words += _inst(43, 3, 9, 3)
+        words += _inst(43, 3, 10, 0)
+        words += _inst(41, 4, 11)
+        words += _inst(54, 1, 5, 0, 2)
+        words += _inst(248, 12)
+        words += _inst(66, 15, 13, 8, 10)  # OpInBoundsAccessChain %15 %8 %10
+        words += _inst(61, 3, 14, 13)      # OpLoad %3 %13
+        words += _inst(339, 6, 16, 9, 11)  # OpGroupNonUniformBallot %6 %9 %11
+        words += _inst(128, 3, 17, 14, 10)  # Dead OpIAdd
+        words += _inst(253)
+        words += _inst(56)
+        vs_spv = struct.pack(f'<{len(words)}I', *words)
+
+        gwords = [0x07230203, 0x00010300, 0, 16, 0]
+        gwords += _inst(17, 1)
+        gwords += _inst(14, 0, 1)
+        gwords += _inst(15, 5, 5, *_str_words('main'))
+        gwords += _inst(71, 8, 34, 1)
+        gwords += _inst(71, 8, 33, 5)
+        gwords += _inst(19, 1)
+        gwords += _inst(33, 2, 1)
+        gwords += _inst(21, 3, 32, 0)
+        gwords += _inst(30, 4, 3)
+        gwords += _inst(32, 6, 12, 4)
+        gwords += _inst(59, 6, 8, 12)
+        gwords += _inst(54, 1, 5, 0, 2)
+        gwords += _inst(248, 7)
+        gwords += _inst(253)
+        gwords += _inst(56)
+        gs_spv = struct.pack(f'<{len(gwords)}I', *gwords)
+
+        native = dmsh_ios_offline._MacNativeBackend()
+        self.assertTrue(native.has_rspirv)
+
+        rs_vs, rs_changed = dmsh_ios_offline._spv_single_lane_bytes(vs_spv, native)
+        self.assertTrue(rs_changed)
+        py_vs, py_changed = dmsh_ios_offline._spv_single_lane_py_bytes(vs_spv)
+        self.assertTrue(py_changed)
+        self.assertEqual(rs_vs, py_vs)
+
+        rs_gs = dmsh_ios_offline._spv_flatten_sets_bytes(gs_spv, native)
+        py_gs = dmsh_ios_offline._spv_flatten_sets_py_bytes(gs_spv)
+        self.assertEqual(rs_gs, py_gs)
+
+        dce_vs = native.spv_dce(rs_vs)
+        self.assertLess(len(dce_vs), len(rs_vs))
+
+    def test_meshopt_rs_native_backend(self):
+        core_dylib = Path(
+            os.environ.get(
+                'NX18_IOS_CORE_DYLIB',
+                '/Volumes/LaCie/tools/cargo-target/nx18_ios_core/macosx/libnx18_ios_core.dylib',
+            )
+        )
+        if not core_dylib.is_file() or not XLATE_DYLIB.is_file() or not SPVC_DYLIB.is_file():
+            self.skipTest('macOS native dylibs not built')
+
+        native = dmsh_ios_offline._MacNativeBackend()
+        self.assertTrue(native.has_rspirv)
+
+        # u16 vertex-cache optimization preserves exact triangle multiset.
+        tris = [0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5]
+        raw_u16 = struct.pack(f'<{len(tris)}H', *tris)
+        opt_u16 = native.mesh_optimize_u16(raw_u16, 6)
+        opt_vals = list(struct.unpack(f'<{len(tris)}H', opt_u16))
+        self.assertEqual(
+            sorted(zip(tris[0::3], tris[1::3], tris[2::3])),
+            sorted(zip(opt_vals[0::3], opt_vals[1::3], opt_vals[2::3])),
+        )
+
+        # u32 triangle strip unrolling with restart_index=0xFF.
+        strip = [0, 1, 2, 3, 0xFF, 4, 5, 6, 7]
+        raw_strip = struct.pack(f'<{len(strip)}I', *strip)
+        out_tris = native.mesh_unstripify_u32(raw_strip, 0xFF)
+        self.assertEqual(
+            list(struct.unpack(f'<{len(out_tris) // 4}I', out_tris)),
+            [0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7],
+        )
+
+    def test_farm64_native_backend(self):
+        core_dylib = Path(
+            os.environ.get(
+                'NX18_IOS_CORE_DYLIB',
+                '/Volumes/LaCie/tools/cargo-target/nx18_ios_core/macosx/libnx18_ios_core.dylib',
+            )
+        )
+        if not core_dylib.is_file() or not XLATE_DYLIB.is_file() or not SPVC_DYLIB.is_file():
+            self.skipTest('macOS native dylibs not built')
+
+        native = dmsh_ios_offline._MacNativeBackend()
+        self.assertTrue(native.has_rspirv)
+
+        # Disassemble add x18, x0, x1 + fadd s18, s0, s1
+        code = struct.pack('<2I', 0x8B010012, 0x1E212812)
+        entries = json.loads(native.arm64_disasm(code, 0x2000).decode('utf-8'))
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0]['addr'], 0x2000)
+        self.assertTrue(entries[0]['touches_x18'])
+        self.assertFalse(entries[1]['touches_x18'])
+
+        # Semantically rename x18 -> x16 and verify round-trip disassembly.
+        renamed = native.arm64_rename_x18_word(0x8B010012, 16)
+        self.assertEqual(renamed, 0x8B010010)
+        assert renamed is not None
+        renamed_dis = json.loads(native.arm64_disasm(struct.pack('<I', renamed), 0).decode('utf-8'))
+        self.assertEqual(len(renamed_dis), 1)
+        self.assertFalse(renamed_dis[0]['touches_x18'])
+        self.assertIn('x16', renamed_dis[0]['text'].lower())
+
+        # Non-x18 instruction returns None.
+        self.assertIsNone(native.arm64_rename_x18_word(0x8B020020, 16))
+
+    def test_spv_python_fallback_hardening(self):
+        def _inst(op: int, *args: int) -> list[int]:
+            return [((len(args) + 1) << 16) | op, *args]
+
+        def _str_words(s: str) -> list[int]:
+            b = s.encode('utf-8') + b'\x00'
+            while len(b) % 4:
+                b += b'\x00'
+            return list(struct.unpack(f'<{len(b) // 4}I', b))
+
+        # Malformed SPIR-V (zero word count, truncated instruction, bad magic, short/odd).
+        bad_inputs = [
+            b'',
+            b'\x03\x02\x23\x07' * 4,  # 16-byte truncated header
+            b'\x03\x02\x23\x07' + b'\x00' * 17,  # odd length
+            struct.pack('<5I', 0xDEADBEEF, 0x00010000, 0, 10, 0),  # bad magic
+            struct.pack('<6I', 0x07230203, 0x00010000, 0, 10, 0, 0x00000011),  # wc=0 (no hang!)
+            struct.pack('<6I', 0x07230203, 0x00010000, 0, 10, 0, (100 << 16) | 10),  # truncated OpExtension
+        ]
+        for bad in bad_inputs:
+            with self.assertRaises(ValueError):
+                dmsh_ios_offline._spv_single_lane_py_bytes(bad)
+            with self.assertRaises(ValueError):
+                dmsh_ios_offline._spv_flatten_sets_py_bytes(bad)
+
+        # OpGroupDecorate (74) and OpDecorateString (5632) targeting deleted subgroup builtin %8.
+        words = [0x07230203, 0x00010300, 0, 20, 0]
+        words += _inst(17, 1)
+        words += _inst(17, 61)
+        words += _inst(14, 0, 1)
+        words += _inst(15, 0, 5, *_str_words('main'), 8)
+        words += _inst(73, 18)  # OpDecorationGroup %18
+        words += _inst(74, 18, 8, 9)  # OpGroupDecorate %18 %8 %9
+        words += _inst(5632, 8, 5635, *_str_words('sub_id'))  # OpDecorateString %8 UserSemantic "sub_id"
+        words += _inst(71, 8, 11, 41)  # OpDecorate %8 BuiltIn SubgroupLocalInvocationId
+        words += _inst(19, 1)
+        words += _inst(33, 2, 1)
+        words += _inst(21, 3, 32, 0)
+        words += _inst(32, 4, 1, 3)
+        words += _inst(59, 4, 8, 1)
+        words += _inst(43, 3, 9, 0)
+        words += _inst(54, 1, 5, 0, 2)
+        words += _inst(248, 6)
+        words += _inst(61, 3, 11, 8)
+        words += _inst(253)
+        words += _inst(56)
+        spv_meta = struct.pack(f'<{len(words)}I', *words)
+        out_py, changed = dmsh_ios_offline._spv_single_lane_py_bytes(spv_meta)
+        self.assertTrue(changed)
+        _, out_ins = dmsh_ios_offline._spv_parse_words(out_py)
+        self.assertFalse(any((x[0] & 0xFFFF) == 5632 and len(x) > 1 and x[1] == 8 for x in out_ins))
+        grp_ins = [x for x in out_ins if (x[0] & 0xFFFF) == 74]
+        self.assertEqual(len(grp_ins), 1)
+        self.assertEqual(grp_ins[0][2:], [9])
+
+        # Duplicate DescriptorSet 1 on %8 sets both to 0 and applies +10000 once.
+        dwords = [0x07230203, 0x00010300, 0, 16, 0]
+        dwords += _inst(17, 1)
+        dwords += _inst(14, 0, 1)
+        dwords += _inst(15, 5, 5, *_str_words('main'))
+        dwords += _inst(71, 8, 34, 1)
+        dwords += _inst(71, 8, 34, 1)
+        dwords += _inst(71, 8, 33, 2)
+        dwords += _inst(19, 1)
+        dwords += _inst(33, 2, 1)
+        dwords += _inst(54, 1, 5, 0, 2)
+        dwords += _inst(248, 7)
+        dwords += _inst(253)
+        dwords += _inst(56)
+        flat_dup = dmsh_ios_offline._spv_flatten_sets_py_bytes(struct.pack(f'<{len(dwords)}I', *dwords))
+        _, dup_ins = dmsh_ios_offline._spv_parse_words(flat_dup)
+        dec_sets = [x[3] for x in dup_ins if (x[0] & 0xFFFF) == 71 and x[2] == 34]
+        dec_binds = [x[3] for x in dup_ins if (x[0] & 0xFFFF) == 71 and x[2] == 33]
+        self.assertEqual(dec_sets, [0, 0])
+        self.assertEqual(dec_binds, [10002])
+
+        # Post-flatten set-0 binding collision raises ValueError.
+        cwords = [0x07230203, 0x00010300, 0, 16, 0]
+        cwords += _inst(17, 1)
+        cwords += _inst(14, 0, 1)
+        cwords += _inst(15, 5, 5, *_str_words('main'))
+        cwords += _inst(71, 8, 34, 0)
+        cwords += _inst(71, 8, 33, 10000)
+        cwords += _inst(71, 9, 34, 1)
+        cwords += _inst(71, 9, 33, 0)
+        cwords += _inst(19, 1)
+        cwords += _inst(33, 2, 1)
+        cwords += _inst(54, 1, 5, 0, 2)
+        cwords += _inst(248, 7)
+        cwords += _inst(253)
+        cwords += _inst(56)
+        with self.assertRaises(ValueError):
+            dmsh_ios_offline._spv_flatten_sets_py_bytes(struct.pack(f'<{len(cwords)}I', *cwords))
+
+        # Binding u32 overflow raises ValueError (not struct.error).
+        owords = [0x07230203, 0x00010300, 0, 16, 0]
+        owords += _inst(17, 1)
+        owords += _inst(14, 0, 1)
+        owords += _inst(15, 5, 5, *_str_words('main'))
+        owords += _inst(71, 8, 34, 1)
+        owords += _inst(71, 8, 33, 0xFFFFFFFF)
+        owords += _inst(19, 1)
+        owords += _inst(33, 2, 1)
+        owords += _inst(54, 1, 5, 0, 2)
+        owords += _inst(248, 7)
+        owords += _inst(253)
+        owords += _inst(56)
+        with self.assertRaises(ValueError):
+            dmsh_ios_offline._spv_flatten_sets_py_bytes(struct.pack(f'<{len(owords)}I', *owords))
+
+        # _spv_opt_bytes is best-effort and returns original bytes if native.spv_dce fails.
+        class _FailDceNative:
+            has_rspirv = True
+
+            @staticmethod
+            def spv_dce(_data: bytes) -> bytes:
+                raise RuntimeError('simulated dce failure')
+
+        old_opt = os.environ.get('DMSH_SPIRV_OPT')
+        old_min = os.environ.get('DMSH_SPIRV_OPT_MIN')
+        try:
+            os.environ['DMSH_SPIRV_OPT'] = '1'
+            os.environ['DMSH_SPIRV_OPT_MIN'] = '0'
+            self.assertEqual(dmsh_ios_offline._spv_opt_bytes(spv_meta, _FailDceNative()), spv_meta)
+        finally:
+            if old_opt is None:
+                os.environ.pop('DMSH_SPIRV_OPT', None)
+            else:
+                os.environ['DMSH_SPIRV_OPT'] = old_opt
+            if old_min is None:
+                os.environ.pop('DMSH_SPIRV_OPT_MIN', None)
+            else:
+                os.environ['DMSH_SPIRV_OPT_MIN'] = old_min
+
+    def test_native_backend_memoryview_bounds_and_collisions(self):
+        core_dylib = Path(
+            os.environ.get(
+                'NX18_IOS_CORE_DYLIB',
+                '/Volumes/LaCie/tools/cargo-target/nx18_ios_core/macosx/libnx18_ios_core.dylib',
+            )
+        )
+        if not core_dylib.is_file() or not XLATE_DYLIB.is_file() or not SPVC_DYLIB.is_file():
+            self.skipTest('macOS native dylibs not built')
+
+        def _inst(op: int, *args: int) -> list[int]:
+            return [((len(args) + 1) << 16) | op, *args]
+
+        def _str_words(s: str) -> list[int]:
+            b = s.encode('utf-8') + b'\x00'
+            while len(b) % 4:
+                b += b'\x00'
+            return list(struct.unpack(f'<{len(b) // 4}I', b))
+
+        native = dmsh_ios_offline._MacNativeBackend()
+        self.assertTrue(native.has_rspirv)
+
+        # Sliced misaligned memoryview[1:] across all 6 buffer-taking native methods.
+        tris = [0, 1, 2, 2, 1, 3]
+        mv_u16 = memoryview(b'\xAA' + struct.pack(f'<{len(tris)}H', *tris))[1:]
+        self.assertEqual(len(native.mesh_optimize_u16(mv_u16, 4)), len(tris) * 2)
+
+        mv_strip = memoryview(b'\xAA' + struct.pack('<4I', 0, 1, 2, 3))[1:]
+        self.assertEqual(
+            list(struct.unpack('<6I', native.mesh_unstripify_u32(mv_strip, 0))),
+            [0, 1, 2, 2, 1, 3],
+        )
+
+        mv_code = memoryview(b'\xAA' + struct.pack('<I', 0x8B010012))[1:]
+        dis_entries = json.loads(native.arm64_disasm(mv_code, 0x1000).decode('utf-8'))
+        self.assertEqual(len(dis_entries), 1)
+        self.assertTrue(dis_entries[0]['touches_x18'])
+
+        gwords = [0x07230203, 0x00010300, 0, 16, 0]
+        gwords += _inst(17, 1)
+        gwords += _inst(14, 0, 1)
+        gwords += _inst(15, 5, 5, *_str_words('main'))
+        gwords += _inst(71, 8, 34, 1)
+        gwords += _inst(71, 8, 33, 5)
+        gwords += _inst(19, 1)
+        gwords += _inst(33, 2, 1)
+        gwords += _inst(21, 3, 32, 0)
+        gwords += _inst(30, 4, 3)
+        gwords += _inst(32, 6, 12, 4)
+        gwords += _inst(59, 6, 8, 12)
+        gwords += _inst(54, 1, 5, 0, 2)
+        gwords += _inst(248, 7)
+        gwords += _inst(253)
+        gwords += _inst(56)
+        gs_spv = struct.pack(f'<{len(gwords)}I', *gwords)
+        mv_gs = memoryview(b'\xAA' + gs_spv)[1:]
+        self.assertIsNone(native.spv_single_lane(mv_gs))
+        self.assertEqual(native.spv_flatten_sets(mv_gs), dmsh_ios_offline._spv_flatten_sets_py_bytes(gs_spv))
+        self.assertEqual(native.spv_dce(mv_gs), gs_spv)
+
+        # Negative / overflow integer bounds rejected with ValueError (never SIGABRT or silent wrap).
+        raw_u16 = struct.pack('<3H', 0, 1, 2)
+        for bad_vc in (-1, 1 << 64):
+            with self.assertRaises(ValueError):
+                native.mesh_optimize_u16(raw_u16, bad_vc)
+        raw_strip = struct.pack('<4I', 0, 1, 2, 3)
+        for bad_rs in (-1, 1 << 32):
+            with self.assertRaises(ValueError):
+                native.mesh_unstripify_u32(raw_strip, bad_rs)
+        for bad_base in (-1, 1 << 64):
+            with self.assertRaises(ValueError):
+                native.arm64_disasm(struct.pack('<I', 0x8B010012), bad_base)
+        for bad_reg in (-240, -1, 256, 272):
+            with self.assertRaises(ValueError):
+                native.arm64_rename_x18_word(0x8B010012, bad_reg)
+        for bad_word in (-1, 1 << 32):
+            with self.assertRaises(ValueError):
+                native.arm64_rename_x18_word(bad_word, 16)
+
+        # Truncated and zero-word-count SPIR-V rejected cleanly without aborting.
+        for bad_spv in (
+            struct.pack('<6I', 0x07230203, 0x00010000, 0, 10, 0, 0x00000011),
+            struct.pack('<6I', 0x07230203, 0x00010000, 0, 10, 0, (100 << 16) | 10),
+        ):
+            with self.assertRaises(RuntimeError):
+                native.spv_single_lane(bad_spv)
+            with self.assertRaises(ValueError):
+                native.spv_flatten_sets(bad_spv)
+            with self.assertRaises(RuntimeError):
+                native.spv_dce(bad_spv)
+
+        # Register collision rejection in arm64_rename_x18_word.
+        for word, dst_reg in (
+            (0xA9402412, 9),  # ldp x18, x9, [x0] -> x9 collision
+            (0xF8408D32, 9),  # ldr x18, [x9, #8]! -> writeback collision
+            (0xC87F2412, 9),  # ldxp x18, x9, [x0] -> Rt==Rt2 collision
+            (0xC8127C09, 9),  # stxr w18, x9, [x0] -> Ws==Xt collision
+        ):
+            with self.assertRaises(ValueError):
+                native.arm64_rename_x18_word(word, dst_reg)
+
+        # Duplicate DescriptorSet parity and binding collision rejection on native Rust.
+        dup_words = [0x07230203, 0x00010300, 0, 16, 0]
+        dup_words += _inst(17, 1)
+        dup_words += _inst(14, 0, 1)
+        dup_words += _inst(15, 5, 5, *_str_words('main'))
+        dup_words += _inst(71, 8, 34, 1)
+        dup_words += _inst(71, 8, 34, 1)
+        dup_words += _inst(71, 8, 33, 2)
+        dup_words += _inst(19, 1)
+        dup_words += _inst(33, 2, 1)
+        dup_words += _inst(54, 1, 5, 0, 2)
+        dup_words += _inst(248, 7)
+        dup_words += _inst(253)
+        dup_words += _inst(56)
+        dup_spv = struct.pack(f'<{len(dup_words)}I', *dup_words)
+        self.assertEqual(native.spv_flatten_sets(dup_spv), dmsh_ios_offline._spv_flatten_sets_py_bytes(dup_spv))
+
+        col_words = [0x07230203, 0x00010300, 0, 16, 0]
+        col_words += _inst(17, 1)
+        col_words += _inst(14, 0, 1)
+        col_words += _inst(15, 5, 5, *_str_words('main'))
+        col_words += _inst(71, 8, 34, 0)
+        col_words += _inst(71, 8, 33, 10000)
+        col_words += _inst(71, 9, 34, 1)
+        col_words += _inst(71, 9, 33, 0)
+        col_words += _inst(19, 1)
+        col_words += _inst(33, 2, 1)
+        col_words += _inst(54, 1, 5, 0, 2)
+        col_words += _inst(248, 7)
+        col_words += _inst(253)
+        col_words += _inst(56)
+        with self.assertRaises(ValueError):
+            native.spv_flatten_sets(struct.pack(f'<{len(col_words)}I', *col_words))
+
+        # OpGroupDecorate (74) + OpDecorateString (5632) parity between Rust and Python.
+        meta_words = [0x07230203, 0x00010300, 0, 20, 0]
+        meta_words += _inst(17, 1)
+        meta_words += _inst(17, 61)
+        meta_words += _inst(14, 0, 1)
+        meta_words += _inst(15, 0, 5, *_str_words('main'), 8)
+        meta_words += _inst(73, 18)
+        meta_words += _inst(74, 18, 8, 9)
+        meta_words += _inst(5632, 8, 5635, *_str_words('sub_id'))
+        meta_words += _inst(71, 8, 11, 41)
+        meta_words += _inst(19, 1)
+        meta_words += _inst(33, 2, 1)
+        meta_words += _inst(21, 3, 32, 0)
+        meta_words += _inst(32, 4, 1, 3)
+        meta_words += _inst(59, 4, 8, 1)
+        meta_words += _inst(43, 3, 9, 0)
+        meta_words += _inst(54, 1, 5, 0, 2)
+        meta_words += _inst(248, 6)
+        meta_words += _inst(61, 3, 11, 8)
+        meta_words += _inst(253)
+        meta_words += _inst(56)
+        meta_spv = struct.pack(f'<{len(meta_words)}I', *meta_words)
+        rs_meta = native.spv_single_lane(meta_spv)
+        py_meta, py_changed = dmsh_ios_offline._spv_single_lane_py_bytes(meta_spv)
+        self.assertTrue(py_changed)
+        self.assertEqual(rs_meta, py_meta)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -50,6 +50,7 @@ pub struct MiiModelExtractReport {
     pub out_dir: String,
     pub file_count: usize,
     pub total_bytes: u64,
+    pub optimized_submeshes: usize,
 }
 
 fn validate_tex_dat(path: &Path) -> Result<u64> {
@@ -149,20 +150,60 @@ fn find_plain_dat_dir(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn install_staged_dir(stage_dir: &Path, out_dir: &Path) -> Result<u64> {
-    let total = validate_mii_model_dir(stage_dir)?;
+fn install_staged_dir(stage_dir: &Path, out_dir: &Path) -> Result<(u64, usize)> {
+    let _ = validate_mii_model_dir(stage_dir)?;
     fs::create_dir_all(out_dir).with_context(|| format!("create {}", out_dir.display()))?;
+    let mut total = 0u64;
+    let mut optimized_submeshes = 0usize;
     for name in MIIMODEL_ALL_FILES {
         let src = stage_dir.join(name);
         let dst = out_dir.join(name);
         let tmp = out_dir.join(format!(".{name}.tmp.{}", std::process::id()));
-        fs::copy(&src, &tmp).with_context(|| format!("stage {name}"))?;
+        if MIIMODEL_SHAPE_FILES.contains(&name) {
+            let src_len = fs::metadata(&src)
+                .with_context(|| format!("stat {name}"))?
+                .len();
+            if src_len <= MAX_ZIP_DAT_BYTES as u64 {
+                let raw = fs::read(&src).with_context(|| format!("read {name}"))?;
+                let (final_bytes, count) =
+                    match crate::mesh_tools::optimize_mii_shape_dat_bytes(&raw) {
+                        Ok((opt_bytes, c)) if opt_bytes.len() > MII_SHAPE_STANDIN_SIZE as usize => {
+                            (opt_bytes, c)
+                        }
+                        _ => (raw, 0),
+                    };
+                optimized_submeshes += count;
+                total = total.saturating_add(final_bytes.len() as u64);
+                if let Err(e) = fs::write(&tmp, &final_bytes) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e).with_context(|| format!("stage {name}"));
+                }
+            } else {
+                let copied = match fs::copy(&src, &tmp) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e).with_context(|| format!("stage {name}"));
+                    }
+                };
+                total = total.saturating_add(copied);
+            }
+        } else {
+            let copied = match fs::copy(&src, &tmp) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e).with_context(|| format!("stage {name}"));
+                }
+            };
+            total = total.saturating_add(copied);
+        }
         if let Err(e) = fs::rename(&tmp, &dst) {
             let _ = fs::remove_file(&tmp);
             return Err(e).with_context(|| format!("install {name}"));
         }
     }
-    Ok(total)
+    Ok((total, optimized_submeshes))
 }
 
 fn nca_header_title_id(hdr_raw: &[u8; 0x400], keys: &ProdKeys) -> Option<u64> {
@@ -221,7 +262,7 @@ fn extract_from_nca_storage(
                 let mut rem = sz;
                 let mut cur = off;
                 while rem > 0 {
-                    let take = (rem as usize).min(buf.len());
+                    let take = rem.min(buf.len() as u64) as usize;
                     romfs.read_exact_at(cur, &mut buf[..take])?;
                     out_f.write_all(&buf[..take])?;
                     cur += take as u64;
@@ -402,7 +443,7 @@ fn extract_from_zip(zip_path: &Path, keys: &ProdKeys, stage_dir: &Path) -> Resul
         fs::create_dir_all(stage_dir)?;
         for name in MIIMODEL_ALL_FILES {
             let ent = dat_map[name];
-            if ent.comp_size as usize > MAX_ZIP_DAT_BYTES || ent.uncomp_size as usize > MAX_ZIP_DAT_BYTES {
+            if ent.comp_size > MAX_ZIP_DAT_BYTES as u64 || ent.uncomp_size > MAX_ZIP_DAT_BYTES as u64 {
                 bail!("ZIP entry {name} exceeds size limit (comp={}, uncomp={})", ent.comp_size, ent.uncomp_size);
             }
             let data_off = zip_entry_data_offset(&storage, ent)?;
@@ -495,12 +536,13 @@ pub fn extract_mii_model_assets(
     // 1. Pre-extracted folder containing the 6 .dat files (zero prod.keys required)
     if source_path.is_dir() {
         if let Some(plain_dir) = find_plain_dat_dir(source_path) {
-            let total_bytes = install_staged_dir(&plain_dir, out_dir)?;
+            let (total_bytes, optimized_submeshes) = install_staged_dir(&plain_dir, out_dir)?;
             return Ok(MiiModelExtractReport {
                 source_kind: "folder".to_string(),
                 out_dir: out_dir.display().to_string(),
                 file_count: MIIMODEL_ALL_FILES.len(),
                 total_bytes,
+                optimized_submeshes,
             });
         }
     }
@@ -606,12 +648,13 @@ pub fn extract_mii_model_assets(
         );
     }
 
-    let total_bytes = install_staged_dir(&stage_dir, out_dir)?;
+    let (total_bytes, optimized_submeshes) = install_staged_dir(&stage_dir, out_dir)?;
     Ok(MiiModelExtractReport {
         source_kind: kind.to_string(),
         out_dir: out_dir.display().to_string(),
         file_count: MIIMODEL_ALL_FILES.len(),
         total_bytes,
+        optimized_submeshes,
     })
 }
 

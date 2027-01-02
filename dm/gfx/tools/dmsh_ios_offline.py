@@ -22,6 +22,7 @@ import concurrent.futures
 import hashlib
 import json
 import mmap
+import operator
 import os
 import re
 import shutil
@@ -121,6 +122,7 @@ _CHAIN_DEFINE_RE = re.compile(r'#define\s+DMSH_CHAIN\s+"([0-9a-f]+)"')
 
 _DEFAULT_XLATE_DYLIB = '/Volumes/LaCie/tools/dmsh-xlate-ios/macosx/libdmsh_xlate_macos.dylib'
 _DEFAULT_SPVC_DYLIB = '/Volumes/LaCie/tools/spirv-cross-ios/macosx/libspirv_cross_macos.dylib'
+_DEFAULT_IOS_CORE_DYLIB = '/Volumes/LaCie/tools/cargo-target/nx18_ios_core/macosx/libnx18_ios_core.dylib'
 _MAC_BACKEND = None
 
 
@@ -136,6 +138,27 @@ def _read_chain_header() -> str:
                 if m:
                     return m.group(1)
     return ''
+
+
+def _as_bytes(data, name: str) -> bytes:
+    if isinstance(data, bytes):
+        return data
+    if isinstance(data, bytearray):
+        return bytes(data)
+    mv = memoryview(data)
+    try:
+        if not mv.c_contiguous:
+            raise BufferError(f'{name} buffer is not C-contiguous')
+        return mv.tobytes()
+    finally:
+        mv.release()
+
+
+def _check_uint(val, bits: int, name: str) -> int:
+    idx = operator.index(val)
+    if idx < 0 or idx >= (1 << bits):
+        raise ValueError(f'{name} out of u{bits} range: {idx}')
+    return idx
 
 
 class _MacNativeBackend:
@@ -186,6 +209,140 @@ class _MacNativeBackend:
         self._spvc_free_fn = self._spvc.nx18_spvc_free
         self._spvc_free_fn.argtypes = [ctypes.c_void_p]
         self._spvc_free_fn.restype = None
+
+        self._ios_core = None
+        self._ios_core_free_fn = None
+        self._spv_single_lane_fn = None
+        self._spv_flatten_sets_fn = None
+        self._spv_dce_fn = None
+        self._mesh_opt_u16_fn = None
+        self._mesh_unstrip_u32_fn = None
+        self._arm64_disasm_fn = None
+        self._arm64_rename_x18_fn = None
+        self.has_rspirv = False
+        core_path = os.environ.get('NX18_IOS_CORE_DYLIB') or _DEFAULT_IOS_CORE_DYLIB
+        if os.path.isfile(core_path):
+            core = None
+            try:
+                core = ctypes.CDLL(core_path)
+                free_fn = core.nx18_free_bytes
+                free_fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+                free_fn.restype = None
+                self._ios_core_free_fn = free_fn
+                self._ios_core = core
+            except (OSError, AttributeError):
+                core = None
+                self._ios_core = None
+                self._ios_core_free_fn = None
+
+            if core is not None:
+                try:
+                    spv_sl = core.nx18_spv_single_lane_in_process
+                    spv_sl.argtypes = [
+                        ctypes.c_char_p,
+                        ctypes.c_size_t,
+                        ctypes.POINTER(ctypes.c_void_p),
+                        ctypes.POINTER(ctypes.c_size_t),
+                        ctypes.POINTER(ctypes.c_int),
+                        ctypes.c_char_p,
+                        ctypes.c_size_t,
+                    ]
+                    spv_sl.restype = ctypes.c_int
+
+                    spv_fs = core.nx18_spv_flatten_sets_in_process
+                    spv_fs.argtypes = [
+                        ctypes.c_char_p,
+                        ctypes.c_size_t,
+                        ctypes.POINTER(ctypes.c_void_p),
+                        ctypes.POINTER(ctypes.c_size_t),
+                        ctypes.c_char_p,
+                        ctypes.c_size_t,
+                    ]
+                    spv_fs.restype = ctypes.c_int
+
+                    spv_dce = core.nx18_spv_dce_in_process
+                    spv_dce.argtypes = [
+                        ctypes.c_char_p,
+                        ctypes.c_size_t,
+                        ctypes.POINTER(ctypes.c_void_p),
+                        ctypes.POINTER(ctypes.c_size_t),
+                        ctypes.c_char_p,
+                        ctypes.c_size_t,
+                    ]
+                    spv_dce.restype = ctypes.c_int
+
+                    self._spv_single_lane_fn = spv_sl
+                    self._spv_flatten_sets_fn = spv_fs
+                    self._spv_dce_fn = spv_dce
+                    self.has_rspirv = True
+                except AttributeError:
+                    self._spv_single_lane_fn = None
+                    self._spv_flatten_sets_fn = None
+                    self._spv_dce_fn = None
+                    self.has_rspirv = False
+
+                try:
+                    mesh_opt = core.nx18_mesh_optimize_u16_in_process
+                    mesh_opt.argtypes = [
+                        ctypes.c_char_p,
+                        ctypes.c_size_t,
+                        ctypes.c_size_t,
+                        ctypes.POINTER(ctypes.c_void_p),
+                        ctypes.POINTER(ctypes.c_size_t),
+                        ctypes.c_char_p,
+                        ctypes.c_size_t,
+                    ]
+                    mesh_opt.restype = ctypes.c_int
+                    self._mesh_opt_u16_fn = mesh_opt
+                except AttributeError:
+                    self._mesh_opt_u16_fn = None
+
+                try:
+                    mesh_unstrip = core.nx18_mesh_unstripify_u32_in_process
+                    mesh_unstrip.argtypes = [
+                        ctypes.c_char_p,
+                        ctypes.c_size_t,
+                        ctypes.c_uint32,
+                        ctypes.POINTER(ctypes.c_void_p),
+                        ctypes.POINTER(ctypes.c_size_t),
+                        ctypes.c_char_p,
+                        ctypes.c_size_t,
+                    ]
+                    mesh_unstrip.restype = ctypes.c_int
+                    self._mesh_unstrip_u32_fn = mesh_unstrip
+                except AttributeError:
+                    self._mesh_unstrip_u32_fn = None
+
+                try:
+                    arm_dis = core.nx18_arm64_disasm_in_process
+                    arm_dis.argtypes = [
+                        ctypes.c_char_p,
+                        ctypes.c_size_t,
+                        ctypes.c_uint64,
+                        ctypes.POINTER(ctypes.c_void_p),
+                        ctypes.POINTER(ctypes.c_size_t),
+                        ctypes.c_char_p,
+                        ctypes.c_size_t,
+                    ]
+                    arm_dis.restype = ctypes.c_int
+                    self._arm64_disasm_fn = arm_dis
+                except AttributeError:
+                    self._arm64_disasm_fn = None
+
+                try:
+                    arm_ren = core.nx18_arm64_rename_x18_word
+                    arm_ren.argtypes = [
+                        ctypes.c_uint32,
+                        ctypes.c_uint8,
+                        ctypes.POINTER(ctypes.c_uint32),
+                        ctypes.POINTER(ctypes.c_int),
+                        ctypes.c_char_p,
+                        ctypes.c_size_t,
+                    ]
+                    arm_ren.restype = ctypes.c_int
+                    self._arm64_rename_x18_fn = arm_ren
+                except AttributeError:
+                    self._arm64_rename_x18_fn = None
 
         self._chain = _read_chain_header()
 
@@ -254,6 +411,208 @@ class _MacNativeBackend:
 
     def chain_version(self) -> str:
         return self._chain
+
+    def spv_single_lane(self, spv_bytes: bytes | bytearray | memoryview) -> bytes | None:
+        fn = self._spv_single_lane_fn
+        free_fn = self._ios_core_free_fn
+        if fn is None or free_fn is None:
+            raise RuntimeError('libnx18_ios_core.dylib is not loaded')
+        raw = _as_bytes(spv_bytes, 'spv_bytes')
+        ctypes = self._ctypes
+        out_ptr = ctypes.c_void_p()
+        out_len = ctypes.c_size_t()
+        changed = ctypes.c_int(0)
+        err_buf = ctypes.create_string_buffer(512)
+        rc = fn(
+            raw,
+            len(raw),
+            ctypes.byref(out_ptr),
+            ctypes.byref(out_len),
+            ctypes.byref(changed),
+            err_buf,
+            len(err_buf),
+        )
+        try:
+            if rc != 0:
+                msg = err_buf.value.decode('utf-8', errors='replace') or f'spv_single_lane failed (rc={rc})'
+                raise RuntimeError(msg)
+            if not changed.value or not out_ptr.value:
+                return None
+            return ctypes.string_at(out_ptr.value, out_len.value)
+        finally:
+            if out_ptr.value:
+                free_fn(out_ptr, out_len.value)
+
+    def spv_flatten_sets(self, spv_bytes: bytes | bytearray | memoryview) -> bytes:
+        fn = self._spv_flatten_sets_fn
+        free_fn = self._ios_core_free_fn
+        if fn is None or free_fn is None:
+            raise RuntimeError('libnx18_ios_core.dylib is not loaded')
+        raw = _as_bytes(spv_bytes, 'spv_bytes')
+        ctypes = self._ctypes
+        out_ptr = ctypes.c_void_p()
+        out_len = ctypes.c_size_t()
+        err_buf = ctypes.create_string_buffer(512)
+        rc = fn(
+            raw,
+            len(raw),
+            ctypes.byref(out_ptr),
+            ctypes.byref(out_len),
+            err_buf,
+            len(err_buf),
+        )
+        try:
+            if rc != 0 or not out_ptr.value:
+                msg = err_buf.value.decode('utf-8', errors='replace') or f'spv_flatten_sets failed (rc={rc})'
+                raise ValueError(msg)
+            return ctypes.string_at(out_ptr.value, out_len.value)
+        finally:
+            if out_ptr.value:
+                free_fn(out_ptr, out_len.value)
+
+    def spv_dce(self, spv_bytes: bytes | bytearray | memoryview) -> bytes:
+        fn = self._spv_dce_fn
+        free_fn = self._ios_core_free_fn
+        if fn is None or free_fn is None:
+            raise RuntimeError('libnx18_ios_core.dylib is not loaded')
+        raw = _as_bytes(spv_bytes, 'spv_bytes')
+        ctypes = self._ctypes
+        out_ptr = ctypes.c_void_p()
+        out_len = ctypes.c_size_t()
+        err_buf = ctypes.create_string_buffer(512)
+        rc = fn(
+            raw,
+            len(raw),
+            ctypes.byref(out_ptr),
+            ctypes.byref(out_len),
+            err_buf,
+            len(err_buf),
+        )
+        try:
+            if rc != 0 or not out_ptr.value:
+                msg = err_buf.value.decode('utf-8', errors='replace') or f'spv_dce failed (rc={rc})'
+                raise RuntimeError(msg)
+            return ctypes.string_at(out_ptr.value, out_len.value)
+        finally:
+            if out_ptr.value:
+                free_fn(out_ptr, out_len.value)
+
+    def mesh_optimize_u16(self, idx_bytes: bytes | bytearray | memoryview, vertex_count: int) -> bytes:
+        fn = self._mesh_opt_u16_fn
+        free_fn = self._ios_core_free_fn
+        if fn is None or free_fn is None:
+            raise RuntimeError('libnx18_ios_core.dylib is not loaded')
+        raw = _as_bytes(idx_bytes, 'idx_bytes')
+        ctypes = self._ctypes
+        vcount = _check_uint(vertex_count, ctypes.sizeof(ctypes.c_size_t) * 8, 'vertex_count')
+        out_ptr = ctypes.c_void_p()
+        out_len = ctypes.c_size_t()
+        err_buf = ctypes.create_string_buffer(512)
+        rc = fn(
+            raw,
+            len(raw),
+            vcount,
+            ctypes.byref(out_ptr),
+            ctypes.byref(out_len),
+            err_buf,
+            len(err_buf),
+        )
+        try:
+            if rc != 0 or (out_len.value > 0 and not out_ptr.value):
+                msg = err_buf.value.decode('utf-8', errors='replace') or f'mesh_optimize_u16 failed (rc={rc})'
+                raise ValueError(msg)
+            ptr = out_ptr.value
+            if out_len.value == 0 or ptr is None:
+                return b''
+            return ctypes.string_at(ptr, out_len.value)
+        finally:
+            if out_ptr.value:
+                free_fn(out_ptr, out_len.value)
+
+    def mesh_unstripify_u32(self, strip_bytes: bytes | bytearray | memoryview, restart_index: int = 0) -> bytes:
+        fn = self._mesh_unstrip_u32_fn
+        free_fn = self._ios_core_free_fn
+        if fn is None or free_fn is None:
+            raise RuntimeError('libnx18_ios_core.dylib is not loaded')
+        raw = _as_bytes(strip_bytes, 'strip_bytes')
+        restart = _check_uint(restart_index, 32, 'restart_index')
+        ctypes = self._ctypes
+        out_ptr = ctypes.c_void_p()
+        out_len = ctypes.c_size_t()
+        err_buf = ctypes.create_string_buffer(512)
+        rc = fn(
+            raw,
+            len(raw),
+            restart,
+            ctypes.byref(out_ptr),
+            ctypes.byref(out_len),
+            err_buf,
+            len(err_buf),
+        )
+        try:
+            if rc != 0 or (out_len.value > 0 and not out_ptr.value):
+                msg = err_buf.value.decode('utf-8', errors='replace') or f'mesh_unstripify_u32 failed (rc={rc})'
+                raise ValueError(msg)
+            ptr = out_ptr.value
+            if out_len.value == 0 or ptr is None:
+                return b''
+            return ctypes.string_at(ptr, out_len.value)
+        finally:
+            if out_ptr.value:
+                free_fn(out_ptr, out_len.value)
+
+    def arm64_disasm(self, code_bytes: bytes | bytearray | memoryview, base_addr: int = 0) -> bytes:
+        fn = self._arm64_disasm_fn
+        free_fn = self._ios_core_free_fn
+        if fn is None or free_fn is None:
+            raise RuntimeError('libnx18_ios_core.dylib is not loaded')
+        raw = _as_bytes(code_bytes, 'code_bytes')
+        base = _check_uint(base_addr, 64, 'base_addr')
+        ctypes = self._ctypes
+        out_ptr = ctypes.c_void_p()
+        out_len = ctypes.c_size_t()
+        err_buf = ctypes.create_string_buffer(512)
+        rc = fn(
+            raw,
+            len(raw),
+            base,
+            ctypes.byref(out_ptr),
+            ctypes.byref(out_len),
+            err_buf,
+            len(err_buf),
+        )
+        try:
+            ptr = out_ptr.value
+            if rc != 0 or ptr is None:
+                msg = err_buf.value.decode('utf-8', errors='replace') or f'arm64_disasm failed (rc={rc})'
+                raise ValueError(msg)
+            return ctypes.string_at(ptr, out_len.value)
+        finally:
+            if out_ptr.value:
+                free_fn(out_ptr, out_len.value)
+
+    def arm64_rename_x18_word(self, word: int, new_reg_index: int) -> int | None:
+        fn = self._arm64_rename_x18_fn
+        if fn is None:
+            raise RuntimeError('libnx18_ios_core.dylib is not loaded')
+        w = _check_uint(word, 32, 'word')
+        reg = _check_uint(new_reg_index, 8, 'new_reg_index')
+        ctypes = self._ctypes
+        out_word = ctypes.c_uint32(w)
+        changed = ctypes.c_int(0)
+        err_buf = ctypes.create_string_buffer(512)
+        rc = fn(
+            w,
+            reg,
+            ctypes.byref(out_word),
+            ctypes.byref(changed),
+            err_buf,
+            len(err_buf),
+        )
+        if rc != 0:
+            msg = err_buf.value.decode('utf-8', errors='replace') or f'arm64_rename_x18_word failed (rc={rc})'
+            raise ValueError(msg)
+        return int(out_word.value) if changed.value else None
 
 
 def _get_native():
@@ -668,33 +1027,51 @@ def _ep_drop(x: list[int], ids: dict[int, str]) -> list[int]:
     return y
 
 
-def _spv_single_lane(path: str) -> bool:
-    with open(path, 'rb') as f:
-        d = f.read()
-    words = list(struct.unpack(f'<{len(d) // 4}I', d))
-    hdr, ins, i = words[:5], [], 5
-    while i < len(words):
+_SPIRV_MAGIC = 0x07230203
+_KHR_SG_OPS = frozenset((4421, 4422, 4428, 4429, 4430, 4431, 4432))
+
+
+def _spv_parse_words(d: bytes) -> tuple[list[int], list[list[int]]]:
+    raw = _as_bytes(d, 'spv_bytes')
+    if len(raw) < 20 or len(raw) % 4 != 0:
+        raise ValueError(f'invalid SPIR-V binary length {len(raw)}')
+    words = list(struct.unpack(f'<{len(raw) // 4}I', raw))
+    if words[0] != _SPIRV_MAGIC:
+        raise ValueError(f'invalid SPIR-V magic 0x{words[0]:08x}')
+    ins: list[list[int]] = []
+    i = 5
+    nwords = len(words)
+    while i < nwords:
         n = words[i] >> 16
+        if n == 0 or i + n > nwords:
+            raise ValueError('invalid SPIR-V instruction')
         ins.append(words[i:i + n])
         i += n
+    return words[:5], ins
+
+
+def _spv_single_lane_py_bytes(d: bytes) -> tuple[bytes, bool]:
+    hdr, ins = _spv_parse_words(d)
     op = lambda x: x[0] & 0xffff
     if not any(op(x) in SG_OPS or (op(x) == 71 and len(x) > 3 and x[2] == 11 and x[3] in SG_BUILTINS) for x in ins):
-        return False
-    if any(340 <= op(x) <= 366 and op(x) not in SG_OPS for x in ins):
-        return False
+        return d, False
+    if any((340 <= op(x) <= 366 and op(x) not in SG_OPS) or op(x) in _KHR_SG_OPS for x in ins):
+        return d, False
     bvar = {x[1]: SG_BUILTINS[x[3]] for x in ins if op(x) == 71 and len(x) > 3 and x[2] == 11 and x[3] in SG_BUILTINS}
     bptr = {}
     for x in ins:
         if op(x) in (65, 66) and len(x) > 3 and x[3] in bvar:
             if len(x) != 5 or not bvar[x[3]].endswith('4'):
-                return False
+                return d, False
             bptr[x[2]] = (bvar[x[3]], x[4])
     if any(op(x) in (65, 66) and len(x) > 3 and x[3] in bptr for x in ins):
-        return False
+        return d, False
     uint = next((x[1] for x in ins if op(x) == 21 and x[2:4] == [32, 0]), None)
     boolt = next((x[1] for x in ins if op(x) == 20), None)
     uvec4 = next((x[1] for x in ins if op(x) == 23 and x[2] == uint and x[3] == 4), None)
     bound = hdr[3]
+    if bound == 0:
+        raise ValueError('invalid SPIR-V ID bound 0')
     c = {}
     types_list = []
     if uint is None:
@@ -712,6 +1089,8 @@ def _spv_single_lane(path: str) -> bool:
     for nm in ('zero', 'one', 'zero4', 'one4', 'true'):
         c[nm] = bound
         bound += 1
+    if bound > 0xFFFFFFFF:
+        raise ValueError('SPIR-V ID bound overflow')
     consts = types_list + [
         [43 | 4 << 16, uint, c['zero'], 0],
         [43 | 4 << 16, uint, c['one'], 1],
@@ -719,28 +1098,40 @@ def _spv_single_lane(path: str) -> bool:
         [44 | 7 << 16, uvec4, c['one4'], c['one'], c['zero'], c['zero'], c['zero']],
         [41 | 3 << 16, boolt, c['true']],
     ]
+    dead_meta = set(bvar) | set(bptr)
     out, placed = [], False
     for x in ins:
         o = op(x)
-        if o == 17 and x[1] in (61, 62, 63, 64, 65, 66, 67, 68, 4423, 4431):
+        if o == 17 and len(x) > 1 and x[1] in (61, 62, 63, 64, 65, 66, 67, 68, 4423, 4431):
             continue
         if o == 10 and (b'ballot' in struct.pack(f'<{len(x) - 1}I', *x[1:]) or b'subgroup' in struct.pack(f'<{len(x) - 1}I', *x[1:])):
             continue
-        if o in (71, 5) and x[1] in bvar:
+        if o in (71, 5632, 5, 6) and len(x) > 1 and x[1] in dead_meta:
             continue
-        if o == 59 and x[2] in bvar:
+        if o == 332 and len(x) > 1 and (x[1] in dead_meta or any(v in dead_meta for v in x[3:])):
+            continue
+        if o == 74 and len(x) > 1:
+            if x[1] in dead_meta:
+                continue
+            if len(x) > 2:
+                kept_targets = [t for t in x[2:] if t not in dead_meta]
+                if not kept_targets:
+                    continue
+                if len(kept_targets) != len(x) - 2:
+                    x = [((2 + len(kept_targets)) << 16) | 74, x[1], *kept_targets]
+        if o == 59 and len(x) > 2 and x[2] in bvar:
             continue
         if o == 15:
             x = _ep_drop(x, bvar)
         if o == 54 and not placed:
             out += consts
             placed = True
-        if o == 61 and x[3] in bvar:
+        if o == 61 and len(x) > 3 and x[3] in bvar:
             out.append([83 | 4 << 16, x[1], x[2], c[bvar[x[3]]]])
             continue
-        if o in (65, 66) and x[2] in bptr:
+        if o in (65, 66) and len(x) > 2 and x[2] in bptr:
             continue
-        if o == 61 and x[3] in bptr:
+        if o == 61 and len(x) > 3 and x[3] in bptr:
             nm, index = bptr[x[3]]
             out.append([77 | 5 << 16, x[1], x[2], c[nm], index])
             continue
@@ -753,12 +1144,97 @@ def _spv_single_lane(path: str) -> bool:
             continue
         out.append(x)
     if not placed:
-        return False
+        return d, False
     hdr[3] = bound
     flat = hdr + [v for x in out for v in x]
-    with open(path, 'wb') as f:
-        f.write(struct.pack(f'<{len(flat)}I', *flat))
-    return True
+    return struct.pack(f'<{len(flat)}I', *flat), True
+
+
+def _spv_flatten_sets_py_bytes(data: bytes) -> bytes:
+    raw = _as_bytes(data, 'spv_bytes')
+    if len(raw) < 20 or len(raw) % 4 != 0:
+        raise ValueError(f'invalid SPIR-V binary length {len(raw)}')
+    w = list(struct.unpack('<%dI' % (len(raw) // 4), raw))
+    if w[0] != _SPIRV_MAGIC:
+        raise ValueError(f'invalid SPIR-V magic 0x{w[0]:08x}')
+    sets_by_id: dict[int, list[tuple[int, int]]] = collections.defaultdict(list)
+    bindings_by_id: dict[int, list[int]] = collections.defaultdict(list)
+    i = 5
+    while i < len(w):
+        n, op = w[i] >> 16, w[i] & 65535
+        if not n or i + n > len(w):
+            raise ValueError('invalid SPIR-V instruction')
+        if op == 71 and n == 4:
+            if w[i + 2] == 34:
+                sets_by_id[w[i + 1]].append((w[i + 3], i + 3))
+            elif w[i + 2] == 33:
+                bindings_by_id[w[i + 1]].append(i + 3)
+        i += n
+    for ident, occs in sets_by_id.items():
+        unique_sets = {s for s, _ in occs}
+        if len(unique_sets) > 1:
+            raise ValueError('conflicting descriptor sets on same ID')
+        s = next(iter(unique_sets))
+        if s:
+            if s not in (1, 2) or ident not in bindings_by_id:
+                raise ValueError('unknown geometry auxiliary descriptor set')
+            offset = 10000 if s == 1 else 11000
+            b_slots = bindings_by_id[ident]
+            unique_bvals = {w[pos] for pos in b_slots}
+            if len(unique_bvals) > 1:
+                raise ValueError('conflicting bindings on same ID')
+            new_bind = next(iter(unique_bvals)) + offset
+            if new_bind > 0xFFFFFFFF:
+                raise ValueError('descriptor binding offset overflow')
+            for pos in b_slots:
+                w[pos] = new_bind
+            for _, at in occs:
+                w[at] = 0
+    seen_bindings: dict[int, int] = {}
+    for ident, b_slots in bindings_by_id.items():
+        bval = w[b_slots[0]]
+        prev = seen_bindings.get(bval)
+        if prev is not None and prev != ident:
+            raise ValueError(f'descriptor binding collision at set 0 binding {bval}')
+        seen_bindings[bval] = ident
+    return struct.pack('<%dI' % len(w), *w)
+
+
+def _use_native_rspirv(native, method: str) -> bool:
+    return (
+        os.environ.get('NX18_NO_RUST') != '1'
+        and bool(getattr(native, 'has_rspirv', True))
+        and hasattr(native, method)
+    )
+
+
+def _spv_single_lane_bytes(spv_bytes: bytes, native=None) -> tuple[bytes, bool]:
+    if native is not None and _use_native_rspirv(native, 'spv_single_lane'):
+        rewritten = native.spv_single_lane(spv_bytes)
+        if rewritten is None:
+            return spv_bytes, False
+        return rewritten, True
+    return _spv_single_lane_py_bytes(spv_bytes)
+
+
+def _spv_flatten_sets_bytes(spv_bytes: bytes, native=None) -> bytes:
+    if native is not None and _use_native_rspirv(native, 'spv_flatten_sets'):
+        return native.spv_flatten_sets(spv_bytes)
+    return _spv_flatten_sets_py_bytes(spv_bytes)
+
+
+def _spv_opt_bytes(spv_bytes: bytes, native=None) -> bytes:
+    if os.environ.get('DMSH_SPIRV_OPT') != '1':
+        return spv_bytes
+    min_bytes = int(os.environ.get('DMSH_SPIRV_OPT_MIN', '32768'))
+    if len(spv_bytes) <= min_bytes:
+        return spv_bytes
+    if native is not None and _use_native_rspirv(native, 'spv_dce'):
+        try:
+            return native.spv_dce(spv_bytes)
+        except Exception:
+            return spv_bytes
+    return spv_bytes
 
 
 def _gs_slice(spv_bytes: bytes, native) -> dict | None:
@@ -872,9 +1348,9 @@ def _geometry_finish(key: str, wb: str, j: dict, c1: bytes, ctx: dict):
         layout = dmsh_geometry.output_layout(code, t)
         k = job['key']
         spv_path = os.path.join(wb, k + '.spv')
-        dmsh_geometry.flatten_sets(spv_path)
         with open(spv_path, 'rb') as f:
             spv_bytes = f.read()
+        spv_bytes = _spv_opt_bytes(_spv_flatten_sets_bytes(spv_bytes, native), native)
         try:
             msl_raw = native.spvc_msl(spv_bytes, True, True)
         except Exception as e:
@@ -945,9 +1421,9 @@ def _geometry_finish(key: str, wb: str, j: dict, c1: bytes, ctx: dict):
             base = {**refl, 'key': key + '_b'}
             _save('_b', src, base)
             rspv_path = os.path.join(wb, k + '.reader.spv')
-            dmsh_geometry.flatten_sets(rspv_path)
             with open(rspv_path, 'rb') as f:
                 rspv_bytes = f.read()
+            rspv_bytes = _spv_opt_bytes(_spv_flatten_sets_bytes(rspv_bytes, native), native)
             try:
                 rmsl = native.spvc_msl(rspv_bytes, True, True)
             except Exception as e:
@@ -1054,10 +1530,11 @@ def _finish_shader(key: str, wb: str, j: dict, c1: bytes, ctx: dict):
         except Exception as e:
             return 'geometry failed', str(e)[:160], None
 
-    if j['stage'] in ('vs', 'ds'):
-        _spv_single_lane(spv_path)
     with open(spv_path, 'rb') as f:
         spv_bytes = f.read()
+    if j['stage'] in ('vs', 'ds'):
+        spv_bytes, _ = _spv_single_lane_bytes(spv_bytes, native)
+    spv_bytes = _spv_opt_bytes(spv_bytes, native)
     try:
         src = native.spvc_msl(spv_bytes, True, True)
     except Exception as e:
@@ -1072,9 +1549,10 @@ def _finish_shader(key: str, wb: str, j: dict, c1: bytes, ctx: dict):
             rc, stderr = _xlate_batch(ctx, jp, wb)
             if rc != 0 or not os.path.isfile(spv_path):
                 return 'translation failed', ('integer-input retranslation: ' + stderr.strip())[:160], None
-            _spv_single_lane(spv_path)
             with open(spv_path, 'rb') as f:
                 spv_bytes = f.read()
+            spv_bytes, _ = _spv_single_lane_bytes(spv_bytes, native)
+            spv_bytes = _spv_opt_bytes(spv_bytes, native)
             try:
                 src = native.spvc_msl(spv_bytes, True, True)
             except Exception as e:

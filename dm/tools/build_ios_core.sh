@@ -69,7 +69,7 @@ build_ios_staticlib() {
         "$out_dir/libnx18_ios_core.a"
 }
 
-mkdir -p "$CARGO_TARGET_DIR/iphoneos" "$CARGO_TARGET_DIR/iphonesimulator" "$REPO_ROOT/dm/tools/nx18_fast_bin"
+mkdir -p "$CARGO_TARGET_DIR/iphoneos" "$CARGO_TARGET_DIR/iphonesimulator" "$CARGO_TARGET_DIR/macosx" "$REPO_ROOT/dm/tools/nx18_fast_bin"
 
 build_ios_staticlib "aarch64-apple-ios" "$CARGO_TARGET_DIR/iphoneos"
 build_ios_staticlib "aarch64-apple-ios-sim" "$CARGO_TARGET_DIR/iphonesimulator"
@@ -91,7 +91,16 @@ cp -f "$CARGO_TARGET_DIR/release/nx18-fast" "$BIN_OUT.tmp"
 chmod +x "$BIN_OUT.tmp"
 mv -f "$BIN_OUT.tmp" "$BIN_OUT"
 
+echo "==> Building macOS libnx18_ios_core.dylib"
+cargo rustc --release --manifest-path "$MANIFEST" --lib --crate-type cdylib
+DYLIB_OUT="$CARGO_TARGET_DIR/macosx/libnx18_ios_core.dylib"
+cp -f "$CARGO_TARGET_DIR/release/libnx18_ios_core.dylib" "$DYLIB_OUT.tmp"
+install_name_tool -id "@rpath/libnx18_ios_core.dylib" "$DYLIB_OUT.tmp"
+codesign --force --sign - "$DYLIB_OUT.tmp"
+mv -f "$DYLIB_OUT.tmp" "$DYLIB_OUT"
+
 echo "==> Done:"
 echo "  iphoneos:        $CARGO_TARGET_DIR/iphoneos/libnx18_ios_core.a"
 echo "  iphonesimulator: $CARGO_TARGET_DIR/iphonesimulator/libnx18_ios_core.a"
+echo "  macosx dylib:    $DYLIB_OUT"
 echo "  macOS CLI:       $BIN_OUT ($("$BIN_OUT" --source-sha))"

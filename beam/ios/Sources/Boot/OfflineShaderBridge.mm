@@ -247,6 +247,300 @@ PyObject *py_nso_scan_bytes(PyObject * /*self*/, PyObject *args) {
     return res;
 }
 
+PyObject *py_spv_single_lane(PyObject * /*self*/, PyObject *args) {
+    Py_buffer spv{};
+    if (!PyArg_ParseTuple(args, "y*", &spv)) return nullptr;
+    uint8_t *out_buf = nullptr;
+    size_t out_len = 0;
+    int changed = 0;
+    char err_buf[512];
+    err_buf[0] = '\0';
+    int rc = -1;
+    Py_BEGIN_ALLOW_THREADS
+    rc = nx18_spv_single_lane_in_process(
+        static_cast<const uint8_t *>(spv.buf),
+        static_cast<size_t>(spv.len),
+        &out_buf,
+        &out_len,
+        &changed,
+        err_buf,
+        sizeof(err_buf)
+    );
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&spv);
+    if (rc != 0) {
+        if (out_buf) nx18_free_bytes(out_buf, out_len);
+        PyErr_SetString(PyExc_RuntimeError, err_buf[0] ? err_buf : "nx18_spv_single_lane_in_process failed");
+        return nullptr;
+    }
+    if (!changed || !out_buf) {
+        if (out_buf) nx18_free_bytes(out_buf, out_len);
+        Py_RETURN_NONE;
+    }
+    PyObject *res = PyBytes_FromStringAndSize(reinterpret_cast<const char *>(out_buf), static_cast<Py_ssize_t>(out_len));
+    nx18_free_bytes(out_buf, out_len);
+    return res;
+}
+
+PyObject *py_spv_flatten_sets(PyObject * /*self*/, PyObject *args) {
+    Py_buffer spv{};
+    if (!PyArg_ParseTuple(args, "y*", &spv)) return nullptr;
+    uint8_t *out_buf = nullptr;
+    size_t out_len = 0;
+    char err_buf[512];
+    err_buf[0] = '\0';
+    int rc = -1;
+    Py_BEGIN_ALLOW_THREADS
+    rc = nx18_spv_flatten_sets_in_process(
+        static_cast<const uint8_t *>(spv.buf),
+        static_cast<size_t>(spv.len),
+        &out_buf,
+        &out_len,
+        err_buf,
+        sizeof(err_buf)
+    );
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&spv);
+    if (rc != 0 || !out_buf) {
+        if (out_buf) nx18_free_bytes(out_buf, out_len);
+        PyErr_SetString(PyExc_ValueError, err_buf[0] ? err_buf : "nx18_spv_flatten_sets_in_process failed");
+        return nullptr;
+    }
+    PyObject *res = PyBytes_FromStringAndSize(reinterpret_cast<const char *>(out_buf), static_cast<Py_ssize_t>(out_len));
+    nx18_free_bytes(out_buf, out_len);
+    return res;
+}
+
+PyObject *py_spv_dce(PyObject * /*self*/, PyObject *args) {
+    Py_buffer spv{};
+    if (!PyArg_ParseTuple(args, "y*", &spv)) return nullptr;
+    uint8_t *out_buf = nullptr;
+    size_t out_len = 0;
+    char err_buf[512];
+    err_buf[0] = '\0';
+    int rc = -1;
+    Py_BEGIN_ALLOW_THREADS
+    rc = nx18_spv_dce_in_process(
+        static_cast<const uint8_t *>(spv.buf),
+        static_cast<size_t>(spv.len),
+        &out_buf,
+        &out_len,
+        err_buf,
+        sizeof(err_buf)
+    );
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&spv);
+    if (rc != 0 || !out_buf) {
+        if (out_buf) nx18_free_bytes(out_buf, out_len);
+        PyErr_SetString(PyExc_RuntimeError, err_buf[0] ? err_buf : "nx18_spv_dce_in_process failed");
+        return nullptr;
+    }
+    PyObject *res = PyBytes_FromStringAndSize(reinterpret_cast<const char *>(out_buf), static_cast<Py_ssize_t>(out_len));
+    nx18_free_bytes(out_buf, out_len);
+    return res;
+}
+
+bool parse_py_size_strict(PyObject *obj, size_t *out, const char *name) {
+    PyObject *idx = PyNumber_Index(obj);
+    if (!idx) return false;
+    size_t val = PyLong_AsSize_t(idx);
+    Py_DECREF(idx);
+    if (val == static_cast<size_t>(-1) && PyErr_Occurred()) {
+        if (PyErr_ExceptionMatches(PyExc_OverflowError)) {
+            PyErr_Format(PyExc_ValueError, "%s out of size_t range", name);
+        }
+        return false;
+    }
+    *out = val;
+    return true;
+}
+
+bool parse_py_u64_strict(PyObject *obj, uint64_t *out, const char *name) {
+    PyObject *idx = PyNumber_Index(obj);
+    if (!idx) return false;
+    unsigned long long val = PyLong_AsUnsignedLongLong(idx);
+    Py_DECREF(idx);
+    if (val == static_cast<unsigned long long>(-1) && PyErr_Occurred()) {
+        if (PyErr_ExceptionMatches(PyExc_OverflowError)) {
+            PyErr_Format(PyExc_ValueError, "%s out of u64 range", name);
+        }
+        return false;
+    }
+    *out = static_cast<uint64_t>(val);
+    return true;
+}
+
+bool parse_py_u32_strict(PyObject *obj, uint32_t *out, const char *name) {
+    uint64_t val = 0;
+    if (!parse_py_u64_strict(obj, &val, name)) return false;
+    if (val > UINT32_MAX) {
+        PyErr_Format(PyExc_ValueError, "%s out of u32 range", name);
+        return false;
+    }
+    *out = static_cast<uint32_t>(val);
+    return true;
+}
+
+bool parse_py_u8_strict(PyObject *obj, uint8_t *out, const char *name) {
+    uint64_t val = 0;
+    if (!parse_py_u64_strict(obj, &val, name)) return false;
+    if (val > UINT8_MAX) {
+        PyErr_Format(PyExc_ValueError, "%s out of u8 range", name);
+        return false;
+    }
+    *out = static_cast<uint8_t>(val);
+    return true;
+}
+
+PyObject *py_mesh_optimize_u16(PyObject * /*self*/, PyObject *args) {
+    Py_buffer idx{};
+    PyObject *vcount_obj = nullptr;
+    if (!PyArg_ParseTuple(args, "y*O", &idx, &vcount_obj)) return nullptr;
+    size_t vertex_count = 0;
+    if (!parse_py_size_strict(vcount_obj, &vertex_count, "vertex_count")) {
+        PyBuffer_Release(&idx);
+        return nullptr;
+    }
+    uint8_t *out_buf = nullptr;
+    size_t out_len = 0;
+    char err_buf[512];
+    err_buf[0] = '\0';
+    int rc = -1;
+    Py_BEGIN_ALLOW_THREADS
+    rc = nx18_mesh_optimize_u16_in_process(
+        static_cast<const uint8_t *>(idx.buf),
+        static_cast<size_t>(idx.len),
+        vertex_count,
+        &out_buf,
+        &out_len,
+        err_buf,
+        sizeof(err_buf)
+    );
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&idx);
+    if (rc != 0 || (out_len > 0 && !out_buf)) {
+        if (out_buf) nx18_free_bytes(out_buf, out_len);
+        PyErr_SetString(PyExc_ValueError, err_buf[0] ? err_buf : "nx18_mesh_optimize_u16_in_process failed");
+        return nullptr;
+    }
+    PyObject *res = PyBytes_FromStringAndSize(
+        out_buf ? reinterpret_cast<const char *>(out_buf) : "",
+        static_cast<Py_ssize_t>(out_len)
+    );
+    if (out_buf) nx18_free_bytes(out_buf, out_len);
+    return res;
+}
+
+PyObject *py_mesh_unstripify_u32(PyObject * /*self*/, PyObject *args) {
+    Py_buffer strip{};
+    PyObject *restart_obj = nullptr;
+    if (!PyArg_ParseTuple(args, "y*|O", &strip, &restart_obj)) return nullptr;
+    uint32_t restart_index = 0;
+    if (restart_obj && !parse_py_u32_strict(restart_obj, &restart_index, "restart_index")) {
+        PyBuffer_Release(&strip);
+        return nullptr;
+    }
+    uint8_t *out_buf = nullptr;
+    size_t out_len = 0;
+    char err_buf[512];
+    err_buf[0] = '\0';
+    int rc = -1;
+    Py_BEGIN_ALLOW_THREADS
+    rc = nx18_mesh_unstripify_u32_in_process(
+        static_cast<const uint8_t *>(strip.buf),
+        static_cast<size_t>(strip.len),
+        restart_index,
+        &out_buf,
+        &out_len,
+        err_buf,
+        sizeof(err_buf)
+    );
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&strip);
+    if (rc != 0 || (out_len > 0 && !out_buf)) {
+        if (out_buf) nx18_free_bytes(out_buf, out_len);
+        PyErr_SetString(PyExc_ValueError, err_buf[0] ? err_buf : "nx18_mesh_unstripify_u32_in_process failed");
+        return nullptr;
+    }
+    PyObject *res = PyBytes_FromStringAndSize(
+        out_buf ? reinterpret_cast<const char *>(out_buf) : "",
+        static_cast<Py_ssize_t>(out_len)
+    );
+    if (out_buf) nx18_free_bytes(out_buf, out_len);
+    return res;
+}
+
+PyObject *py_arm64_disasm(PyObject * /*self*/, PyObject *args) {
+    Py_buffer code{};
+    PyObject *base_obj = nullptr;
+    if (!PyArg_ParseTuple(args, "y*|O", &code, &base_obj)) return nullptr;
+    uint64_t base_addr = 0;
+    if (base_obj && !parse_py_u64_strict(base_obj, &base_addr, "base_addr")) {
+        PyBuffer_Release(&code);
+        return nullptr;
+    }
+    uint8_t *out_buf = nullptr;
+    size_t out_len = 0;
+    char err_buf[512];
+    err_buf[0] = '\0';
+    int rc = -1;
+    Py_BEGIN_ALLOW_THREADS
+    rc = nx18_arm64_disasm_in_process(
+        static_cast<const uint8_t *>(code.buf),
+        static_cast<size_t>(code.len),
+        base_addr,
+        &out_buf,
+        &out_len,
+        err_buf,
+        sizeof(err_buf)
+    );
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&code);
+    if (rc != 0 || !out_buf) {
+        if (out_buf) nx18_free_bytes(out_buf, out_len);
+        PyErr_SetString(PyExc_ValueError, err_buf[0] ? err_buf : "nx18_arm64_disasm_in_process failed");
+        return nullptr;
+    }
+    PyObject *res = PyBytes_FromStringAndSize(reinterpret_cast<const char *>(out_buf), static_cast<Py_ssize_t>(out_len));
+    nx18_free_bytes(out_buf, out_len);
+    return res;
+}
+
+PyObject *py_arm64_rename_x18_word(PyObject * /*self*/, PyObject *args) {
+    PyObject *word_obj = nullptr;
+    PyObject *new_reg_obj = nullptr;
+    if (!PyArg_ParseTuple(args, "OO", &word_obj, &new_reg_obj)) return nullptr;
+    uint32_t word = 0;
+    uint8_t new_reg = 0;
+    if (!parse_py_u32_strict(word_obj, &word, "word") ||
+        !parse_py_u8_strict(new_reg_obj, &new_reg, "new_reg_index")) {
+        return nullptr;
+    }
+    uint32_t out_word = word;
+    int changed = 0;
+    char err_buf[512];
+    err_buf[0] = '\0';
+    int rc = -1;
+    Py_BEGIN_ALLOW_THREADS
+    rc = nx18_arm64_rename_x18_word(
+        word,
+        new_reg,
+        &out_word,
+        &changed,
+        err_buf,
+        sizeof(err_buf)
+    );
+    Py_END_ALLOW_THREADS
+    if (rc != 0) {
+        PyErr_SetString(PyExc_ValueError, err_buf[0] ? err_buf : "nx18_arm64_rename_x18_word failed");
+        return nullptr;
+    }
+    if (!changed) {
+        Py_RETURN_NONE;
+    }
+    return PyLong_FromUnsignedLong(static_cast<unsigned long>(out_word));
+}
+
 PyObject *py_lz4_block_decompress(PyObject * /*self*/, PyObject *args) {
     Py_buffer src{};
     unsigned long long out_cap = 0;
@@ -614,6 +908,13 @@ PyMethodDef g_nx18_native_methods[] = {
     {"progress", py_progress, METH_VARARGS, "Report offline shader build progress."},
     {"chain_version", py_chain_version, METH_NOARGS, "Return compiled-in DMSH_CHAIN string."},
     {"nso_scan_bytes", py_nso_scan_bytes, METH_VARARGS, "In-process Rust nso-scan over instruction bytes."},
+    {"spv_single_lane", py_spv_single_lane, METH_VARARGS, "In-process rspirv single-lane subgroup lowering for VS/DS."},
+    {"spv_flatten_sets", py_spv_flatten_sets, METH_VARARGS, "In-process rspirv geometry auxiliary descriptor set flattening."},
+    {"spv_dce", py_spv_dce, METH_VARARGS, "In-process rspirv zero-CFG invariant-safe SPIR-V DCE."},
+    {"mesh_optimize_u16", py_mesh_optimize_u16, METH_VARARGS, "In-process meshopt-rs vertex-cache optimization for u16 triangle indices."},
+    {"mesh_unstripify_u32", py_mesh_unstripify_u32, METH_VARARGS, "In-process meshopt-rs triangle strip unrolling for u32 indices."},
+    {"arm64_disasm", py_arm64_disasm, METH_VARARGS, "In-process fARM64 AArch64 disassembler returning structured JSON."},
+    {"arm64_rename_x18_word", py_arm64_rename_x18_word, METH_VARARGS, "In-process fARM64 semantic x18/w18 single-instruction renamer."},
     {"lz4_block_decompress", py_lz4_block_decompress, METH_VARARGS, "Decompress one LZ4 block."},
     {"lz4_frame_decompress", py_lz4_frame_decompress, METH_VARARGS, "Decompress one LZ4 frame."},
     {"lzma_raw_decompress", py_lzma_raw_decompress, METH_VARARGS, "Decompress one raw LZMA1 stream."},
@@ -641,7 +942,15 @@ PyModuleDef g_nx18_native_module = {
 };
 
 PyMODINIT_FUNC PyInit__nx18_native(void) {
-    return PyModule_Create(&g_nx18_native_module);
+    PyObject *mod = PyModule_Create(&g_nx18_native_module);
+    if (!mod) return nullptr;
+    const char *ver = nx18_ios_core_version();
+    const bool has_core = (ver != nullptr && strcmp(ver, "standalone-weak-stub") != 0);
+    if (PyModule_AddObjectRef(mod, "has_rspirv", has_core ? Py_True : Py_False) < 0) {
+        Py_DECREF(mod);
+        return nullptr;
+    }
+    return mod;
 }
 
 bool append_search_path(PyConfig *config, const char *utf8_path, char *err_buf, size_t err_cap) {

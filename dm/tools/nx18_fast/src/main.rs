@@ -5,7 +5,8 @@ use nx18_ios_core::{
     cache_check, cartridge_macho, cms_sign, on_device_build, pack_ipa, pso_prep, shader_pack,
 };
 use nx18_ios_core::{
-    ffi, mii_model, nso_scan, nx_format, pso_seed, romfs_subset, shader_tables, SOURCE_SHA,
+    arm64_tools, ffi, mesh_tools, mii_model, nso_scan, nx_format, pso_seed, romfs_subset,
+    shader_tables, spv_tools, SOURCE_SHA,
 };
 use std::path::PathBuf;
 
@@ -212,6 +213,93 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Transform a SPIR-V binary using rspirv (single-lane subgroup lowering, descriptor set flattening, zero-CFG DCE)
+    SpvTransform {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        single_lane: bool,
+        #[arg(long)]
+        flatten_sets: bool,
+        #[arg(long)]
+        dce: bool,
+    },
+    /// Inspect a SPIR-V binary and output a structured JSON summary
+    SpvInspect {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Optimize triangle mesh index buffers or unroll triangle strips via meshopt-rs
+    MeshOpt {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        vertex_count: Option<usize>,
+        #[arg(long)]
+        u16_indices: bool,
+        #[arg(long)]
+        unstripify: bool,
+        #[arg(long, default_value_t = 0)]
+        restart_index: u32,
+    },
+    /// Disassemble raw AArch64 machine code to structured JSON via fARM64
+    Arm64Disasm {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long, default_value_t = 0, value_parser = parse_usize_hex_or_dec)]
+        offset: usize,
+        #[arg(long, value_parser = parse_usize_hex_or_dec)]
+        len: Option<usize>,
+        #[arg(long, default_value_t = 0, value_parser = parse_u64_hex_or_dec)]
+        base_addr: u64,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+const MAX_MESH_VERTEX_COUNT: usize = 16_777_216;
+
+fn parse_u64_hex_or_dec(s: &str) -> std::result::Result<u64, String> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex integer {s:?}: {e}"))
+    } else {
+        t.parse::<u64>()
+            .map_err(|e| format!("invalid integer {s:?}: {e}"))
+    }
+}
+
+fn parse_usize_hex_or_dec(s: &str) -> std::result::Result<usize, String> {
+    let v = parse_u64_hex_or_dec(s)?;
+    usize::try_from(v).map_err(|_| format!("integer {s:?} exceeds usize range"))
+}
+
+fn write_atomic_bytes(out: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let file_name = out
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output");
+    let tmp = out.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Err(e) = std::fs::rename(&tmp, out) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -589,6 +677,163 @@ fn main() -> Result<()> {
                     "out_path": out.to_string_lossy(),
                 })
             );
+            Ok(())
+        }
+        Cmd::SpvTransform {
+            input,
+            out,
+            single_lane,
+            flatten_sets,
+            dce,
+        } => {
+            let mut bytes = std::fs::read(&input)?;
+            let mut single_lane_changed = false;
+            if !single_lane && !flatten_sets && !dce {
+                // Validate SPIR-V structure even when no transform flags are requested.
+                let _ = spv_tools::spv_inspect_json(&bytes)?;
+            }
+            if single_lane {
+                if let Some(rewritten) = spv_tools::spv_single_lane(&bytes)? {
+                    bytes = rewritten;
+                    single_lane_changed = true;
+                }
+            }
+            if flatten_sets {
+                bytes = spv_tools::spv_flatten_sets(&bytes)?;
+            }
+            if dce {
+                bytes = spv_tools::spv_dce(&bytes)?;
+            }
+            write_atomic_bytes(&out, &bytes)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "out": out.to_string_lossy(),
+                    "bytes": bytes.len(),
+                    "single_lane_changed": single_lane_changed,
+                })
+            );
+            Ok(())
+        }
+        Cmd::SpvInspect { input, out } => {
+            let bytes = std::fs::read(&input)?;
+            let json_bytes = spv_tools::spv_inspect_json(&bytes)?;
+            if let Some(out_path) = out {
+                write_atomic_bytes(&out_path, &json_bytes)?;
+            } else {
+                println!("{}", String::from_utf8(json_bytes)?);
+            }
+            Ok(())
+        }
+        Cmd::MeshOpt {
+            input,
+            out,
+            vertex_count,
+            u16_indices,
+            unstripify,
+            restart_index,
+        } => {
+            if u16_indices && unstripify && restart_index > u16::MAX as u32 {
+                anyhow::bail!(
+                    "--restart-index {restart_index} exceeds u16::MAX (65535) for --u16-indices --unstripify"
+                );
+            }
+            let raw = std::fs::read(&input)?;
+            let in_u32: Vec<u32> = if u16_indices {
+                if raw.len() % 2 != 0 {
+                    anyhow::bail!("u16 index input length {} is odd", raw.len());
+                }
+                raw.chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]) as u32)
+                    .collect()
+            } else {
+                if raw.len() % 4 != 0 {
+                    anyhow::bail!("u32 index input length {} is not a multiple of 4", raw.len());
+                }
+                raw.chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect()
+            };
+            let in_indices = in_u32.len();
+            let tris = if unstripify {
+                mesh_tools::unstripify_u32(&in_u32, restart_index)?
+            } else {
+                in_u32
+            };
+            let inferred_vcount = tris
+                .iter()
+                .copied()
+                .max()
+                .map(|m| (m as usize).saturating_add(1))
+                .unwrap_or(0);
+            let vcount = vertex_count.unwrap_or(inferred_vcount);
+            if !tris.is_empty() && vcount > MAX_MESH_VERTEX_COUNT {
+                anyhow::bail!(
+                    "vertex_count {vcount} exceeds maximum allowed ({MAX_MESH_VERTEX_COUNT})"
+                );
+            }
+            let cs = mesh_tools::default_cache_size();
+            let acmr_before = mesh_tools::compute_acmr(&tris, vcount, cs);
+            let opt = if tris.is_empty() {
+                Vec::new()
+            } else {
+                mesh_tools::optimize_vertex_cache_u32(&tris, vcount)?
+            };
+            let acmr_after = mesh_tools::compute_acmr(&opt, vcount, cs);
+            let out_bytes: Vec<u8> = if u16_indices {
+                let mut b = Vec::with_capacity(opt.len() * 2);
+                for v in &opt {
+                    let v16 = u16::try_from(*v)?;
+                    b.extend_from_slice(&v16.to_le_bytes());
+                }
+                b
+            } else {
+                let mut b = Vec::with_capacity(opt.len() * 4);
+                for v in &opt {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+                b
+            };
+            write_atomic_bytes(&out, &out_bytes)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "in_indices": in_indices,
+                    "out_indices": opt.len(),
+                    "triangles": opt.len() / 3,
+                    "acmr_before": acmr_before,
+                    "acmr_after": acmr_after,
+                })
+            );
+            Ok(())
+        }
+        Cmd::Arm64Disasm {
+            input,
+            offset,
+            len,
+            base_addr,
+            out,
+        } => {
+            let raw = std::fs::read(&input)?;
+            if offset > raw.len() {
+                anyhow::bail!("offset {offset} exceeds input length {}", raw.len());
+            }
+            let end = match len {
+                Some(n) => offset.saturating_add(n).min(raw.len()),
+                None => raw.len(),
+            };
+            let slice = &raw[offset..end];
+            let json_bytes = arm64_tools::disasm_words_json(slice, base_addr)?;
+            if let Some(out_path) = out {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                std::fs::write(&out_path, &json_bytes)?;
+            } else {
+                println!("{}", String::from_utf8(json_bytes)?);
+            }
             Ok(())
         }
     }

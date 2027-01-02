@@ -531,7 +531,39 @@ class Nx18FastParityTests(unittest.TestCase):
             0xc87f0640,  # ldxp x0, x1, [x18]
             0x4812fc01,  # stlxrh w18, w1, [x0]
             0x9b014800,  # madd x0, x0, x1, x18
+            # FP/SIMD-18 and immediate-18 false-positive traps that fARM64 must filter out:
+            0x1e212812,  # fadd s18, s0, s1
+            0x1e612812,  # fadd d18, d0, d1
+            0xfd400012,  # ldr d18, [x0]
+            0x3dc00012,  # ldr q18, [x0]
+            0xad004ff2,  # stp q18, q19, [sp]
+            0x4e21cc12,  # fmla v18.4s, v0.4s, v1.4s
+            0xa94907e0,  # ldp x0, x1, [sp, #0x90] (imm7 = 18)
+            0xd352fc20,  # lsr x0, x1, #18
+            0x91004820,  # add x0, x1, #0x12
         ]
+        fp_trap_start = (len(words) - 9) * 4
+        fp_trap_addrs = {fp_trap_start + 4 * k for k in range(9)}
+        # Add 10,000 deterministic mixed/fuzz AArch64 words (spanning major A64 families + random encodings
+        # with register 18 injected across operand bitfields) to prove 0 false negatives vs Capstone.
+        rng = 0x18A64F00
+        base_templates = (
+            0x8b000000, 0xcb000000, 0x91000000, 0xd1000000,
+            0xf9400000, 0xf9000000, 0xa9400000, 0xa9000000,
+            0x9b000000, 0xd3400000, 0xaa000000, 0x1e202800,
+            0x4e20cc00, 0xf8606800, 0xc85f7c00, 0xd61f0000,
+        )
+        for i in range(10_000):
+            rng = (rng * 1664525 + 1013904223) & 0xFFFFFFFF
+            if i % 2 == 0:
+                tmpl = base_templates[i % len(base_templates)]
+                w = tmpl | (rng & 0x001FFFFF)
+                # Frequently place 18 in Rd, Rn, Rt2, or Rm
+                shift = (0, 5, 10, 16)[i % 4]
+                w = (w & ~(0x1F << shift)) | (18 << shift)
+            else:
+                w = rng
+            words.append(w)
         raw = b''.join(struct.pack('<I', w) for w in words)
         with tempfile.TemporaryDirectory() as td:
             img_p = Path(td) / 'img.bin'
@@ -540,16 +572,26 @@ class Nx18FastParityTests(unittest.TestCase):
             r = _fast_run(['nso-scan', '--image', str(img_p), '--ranges', f'0:{len(raw)}', '--out', str(out_p)], capture=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             cands = set(json.loads(out_p.read_text())['x18_candidates'])
+            self.assertTrue(
+                fp_trap_addrs.isdisjoint(cands),
+                f'fARM64 failed to reject FP/SIMD-18 or imm-18 traps: {sorted(fp_trap_addrs & cands)}',
+            )
             md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
             r18 = re.compile(r'\b[xw]18\b')
-            truth = {addr for addr, _, _, op in md.disasm_lite(raw, 0) if r18.search(op)}
-            self.assertTrue(truth.issubset(cands), f'missed: {truth - cands}')
+            truth = {
+                addr
+                for addr in range(0, len(raw), 4)
+                for _, _, _, op in md.disasm_lite(raw[addr:addr + 4], addr)
+                if r18.search(op)
+            }
+            self.assertGreater(len(truth), 500)
+            self.assertTrue(truth.issubset(cands), f'missed: {sorted(truth - cands)[:10]}')
             filtered = {a for a in cands if any(r18.search(op) for _, _, _, op in md.disasm_lite(raw[a:a + 4], a))}
             self.assertEqual(filtered, truth)
             data = json.loads(out_p.read_text())
-            self.assertEqual(data['svc'], [[9 * 4, 0]])
-            self.assertEqual(data['tpidrro_r'], [10 * 4])
-            self.assertEqual(data['cntvct'], [[11 * 4, 0]])
+            self.assertEqual(data['svc'][0], [9 * 4, 0])
+            self.assertIn(10 * 4, data['tpidrro_r'])
+            self.assertIn([11 * 4, 0], data['cntvct'])
 
     def test_pso_index_and_extract_parity(self):
         import pso_offline as po
@@ -682,6 +724,315 @@ class Nx18FastParityTests(unittest.TestCase):
             entry = json.loads(out_json.read_text())['metallibs']['huge_b']
             self.assertIsNone(entry['constants'])
             self.assertIsNone(entry['hashes'])
+
+    def test_rspirv_single_lane_and_flatten_sets_parity(self):
+        import dmsh_geometry
+        import dmsh_ios_offline
+
+        def _inst(op: int, *args: int) -> list[int]:
+            return [((len(args) + 1) << 16) | op, *args]
+
+        def _str_words(s: str) -> list[int]:
+            b = s.encode('utf-8') + b'\x00'
+            while len(b) % 4:
+                b += b'\x00'
+            return list(struct.unpack(f'<{len(b) // 4}I', b))
+
+        # 1. Synthetic VS with subgroup builtins (missing uvec4 type to test synthesis),
+        #    GroupNonUniformElect/Shuffle, and a dead OpIAdd chain.
+        words = [0x07230203, 0x00010300, 0, 20, 0]
+        words += _inst(17, 1)    # OpCapability Shader
+        words += _inst(17, 61)   # OpCapability GroupNonUniform
+        words += _inst(17, 65)   # OpCapability GroupNonUniformShuffle
+        words += _inst(10, *_str_words('SPV_KHR_shader_ballot'))  # OpExtension
+        words += _inst(14, 0, 1)  # OpMemoryModel Logical GLSL450
+        words += _inst(15, 0, 5, *_str_words('main'), 8)  # OpEntryPoint Vertex %5 "main" %8
+        words += _inst(5, 8, *_str_words('gl_SubgroupInvocationID'))  # OpName
+        words += _inst(71, 8, 11, 41)  # OpDecorate %8 BuiltIn SubgroupLocalInvocationId
+        words += _inst(19, 1)     # %1 = OpTypeVoid
+        words += _inst(33, 2, 1)  # %2 = OpTypeFunction %1
+        words += _inst(21, 3, 32, 0)  # %3 = OpTypeInt 32 0 (uint)
+        words += _inst(32, 4, 1, 3)   # %4 = OpTypePointer Input %3
+        words += _inst(59, 4, 8, 1)   # %8 = OpVariable %4 Input
+        words += _inst(43, 3, 9, 3)   # %9 = OpConstant %3 3 (Subgroup scope)
+        words += _inst(43, 3, 10, 0)  # %10 = OpConstant %3 0
+        words += _inst(54, 1, 5, 0, 2)  # %5 = OpFunction %1 None %2
+        words += _inst(248, 6)    # %6 = OpLabel
+        words += _inst(61, 3, 11, 8)  # %11 = OpLoad %3 %8
+        words += _inst(345, 3, 12, 9, 11, 10)  # %12 = OpGroupNonUniformShuffle %3 %9 %11 %10
+        words += _inst(128, 3, 13, 12, 10)     # %13 = OpIAdd %3 %12 %10 (dead pure SSA)
+        words += _inst(83, 3, 14, 13)          # %14 = OpCopyObject %3 %13 (dead pure SSA)
+        words += _inst(253)       # OpReturn
+        words += _inst(56)        # OpFunctionEnd
+        vs_spv = struct.pack(f'<{len(words)}I', *words)
+
+        # 2. Synthetic geometry compute shader with sets 0, 1, 2.
+        gwords = [0x07230203, 0x00010300, 0, 16, 0]
+        gwords += _inst(17, 1)
+        gwords += _inst(14, 0, 1)
+        gwords += _inst(15, 5, 5, *_str_words('main'))
+        gwords += _inst(71, 8, 34, 0)
+        gwords += _inst(71, 8, 33, 2)
+        gwords += _inst(71, 9, 34, 1)
+        gwords += _inst(71, 9, 33, 3)
+        gwords += _inst(71, 10, 34, 2)
+        gwords += _inst(71, 10, 33, 4)
+        gwords += _inst(19, 1)
+        gwords += _inst(33, 2, 1)
+        gwords += _inst(21, 3, 32, 0)
+        gwords += _inst(30, 4, 3)
+        gwords += _inst(32, 6, 12, 4)
+        gwords += _inst(59, 6, 8, 12)
+        gwords += _inst(59, 6, 9, 12)
+        gwords += _inst(59, 6, 10, 12)
+        gwords += _inst(54, 1, 5, 0, 2)
+        gwords += _inst(248, 7)
+        gwords += _inst(253)
+        gwords += _inst(56)
+        gs_spv = struct.pack(f'<{len(gwords)}I', *gwords)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vs_in = root / 'vs.spv'
+            vs_out = root / 'vs_out.spv'
+            vs_dce = root / 'vs_dce.spv'
+            vs_in.write_bytes(vs_spv)
+
+            r1 = _fast_run(
+                ['spv-transform', '--input', str(vs_in), '--out', str(vs_out), '--single-lane'],
+                capture=True,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertTrue(json.loads(r1.stdout)['single_lane_changed'])
+            py_vs, py_changed = dmsh_ios_offline._spv_single_lane_py_bytes(vs_spv)
+            self.assertTrue(py_changed)
+            self.assertEqual(vs_out.read_bytes(), py_vs)
+
+            r_dce = _fast_run(
+                ['spv-transform', '--input', str(vs_out), '--out', str(vs_dce), '--dce'],
+                capture=True,
+            )
+            self.assertEqual(r_dce.returncode, 0, r_dce.stderr)
+            self.assertLess(vs_dce.stat().st_size, vs_out.stat().st_size)
+
+            gs_in = root / 'gs.spv'
+            gs_py = root / 'gs_py.spv'
+            gs_rs = root / 'gs_rs.spv'
+            gs_in.write_bytes(gs_spv)
+            gs_py.write_bytes(gs_spv)
+            dmsh_geometry.flatten_sets(str(gs_py))
+
+            r2 = _fast_run(
+                ['spv-transform', '--input', str(gs_in), '--out', str(gs_rs), '--flatten-sets'],
+                capture=True,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(gs_rs.read_bytes(), gs_py.read_bytes())
+
+            r3 = _fast_run(['spv-inspect', '--input', str(gs_rs)], capture=True)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            info = json.loads(r3.stdout)
+            self.assertEqual(
+                [(b['set'], b['binding']) for b in info['bindings']],
+                [(0, 2), (0, 10003), (0, 11004)],
+            )
+
+    def test_meshopt_rs_vertex_cache_and_unstripify(self):
+        # Build a cache-hostile scrambled 16x16 grid mesh (u16 indices).
+        grid = 16
+        stride = grid + 1
+        tris: list[tuple[int, int, int]] = []
+        for y in range(grid):
+            for x in range(grid):
+                v00 = y * stride + x
+                v10 = v00 + 1
+                v01 = v00 + stride
+                v11 = v01 + 1
+                tris.append((v00, v10, v11))
+                tris.append((v00, v11, v01))
+        scrambled: list[int] = []
+        idx = 0
+        for _ in range(len(tris)):
+            scrambled.extend(tris[idx])
+            idx = (idx + 37) % len(tris)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            in_u16 = root / 'grid.u16.bin'
+            out_u16 = root / 'grid_opt.u16.bin'
+            in_u16.write_bytes(struct.pack(f'<{len(scrambled)}H', *scrambled))
+
+            r1 = _fast_run(
+                [
+                    'mesh-opt',
+                    '--input', str(in_u16),
+                    '--out', str(out_u16),
+                    '--u16-indices',
+                    '--vertex-count', str(stride * stride),
+                ],
+                capture=True,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            stats = json.loads(r1.stdout)
+            self.assertEqual(stats['triangles'], len(tris))
+            self.assertLess(stats['acmr_after'], stats['acmr_before'])
+
+            out_vals = list(struct.unpack(f'<{len(scrambled)}H', out_u16.read_bytes()))
+            self.assertEqual(
+                sorted(zip(scrambled[0::3], scrambled[1::3], scrambled[2::3])),
+                sorted(zip(out_vals[0::3], out_vals[1::3], out_vals[2::3])),
+            )
+
+            # Unstripify u32 triangle strip with 0xFF restart index.
+            strip = [0, 1, 2, 3, 0xFF, 4, 5, 6, 7]
+            in_strip = root / 'strip.u32.bin'
+            out_strip = root / 'strip_tris.u32.bin'
+            in_strip.write_bytes(struct.pack(f'<{len(strip)}I', *strip))
+            r2 = _fast_run(
+                [
+                    'mesh-opt',
+                    '--input', str(in_strip),
+                    '--out', str(out_strip),
+                    '--unstripify',
+                    '--restart-index', str(0xFF),
+                ],
+                capture=True,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            s2 = json.loads(r2.stdout)
+            self.assertEqual(s2['triangles'], 4)
+            self.assertEqual(out_strip.stat().st_size, 12 * 4)
+
+    def test_farm64_arm64_disasm_cli(self):
+        words = [
+            0x8b010012,  # add x18, x0, x1
+            0x1e212812,  # fadd s18, s0, s1
+            0x14000004,  # b +0x10
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            in_bin = Path(td) / 'code.bin'
+            in_bin.write_bytes(struct.pack(f'<{len(words)}I', *words))
+            r = _fast_run(
+                ['arm64-disasm', '--input', str(in_bin), '--base-addr', '4096'],
+                capture=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            entries = json.loads(r.stdout)
+            self.assertEqual(len(entries), 3)
+            self.assertEqual(entries[0]['addr'], 4096)
+            self.assertTrue(entries[0]['touches_x18'])
+            self.assertFalse(entries[1]['touches_x18'])
+            self.assertEqual(entries[2]['branch_target'], 4096 + 8 + 16)
+
+            # 0x-prefixed hex args for --offset, --len, and --base-addr.
+            r_hex = _fast_run(
+                [
+                    'arm64-disasm',
+                    '--input', str(in_bin),
+                    '--offset', '0x4',
+                    '--len', '0x8',
+                    '--base-addr', '0x1000',
+                ],
+                capture=True,
+            )
+            self.assertEqual(r_hex.returncode, 0, r_hex.stderr)
+            hex_entries = json.loads(r_hex.stdout)
+            self.assertEqual(len(hex_entries), 2)
+            self.assertEqual(hex_entries[0]['addr'], 0x1000)
+            self.assertFalse(hex_entries[0]['touches_x18'])
+            self.assertEqual(hex_entries[1]['branch_target'], 0x1004 + 16)
+
+    def test_spv_and_mesh_cli_hardening(self):
+        def _inst(op: int, *args: int) -> list[int]:
+            return [((len(args) + 1) << 16) | op, *args]
+
+        def _str_words(s: str) -> list[int]:
+            b = s.encode('utf-8') + b'\x00'
+            while len(b) % 4:
+                b += b'\x00'
+            return list(struct.unpack(f'<{len(b) // 4}I', b))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Truncated OpExtension (wc=100) and zero-word-count SPIR-V must return non-zero exit (not SIGABRT).
+            for name, payload in (
+                ('trunc_ext.spv', struct.pack('<6I', 0x07230203, 0x00010000, 0, 10, 0, (100 << 16) | 10)),
+                ('zero_wc.spv', struct.pack('<6I', 0x07230203, 0x00010000, 0, 10, 0, 0x00000011)),
+            ):
+                p = root / name
+                p.write_bytes(payload)
+                r_insp = _fast_run(['spv-inspect', '--input', str(p)], capture=True, check=False)
+                self.assertGreater(r_insp.returncode, 0, f'expected clean error (not signal) for {name}')
+                r_noop = _fast_run(
+                    ['spv-transform', '--input', str(p), '--out', str(root / f'out_{name}')],
+                    capture=True,
+                    check=False,
+                )
+                self.assertGreater(r_noop.returncode, 0, f'expected no-op spv-transform to validate {name}')
+
+            # OpGroupDecorate (74) + OpDecorateString (5632) pruning and atomic in-place --input == --out rewrite.
+            words = [0x07230203, 0x00010300, 0, 20, 0]
+            words += _inst(17, 1)
+            words += _inst(17, 61)
+            words += _inst(14, 0, 1)
+            words += _inst(15, 0, 5, *_str_words('main'), 8)
+            words += _inst(73, 18)
+            words += _inst(74, 18, 8, 9)
+            words += _inst(5632, 8, 5635, *_str_words('sub_id'))
+            words += _inst(71, 8, 11, 41)
+            words += _inst(19, 1)
+            words += _inst(33, 2, 1)
+            words += _inst(21, 3, 32, 0)
+            words += _inst(32, 4, 1, 3)
+            words += _inst(59, 4, 8, 1)
+            words += _inst(43, 3, 9, 0)
+            words += _inst(54, 1, 5, 0, 2)
+            words += _inst(248, 6)
+            words += _inst(61, 3, 11, 8)
+            words += _inst(253)
+            words += _inst(56)
+            spv_inplace = root / 'inplace.spv'
+            spv_inplace.write_bytes(struct.pack(f'<{len(words)}I', *words))
+            r_ip = _fast_run(
+                ['spv-transform', '--input', str(spv_inplace), '--out', str(spv_inplace), '--single-lane'],
+                capture=True,
+                check=False,
+            )
+            self.assertEqual(r_ip.returncode, 0, r_ip.stderr)
+            r_check = _fast_run(['spv-inspect', '--input', str(spv_inplace)], capture=True, check=False)
+            self.assertEqual(r_check.returncode, 0, r_check.stderr)
+            import dmsh_ios_offline
+            _, out_ins = dmsh_ios_offline._spv_parse_words(spv_inplace.read_bytes())
+            self.assertFalse(any((x[0] & 0xFFFF) == 5632 and len(x) > 1 and x[1] == 8 for x in out_ins))
+            grp_ins = [x for x in out_ins if (x[0] & 0xFFFF) == 74]
+            self.assertEqual(len(grp_ins), 1)
+            self.assertEqual(grp_ins[0][2:], [9])
+
+            # mesh-opt rejects --u16-indices --unstripify with --restart-index > 0xFFFF and absurd inferred vcount.
+            u16_strip = root / 'u16_strip.bin'
+            u16_strip.write_bytes(struct.pack('<4H', 0, 1, 2, 3))
+            r_bad_rs = _fast_run(
+                [
+                    'mesh-opt',
+                    '--input', str(u16_strip),
+                    '--out', str(root / 'u16_out.bin'),
+                    '--u16-indices',
+                    '--unstripify',
+                    '--restart-index', '70000',
+                ],
+                capture=True,
+                check=False,
+            )
+            self.assertGreater(r_bad_rs.returncode, 0)
+
+            huge_u32 = root / 'huge_u32.bin'
+            huge_u32.write_bytes(struct.pack('<3I', 0, 1, 0xFFFFFFFF))
+            r_huge = _fast_run(
+                ['mesh-opt', '--input', str(huge_u32), '--out', str(root / 'huge_out.bin')],
+                capture=True,
+                check=False,
+            )
+            self.assertGreater(r_huge.returncode, 0)
 
 
 if __name__ == '__main__':

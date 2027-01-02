@@ -18,8 +18,11 @@ test-helpers = []
 [dependencies]
 anyhow = "1.0.104"
 clap = { version = "4.6.8", features = ["derive"] }
+fARM64 = { version = "0.1", features = ["std", "crypto"] }
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+meshopt-rs = "0.1"
 regex = "1.13.1"
+rspirv = "0.13"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.10.9"

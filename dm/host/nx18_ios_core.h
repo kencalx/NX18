@@ -171,6 +171,74 @@ int nx18_nso_scan_in_process(const uint8_t *text_bytes,
                              char *err_buf,
                              size_t err_cap);
 
+// In-process rspirv single-lane subgroup lowering for vertex/domain shaders.
+// Sets *out_changed = 1 and allocates *out_spv_buf (freed via nx18_free_bytes) when rewritten,
+// or *out_changed = 0 and *out_spv_buf = NULL when unchanged. Returns 0 on success.
+int nx18_spv_single_lane_in_process(const uint8_t *spv_bytes,
+                                    size_t spv_len,
+                                    uint8_t **out_spv_buf,
+                                    size_t *out_spv_len,
+                                    int *out_changed,
+                                    char *err_buf,
+                                    size_t err_cap);
+
+// In-process rspirv geometry auxiliary descriptor set flattening (sets 1/2 -> set 0 +10000/+11000).
+// Caller frees *out_spv_buf via nx18_free_bytes(). Returns 0 on success.
+int nx18_spv_flatten_sets_in_process(const uint8_t *spv_bytes,
+                                     size_t spv_len,
+                                     uint8_t **out_spv_buf,
+                                     size_t *out_spv_len,
+                                     char *err_buf,
+                                     size_t err_cap);
+
+// In-process rspirv zero-CFG invariant-safe dead-instruction elimination pass.
+// Caller frees *out_spv_buf via nx18_free_bytes(). Returns 0 on success.
+int nx18_spv_dce_in_process(const uint8_t *spv_bytes,
+                            size_t spv_len,
+                            uint8_t **out_spv_buf,
+                            size_t *out_spv_len,
+                            char *err_buf,
+                            size_t err_cap);
+
+// In-process meshopt-rs GPU post-transform vertex-cache optimizer over little-endian u16 triangles.
+// Caller frees *out_idx_buf via nx18_free_bytes(). Returns 0 on success.
+int nx18_mesh_optimize_u16_in_process(const uint8_t *idx_bytes,
+                                      size_t idx_byte_len,
+                                      size_t vertex_count,
+                                      uint8_t **out_idx_buf,
+                                      size_t *out_idx_len,
+                                      char *err_buf,
+                                      size_t err_cap);
+
+// In-process meshopt-rs triangle-strip unroller over little-endian u32 strip indices.
+// Pass restart_index = 0 when primitive restart is disabled. Caller frees *out_tri_buf via nx18_free_bytes().
+int nx18_mesh_unstripify_u32_in_process(const uint8_t *strip_bytes,
+                                        size_t strip_byte_len,
+                                        uint32_t restart_index,
+                                        uint8_t **out_tri_buf,
+                                        size_t *out_tri_len,
+                                        char *err_buf,
+                                        size_t err_cap);
+
+// In-process fARM64 AArch64 disassembler emitting structured JSON.
+// Caller frees *out_json_buf via nx18_free_bytes(). Returns 0 on success.
+int nx18_arm64_disasm_in_process(const uint8_t *code_bytes,
+                                 size_t code_len,
+                                 uint64_t base_addr,
+                                 uint8_t **out_json_buf,
+                                 size_t *out_json_len,
+                                 char *err_buf,
+                                 size_t err_cap);
+
+// In-process fARM64 semantic single-instruction GPR x18/w18 renamer.
+// Sets *out_changed = 1 and *out_word = renamed instruction when modified, or *out_changed = 0 when unchanged.
+int nx18_arm64_rename_x18_word(uint32_t word,
+                               uint8_t new_reg_index,
+                               uint32_t *out_word,
+                               int *out_changed,
+                               char *err_buf,
+                               size_t err_cap);
+
 void nx18_free_bytes(uint8_t *ptr, size_t len);
 
 // Finalizes a cartridge staged with prefer_python_canonical_prep=true after

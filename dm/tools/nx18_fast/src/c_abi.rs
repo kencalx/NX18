@@ -37,15 +37,15 @@ fn cstr_req<'a>(ptr: *const c_char, label: &str) -> Result<&'a str> {
     cstr_opt(ptr, label)?.ok_or_else(|| anyhow!("{label} is null"))
 }
 
-/// Wraps a C-ABI entry point, turning `Err` into a NUL-terminated message in `err_buf`.
+/// Wraps a pure in-memory C-ABI entry point (no archive/NCZ cache side effects),
+/// turning `Err` into a NUL-terminated message in `err_buf`.
 /// Note: `[profile.release]` builds with `panic = "abort"`, where `catch_unwind` is a no-op;
 /// it only catches panics in unwind builds (e.g. `cargo test`). All FFI-reachable paths must
 /// remain panic-free via checked arithmetic, bounds checks, and bounded fallible allocations.
-fn ffi_trap<F>(err_buf: *mut c_char, err_cap: usize, f: F) -> c_int
+fn ffi_trap_pure<F>(err_buf: *mut c_char, err_cap: usize, f: F) -> c_int
 where
     F: FnOnce() -> Result<()>,
 {
-    let _ncz_cache_guard = crate::nx_archive::NczCacheGuard;
     if !err_buf.is_null() && err_cap > 0 {
         unsafe { *err_buf = 0 };
     }
@@ -67,6 +67,15 @@ where
             -1
         }
     }
+}
+
+/// Wraps an archive/I/O C-ABI entry point, clearing any temporary NCZ cache on exit.
+fn ffi_trap<F>(err_buf: *mut c_char, err_cap: usize, f: F) -> c_int
+where
+    F: FnOnce() -> Result<()>,
+{
+    let _ncz_cache_guard = crate::nx_archive::NczCacheGuard;
+    ffi_trap_pure(err_buf, err_cap, f)
 }
 
 #[no_mangle]
@@ -390,11 +399,50 @@ pub extern "C" fn nx18_refresh_nx_virtual_mounts(
 
 #[no_mangle]
 pub extern "C" fn nx18_free_bytes(ptr: *mut u8, len: usize) {
-    if ptr.is_null() {
+    if ptr.is_null() || len == 0 {
         return;
     }
     unsafe {
         let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len));
+    }
+}
+
+unsafe fn raw_bytes_slice<'a>(
+    ptr: *const u8,
+    len: usize,
+    label: &str,
+    allow_empty: bool,
+) -> Result<&'a [u8]> {
+    if len == 0 {
+        if allow_empty {
+            return Ok(&[]);
+        }
+        bail!("{label} is empty");
+    }
+    if ptr.is_null() {
+        bail!("{label} is null");
+    }
+    if len > isize::MAX as usize {
+        bail!("{label} length exceeds isize::MAX");
+    }
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+fn export_owned_bytes(data: Vec<u8>, out_buf: *mut *mut u8, out_len: *mut usize) {
+    if data.is_empty() {
+        unsafe {
+            *out_buf = std::ptr::null_mut();
+            *out_len = 0;
+        }
+        return;
+    }
+    let mut boxed = data.into_boxed_slice();
+    let len = boxed.len();
+    let ptr = boxed.as_mut_ptr();
+    std::mem::forget(boxed);
+    unsafe {
+        *out_buf = ptr;
+        *out_len = len;
     }
 }
 
@@ -407,32 +455,232 @@ pub unsafe extern "C" fn nx18_nso_scan_in_process(
     err_buf: *mut c_char,
     err_cap: usize,
 ) -> c_int {
-    ffi_trap(err_buf, err_cap, || {
+    ffi_trap_pure(err_buf, err_cap, || {
+        unsafe {
+            if !out_json_buf.is_null() {
+                *out_json_buf = std::ptr::null_mut();
+            }
+            if !out_json_len.is_null() {
+                *out_json_len = 0;
+            }
+        }
         if out_json_buf.is_null() || out_json_len.is_null() {
             bail!("out_json_buf or out_json_len is null");
         }
-        unsafe {
-            *out_json_buf = std::ptr::null_mut();
-            *out_json_len = 0;
-        }
-        let slice = if text_len == 0 {
-            &[]
-        } else {
-            if text_bytes.is_null() {
-                bail!("text_bytes is null");
-            }
-            unsafe { std::slice::from_raw_parts(text_bytes, text_len) }
-        };
+        let slice = unsafe { raw_bytes_slice(text_bytes, text_len, "text_bytes", true)? };
         let end = u32::try_from(slice.len()).context("text_len exceeds u32")?;
         let ranges = if end > 0 { vec![(0u32, end)] } else { Vec::new() };
         let json = crate::nso_scan::scan_nso_ranges_to_json(slice, &ranges)?;
-        let mut boxed = json.into_boxed_slice();
-        let len = boxed.len();
-        let ptr = boxed.as_mut_ptr();
-        std::mem::forget(boxed);
+        export_owned_bytes(json, out_json_buf, out_json_len);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nx18_spv_single_lane_in_process(
+    spv_bytes: *const u8,
+    spv_len: usize,
+    out_spv_buf: *mut *mut u8,
+    out_spv_len: *mut usize,
+    out_changed: *mut c_int,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> c_int {
+    ffi_trap_pure(err_buf, err_cap, || {
         unsafe {
-            *out_json_buf = ptr;
-            *out_json_len = len;
+            if !out_spv_buf.is_null() {
+                *out_spv_buf = std::ptr::null_mut();
+            }
+            if !out_spv_len.is_null() {
+                *out_spv_len = 0;
+            }
+            if !out_changed.is_null() {
+                *out_changed = 0;
+            }
+        }
+        if out_spv_buf.is_null() || out_spv_len.is_null() || out_changed.is_null() {
+            bail!("out_spv_buf, out_spv_len, or out_changed is null");
+        }
+        let slice = unsafe { raw_bytes_slice(spv_bytes, spv_len, "spv_bytes", false)? };
+        if let Some(rewritten) = crate::spv_tools::spv_single_lane(slice)? {
+            export_owned_bytes(rewritten, out_spv_buf, out_spv_len);
+            unsafe {
+                *out_changed = 1;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nx18_spv_flatten_sets_in_process(
+    spv_bytes: *const u8,
+    spv_len: usize,
+    out_spv_buf: *mut *mut u8,
+    out_spv_len: *mut usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> c_int {
+    ffi_trap_pure(err_buf, err_cap, || {
+        unsafe {
+            if !out_spv_buf.is_null() {
+                *out_spv_buf = std::ptr::null_mut();
+            }
+            if !out_spv_len.is_null() {
+                *out_spv_len = 0;
+            }
+        }
+        if out_spv_buf.is_null() || out_spv_len.is_null() {
+            bail!("out_spv_buf or out_spv_len is null");
+        }
+        let slice = unsafe { raw_bytes_slice(spv_bytes, spv_len, "spv_bytes", false)? };
+        let rewritten = crate::spv_tools::spv_flatten_sets(slice)?;
+        export_owned_bytes(rewritten, out_spv_buf, out_spv_len);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nx18_spv_dce_in_process(
+    spv_bytes: *const u8,
+    spv_len: usize,
+    out_spv_buf: *mut *mut u8,
+    out_spv_len: *mut usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> c_int {
+    ffi_trap_pure(err_buf, err_cap, || {
+        unsafe {
+            if !out_spv_buf.is_null() {
+                *out_spv_buf = std::ptr::null_mut();
+            }
+            if !out_spv_len.is_null() {
+                *out_spv_len = 0;
+            }
+        }
+        if out_spv_buf.is_null() || out_spv_len.is_null() {
+            bail!("out_spv_buf or out_spv_len is null");
+        }
+        let slice = unsafe { raw_bytes_slice(spv_bytes, spv_len, "spv_bytes", false)? };
+        let optimized = crate::spv_tools::spv_dce(slice)?;
+        export_owned_bytes(optimized, out_spv_buf, out_spv_len);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nx18_mesh_optimize_u16_in_process(
+    idx_bytes: *const u8,
+    idx_byte_len: usize,
+    vertex_count: usize,
+    out_idx_buf: *mut *mut u8,
+    out_idx_len: *mut usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> c_int {
+    ffi_trap_pure(err_buf, err_cap, || {
+        unsafe {
+            if !out_idx_buf.is_null() {
+                *out_idx_buf = std::ptr::null_mut();
+            }
+            if !out_idx_len.is_null() {
+                *out_idx_len = 0;
+            }
+        }
+        if out_idx_buf.is_null() || out_idx_len.is_null() {
+            bail!("out_idx_buf or out_idx_len is null");
+        }
+        let slice = unsafe { raw_bytes_slice(idx_bytes, idx_byte_len, "idx_bytes", true)? };
+        let optimized = crate::mesh_tools::optimize_u16_bytes(slice, vertex_count)?;
+        export_owned_bytes(optimized, out_idx_buf, out_idx_len);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nx18_mesh_unstripify_u32_in_process(
+    strip_bytes: *const u8,
+    strip_byte_len: usize,
+    restart_index: u32,
+    out_tri_buf: *mut *mut u8,
+    out_tri_len: *mut usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> c_int {
+    ffi_trap_pure(err_buf, err_cap, || {
+        unsafe {
+            if !out_tri_buf.is_null() {
+                *out_tri_buf = std::ptr::null_mut();
+            }
+            if !out_tri_len.is_null() {
+                *out_tri_len = 0;
+            }
+        }
+        if out_tri_buf.is_null() || out_tri_len.is_null() {
+            bail!("out_tri_buf or out_tri_len is null");
+        }
+        let slice = unsafe { raw_bytes_slice(strip_bytes, strip_byte_len, "strip_bytes", true)? };
+        let tris = crate::mesh_tools::unstripify_u32_bytes(slice, restart_index)?;
+        export_owned_bytes(tris, out_tri_buf, out_tri_len);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nx18_arm64_disasm_in_process(
+    code_bytes: *const u8,
+    code_len: usize,
+    base_addr: u64,
+    out_json_buf: *mut *mut u8,
+    out_json_len: *mut usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> c_int {
+    ffi_trap_pure(err_buf, err_cap, || {
+        unsafe {
+            if !out_json_buf.is_null() {
+                *out_json_buf = std::ptr::null_mut();
+            }
+            if !out_json_len.is_null() {
+                *out_json_len = 0;
+            }
+        }
+        if out_json_buf.is_null() || out_json_len.is_null() {
+            bail!("out_json_buf or out_json_len is null");
+        }
+        let slice = unsafe { raw_bytes_slice(code_bytes, code_len, "code_bytes", true)? };
+        let json = crate::arm64_tools::disasm_words_json(slice, base_addr)?;
+        export_owned_bytes(json, out_json_buf, out_json_len);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nx18_arm64_rename_x18_word(
+    word: u32,
+    new_reg_index: u8,
+    out_word: *mut u32,
+    out_changed: *mut c_int,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> c_int {
+    ffi_trap_pure(err_buf, err_cap, || {
+        unsafe {
+            if !out_word.is_null() {
+                *out_word = word;
+            }
+            if !out_changed.is_null() {
+                *out_changed = 0;
+            }
+        }
+        if out_word.is_null() || out_changed.is_null() {
+            bail!("out_word or out_changed is null");
+        }
+        if let Some(rewritten) = crate::arm64_tools::rename_gpr18_word(word, new_reg_index)? {
+            unsafe {
+                *out_word = rewritten;
+                *out_changed = 1;
+            }
         }
         Ok(())
     })
